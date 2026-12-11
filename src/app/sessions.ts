@@ -7,7 +7,9 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
-import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
+import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
+import { WorkerDelegation, workerErrorDetail } from '../executor/delegation.ts'
+import { delegationWorkerId } from '../delegation-id.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -91,6 +93,7 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
  * Feeds session events into `RetryHealth` to report model budget waits on the `models` `HealthEntry`, and durably records which prompt revisions each session has worked under in `Store` (`KV.sessions.prompts`) to authorize prompt version reads.
  */
 export class Sessions {
+  readonly delegation: WorkerDelegation
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
@@ -100,6 +103,10 @@ export class Sessions {
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
+    this.delegation = new WorkerDelegation(host.context, host.lifetime, worker => {
+      const ticket = this.ticketOf(worker)
+      return !host.closing() && ticket !== undefined && liveTicket(ticket)
+    })
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
@@ -109,6 +116,11 @@ export class Sessions {
     const ctx = this.ctx
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
+      if (ticketOfSession(agent.id) !== undefined) {
+        void this.delegation.stop(agent.id, agent).catch(error => {
+          ctx.logger.warn('Could not stop Worker delegation: %s', workerErrorDetail(error))
+        })
+      }
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
     ctx.on('session/event', (session, event) => {
@@ -133,6 +145,13 @@ export class Sessions {
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
+  }
+  /** A reload can leave Worker Agents in DSH. Attach the new plugin's tools before resuming their tickets. */
+  async attachWorkers(): Promise<void> {
+    for (const ticket of this.host.store.tickets.list()) {
+      const agent = this.ctx.agents.get(workerSessionId(ticket.id) as SessionId)
+      if (agent) await this.decorate(agent)
+    }
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
@@ -231,10 +250,11 @@ export class Sessions {
   }
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
+    if (delegationWorkerId(agent.id) !== undefined) return
     const host = this.host
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
-    if (!master && !ticket) { this.limitSubagent(agent); return }
+    if (!master && !ticket) { await this.limitSubagent(agent); return }
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -265,6 +285,7 @@ export class Sessions {
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
+      binding.disposers.push(...this.delegation.install(agent))
     }
   }
   /**
@@ -300,15 +321,23 @@ export class Sessions {
    * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
    * it is.
    */
-  private limitSubagent(agent: Agent): void {
+  private async limitSubagent(agent: Agent): Promise<void> {
     let parent = agent.session.header.parentSession
-    // Up the subagents' parents to the worker, which are loaded while their subagents run.
-    for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
-      parent = this.ctx.agents.get(parent)?.session.header.parentSession
+    const seen = new Set<SessionId>()
+    while (parent !== undefined && !seen.has(parent)) {
+      const ticketId = ticketOfSession(delegationWorkerId(parent) ?? parent)
+      if (ticketId !== undefined) {
+        if (this.host.store.tickets.get(ticketId)) {
+          this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
+        }
+        return
+      }
+      seen.add(parent)
+      const live = this.ctx.agents.get(parent)
+      // DSH may resume a child without restoring its intermediate parents.
+      const header = live?.session.header ?? await this.ctx.sessionPersistence.stat?.(parent).then(found => found?.header, () => undefined)
+      parent = header?.parentSession
     }
-    const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
-    if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

@@ -4,6 +4,8 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
 import { apply } from '../src/client/index.tsx'
+import { installDelegationPanel } from '../src/client/delegation-panel.tsx'
+import { delegationSessionId } from '../src/delegation-id.ts'
 import { zh } from '../src/client/locales.ts'
 import { SettingsSchema } from '../src/policy.ts'
 
@@ -16,7 +18,8 @@ function fixture(listed: string[]) {
   const entries: Entry[] = []
   const dictionaries: Record<string, unknown> = {}
   const ctx = {
-    slots: { inject: (_name: string, register: () => void) => register(), register: (options: Entry['options'], component: Entry['component']) => { entries.push({ options, component }); return () => {} } },
+    slots: { inject: (_name: string, register: () => void) => register(), entries: () => [], subscribe: () => () => {},
+      register: (options: Entry['options'], component: Entry['component']) => { entries.push({ options, component }); return () => {} } },
     locale: { register: (ns: string, value: unknown) => { dictionaries[ns] = value; return () => {} }, bind: () => t },
     effect: (effect: () => unknown) => { effect() },
     sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: Object.fromEntries(listed.map(id => [id, {}])) }) }, refresh: vi.fn(async () => {}) },
@@ -76,6 +79,38 @@ it('reports a Session missing from the catalog in the interface language', async
   expect(ctx.uiWorkspace.openSession).not.toHaveBeenCalled()
   expect(document.body.textContent).toContain(zh.sessionNotListed)
   view.dispose()
+})
+
+it('shows delegated and historical children inside the original Worker section', async () => {
+  const worker = 'worker-t1', delegate = delegationSessionId(worker), ordinary = 'ordinary'
+  const key = 'conversation.session.panel.section'
+  const opened = vi.fn(), refreshProjections = vi.fn(async () => {})
+  const catalog = { projectionsBySession: Object.fromEntries([worker, delegate, ordinary].map(id => [id,
+    { values: { subagentCatalog: [`child-of-${id}`] } }])) }
+  const Native = ({ sessionId }: { sessionId: string }) =>
+    <button onClick={() => opened({ parentSessionId: sessionId })}>{sessionId}</button>
+  const native = { component: Native, module: '@deepseek-ai/dsh-client-ui-subagent', options: { id: 'subagents', order: 200 } }
+  const mounted: Entry[] = []
+  const slots = {
+    inject: (_name: string, register: () => void) => register(),
+    entries: (name: string) => name === key ? [native] : [], subscribe: () => () => {},
+    register: (options: Entry['options'], component: Entry['component']) => { mounted.push({ options, component }); return () => {} },
+  }
+  installDelegationPanel({ slots, sessions: { refreshProjections } } as never)
+  expect(mounted).toHaveLength(1)
+  expect(mounted[0]?.options).toMatchObject({ id: 'subagents', order: 200, priority: -1 })
+  const hooks = { useSessions: (select: (state: typeof catalog) => unknown) => select(catalog),
+    useSessionStatus: (select: (status: ReadonlyMap<string, unknown>) => unknown) => select(new Map()) }
+  const workerView = await render(mounted[0]!, { ...hooks, sessionId: worker })
+  try {
+    expect([...workerView.container.querySelectorAll('button')].map(row => row.textContent)).toEqual([delegate, worker])
+    workerView.container.querySelector('button')!.click()
+    expect(opened).toHaveBeenCalledExactlyOnceWith({ parentSessionId: delegate })
+    expect(refreshProjections).toHaveBeenCalledExactlyOnceWith(delegate)
+  } finally { workerView.dispose() }
+  const ordinaryView = await render(mounted[0]!, { ...hooks, sessionId: ordinary })
+  try { expect(ordinaryView.container.textContent).toBe(ordinary) }
+  finally { ordinaryView.dispose() }
 })
 
 it('polls one request at a time, keeps the data while new dependencies load, and polls less while hidden', async () => {

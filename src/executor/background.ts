@@ -5,6 +5,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { WorkerDelegation } from './delegation.ts'
 
 /** What the Executor uses of DSH's job registry: the jobs a Session can see, their events, a wait for one and a kill. */
 interface Jobs {
@@ -93,10 +94,12 @@ function jobsEnd(ctx: Context, sessionId: string, signal: AbortSignal, except?: 
  * @returns true once all of it ended with the worker idle; false when the worker runs again, or when `signal` aborts first,
  * as when the host stops or the look's time is up.
  */
-export async function untilQuiet(ctx: Context, agent: Agent, signal: AbortSignal, except?: ReadonlySet<string>): Promise<boolean> {
+export async function untilQuiet(ctx: Context, agent: Agent, signal: AbortSignal, except?: ReadonlySet<string>,
+  delegation?: WorkerDelegation): Promise<boolean> {
   for (;;) {
     const subagents = subagentsOf(ctx)
-    const children = subagents ? await until(childrenEnd(subagents, agent), signal) : false
+    const work = delegation?.supported() ? delegation.wait(agent) : subagents ? childrenEnd(subagents, agent) : undefined
+    const children = work ? await until(work, signal) : false
     const jobs = await jobsEnd(ctx, agent.id, signal, except)
     if (signal.aborted || agent.status !== 'idle') return false
     if (!children && !jobs) return true
@@ -138,7 +141,8 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
  * returns, which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends
  * with that turn. Its Session still admits subagents.
  */
-export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
+export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false, delegation?: WorkerDelegation): Promise<void> {
+  if (delegation?.supported()) return delegation.stop(agent.id, agent)
   const subagents = subagentsOf(ctx)
   if (!subagents) return
   // The catalog lists every subagent the Session had; one that ended has no agent.
@@ -156,10 +160,14 @@ export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = fals
  * Stop what a worker runs in the background once its Assignment ends: kill its shell jobs and release its subagents (see
  * `stopSubagents`). A Session not loaded has no subagent at work. One failure stops nothing else.
  */
-export async function stopBackground(ctx: Context, sessionId: string, reason: string, keepInbox = false): Promise<void> {
+export async function stopBackground(ctx: Context, sessionId: string, reason: string, keepInbox = false,
+  delegation?: WorkerDelegation): Promise<void> {
   const failures: unknown[] = []
+  // The modern tree closes admission before shell cleanup can yield to another turn.
+  const stopping = delegation?.supported() ? delegation.stop(sessionId as SessionId).catch(error => { failures.push(error) }) : undefined
   await killJobs(ctx, sessionId, reason).catch((error: unknown) => { failures.push(error) })
   const agent = ctx.agents.get(sessionId as SessionId)
-  if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
+  if (stopping) await stopping
+  else if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
   if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed`)
 }
