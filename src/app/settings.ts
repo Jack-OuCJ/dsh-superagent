@@ -216,7 +216,10 @@ export class Settings {
       const name = KV.github.mentionInbox(repo), existing = store.get(name)
       store.set(name, { since: cursorAt(at), interval: existing?.interval ?? 60, items: existing?.items ?? [] })
     }
-    if (previous.config.mentionRepositories.length && !next.config.mentionRepositories.length) store.set(KV.github.workflowSince, at)
+    if (previous.config.mentionRepositories.length && !next.config.mentionRepositories.length) {
+      store.set(KV.github.workflowSince, at)
+      store.set(KV.github.since, at)
+    }
   }
   /**
    * Pauses or resumes processing (new evaluations, worker dispatch, and channel delivery, while Sources continue recording

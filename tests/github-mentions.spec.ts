@@ -133,27 +133,30 @@ it('continues a healthy repository while another fails, then replays only its un
   expect(runtime.health.github?.state).toBe('ready')
 })
 
-it('starts at configuration save and does not replay read-only mentions into the single-repository workflow', async () => {
+it.each([true, false])('uses save-time cutoffs when entering and leaving the inbox (existing workflow cursor: %s)', async hasCursor => {
   const host = await startRuntime(); onTestFinished(() => host.stop())
   const { runtime, api } = host, context = runtime.context(githubKind)
   const enabledAt = '2026-12-01T00:00:00.000Z', mentionedAt = '2026-12-01T00:00:10.000Z'
   const firstPoll = '2026-12-01T00:01:00.000Z', resumeAt = '2026-12-01T00:02:00.000Z'
   const before = '2026-11-30T23:59:59.000Z'
-  runtime.store.set(KV.github.since, before)
-  runtime.store.set(KV.github.retries, { 42: { pr: false, since: before } })
-  for (const stream of ['issues', 'comments', 'review-comments']) {
-    runtime.store.set(KV.github.stream(stream), { since: before, started: { issues: before, pulls: before, comments: before } })
+  if (hasCursor) {
+    runtime.store.set(KV.github.since, before)
+    runtime.store.set(KV.github.retries, { 42: { pr: false, since: before } })
+    for (const stream of ['issues', 'comments', 'review-comments']) {
+      runtime.store.set(KV.github.stream(stream), { since: before, started: { issues: before, pulls: before, comments: before } })
+    }
   }
   vi.setSystemTime(enabledAt)
   try {
     await configure(host, [B])
     const received = issue(A, false, '@agent-bot look', mentionedAt)
     const conversation = { ...comment(), updated_at: mentionedAt, issue_url: `https://api.github.com/${repo(A)}issues/42` }
-    const reads = replies({
+    const routes = {
       [`${repo(A)}notifications`]: [notification(A)], [`${repo(B)}notifications`]: [], [`${repo(A)}issues/42`]: received,
       [`${repo(A)}issues/42/comments`]: [conversation], [`${repo(A)}issues`]: [received],
       [`${repo(A)}issues/comments`]: [conversation], [`${repo(A)}pulls/comments`]: [],
-    })
+    }
+    const reads = replies(routes)
     vi.setSystemTime(firstPoll)
     await pollRound(context)
     expect(reads.mock.calls.find(([, args]) => args[1]!.startsWith(`${repo(A)}notifications`))?.[1][1])
@@ -165,12 +168,19 @@ it('starts at configuration save and does not replay read-only mentions into the
     const source = runtime.store.settings().sources.github!
     const value = { ...source, config: { ...source.config, mentionRepositories: [], observeCi: false } }
     expect((await api('PUT', 'settings/source:github', { revision: runtime.store.blockRevision('source:github'), value })).status).toBe(200)
+    expect(runtime.store.get(KV.github.since)).toBe(resumeAt)
+    const after = { ...conversation, id: 8, body: '@agent-bot new request', updated_at: '2026-12-01T00:02:10.000Z' }
+    routes[`${repo(A)}issues/42/comments`] = [conversation, after]
+    vi.setSystemTime('2026-12-01T00:03:00.000Z')
     reads.mockClear()
     await pollRound(context)
     await runtime.idle()
     const paths = reads.mock.calls.map(([, args]) => args[1])
-    expect(paths.filter(path => path?.includes('since=')).every(path => path?.includes(encodeURIComponent(resumeAt)))).toBe(true)
-    expect(runtime.store.read.threadTriggers('github:42', 10)).toEqual([])
+    expect(paths).toEqual(expect.arrayContaining([
+      expect.stringContaining(`${repo(A)}notifications?all=true&per_page=50&since=${encodeURIComponent(resumeAt)}`),
+      expect.stringContaining(`${repo(A)}issues/42/comments?per_page=100&since=${encodeURIComponent(resumeAt)}`),
+    ]))
+    expect(runtime.store.read.threadTriggers('github:42', 10).map(trigger => trigger.text)).toEqual([after.body])
     expect(runtime.store.tickets.list()).toEqual([])
     expect(runtime.store.get(KV.github.mentionInbox(A))?.items).toHaveLength(2)
   } finally { vi.useRealTimers() }
