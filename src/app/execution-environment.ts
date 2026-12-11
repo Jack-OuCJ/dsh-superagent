@@ -1,6 +1,6 @@
 /** Execution environment variables exposed to prepare commands and documented in worker Session instructions; never contains credentials. */
 import { join } from 'node:path'
-import type { Thread, Ticket, Trigger } from '../core/index.ts'
+import { executionBranch, type Thread, type Ticket, type Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import type { Settings } from '../policy.ts'
 import { githubExecutionScope } from '../sources/github-pull.ts'
@@ -11,8 +11,9 @@ import type { SourceRegistry } from '../sources/registry.ts'
 /** Variables registered by the Executor; `ticket` entries are populated only when a ticket is present. */
 export const EXECUTOR_VARIABLES: readonly (VariableSpec & { ticket?: true })[] = [
   { key: 'DSH_SUPERAGENT_DIR', ticket: true, description: { zh: '这个工单的执行目录；执行器 Session 在其中工作', en: 'This ticket\'s directory; the executor Session works in it' } },
-  { key: 'DSH_SUPERAGENT_NAME', ticket: true, description: { zh: '工单的短名，也是执行目录的名字', en: 'The ticket\'s short name, also its directory\'s name' } },
+  { key: 'DSH_SUPERAGENT_NAME', ticket: true, description: { zh: '工单名：英文短名加工单 id 前 12 位，也是执行目录的名字', en: 'The ticket\'s name: its short English name and the first 12 characters of its id, also its directory\'s name' } },
   { key: 'DSH_SUPERAGENT_TICKET', ticket: true, description: { zh: '工单 id', en: 'The ticket id' } },
+  { key: 'DSH_SUPERAGENT_BRANCH', ticket: true, description: { zh: '工单的 Git 分支，例如 agent/<短名>，不带工单 id；在这个分支上提交和推送，从它开的 PR 会关联到工单', en: 'The ticket\'s git branch, such as agent/<short name>, without the ticket id; commit and push the ticket\'s work on it, and a PR opened from it binds to the ticket' } },
   { key: 'DSH_SUPERAGENT_BLOCKED_COMMANDS', description: { zh: '这个执行环境禁止调用的命令，以空格分隔；不要运行它们', en: 'Commands blocked in this execution environment, separated by spaces; never run them' } },
 ]
 export interface Variable { key: string; value: string; description: Localized; owner: string }
@@ -27,9 +28,10 @@ export function declaredVariables(sources: SourceRegistry, settings?: Settings):
 }
 
 export function environmentOf(input: { deployment: Deployment; sources: SourceRegistry; settings: Settings;
-  ticket?: { id: string; name: string; directory: string }; trigger?: Trigger; originThread?: Thread }): Variable[] {
+  ticket?: { id: string; name: string; directory: string; branch: string }; trigger?: Trigger; originThread?: Thread }): Variable[] {
   const { deployment, sources, settings, ticket, trigger, originThread } = input
-  const executor: Record<string, string> = { DSH_SUPERAGENT_BLOCKED_COMMANDS: settings.executor.blockedCommands.join(' '), ...ticket ? { DSH_SUPERAGENT_DIR: ticket.directory, DSH_SUPERAGENT_NAME: ticket.name, DSH_SUPERAGENT_TICKET: ticket.id } : {} }
+  const executor: Record<string, string> = { DSH_SUPERAGENT_BLOCKED_COMMANDS: settings.executor.blockedCommands.join(' '), ...ticket ? { DSH_SUPERAGENT_DIR: ticket.directory, DSH_SUPERAGENT_NAME: ticket.name, DSH_SUPERAGENT_TICKET: ticket.id,
+    DSH_SUPERAGENT_BRANCH: ticket.branch } : {} }
   const result: Variable[] = EXECUTOR_VARIABLES.filter(spec => !spec.ticket || ticket).map(spec => ({ key: spec.key, value: executor[spec.key] ?? '', description: spec.description, owner: 'executor' }))
   for (const { kind, environment, config } of sources.environments(settings)) {
     let target = deployment, origin = trigger
@@ -45,11 +47,12 @@ export function environmentOf(input: { deployment: Deployment; sources: SourceRe
   return result
 }
 
-/** Combines a ticket's fixed directory, name, and origin trigger with the deployment's current settings. */
+/** Combines a ticket's fixed directory, name, branch, and origin trigger with the deployment's current settings. */
 export function ticketEnvironment(input: { deployment: Deployment; sources: SourceRegistry; settings: Settings; ticket: Ticket;
   trigger?: Trigger; originThread?: Thread }) {
   const { ticket, trigger, ...rest } = input
-  const values = { id: ticket.id, name: ticket.execution?.name ?? '', directory: ticket.execution?.directory ?? '' }
+  const values = { id: ticket.id, name: ticket.execution?.name ?? '', directory: ticket.execution?.directory ?? '',
+    branch: ticket.execution ? executionBranch(ticket.execution) : '' }
   return environmentOf({ ...rest, ticket: values, ...trigger?.id === ticket.origin.triggerId ? { trigger } : {} })
 }
 export function environmentLines(variables: Variable[]): string {

@@ -242,6 +242,11 @@ export class Store implements Repositories {
     open: (): Ticket[] => this.values('SELECT value FROM ticket WHERE open = 1 ORDER BY rowid DESC'),
     /** Newest first. */
     active: (): Ticket[] => this.values('SELECT value FROM ticket WHERE active = 1 ORDER BY rowid DESC'),
+    /** The id of the ticket, ended ones included, that records `branch` as its own; the earliest if more than one does. */
+    branchOwner: (branch: string): string | undefined => {
+      const row = this.db.prepare("SELECT id FROM ticket WHERE value ->> '$.execution.branch' = ? ORDER BY rowid LIMIT 1").get(branch)
+      return row ? String(row.id) : undefined
+    },
   }
   readonly decisions = {
     get: (id: string): Decision | undefined => { const row = this.db.prepare('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },

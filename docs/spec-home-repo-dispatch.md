@@ -43,12 +43,13 @@
 ### B. 多仓库执行
 
 - 路由结果新增 `repositories`：一组仓库索引中的名称，可以为空。主 Session 从 Home Repo 仓库索引解析名称和本地路径。
-- 准备 Workspace 时，prepare 命令额外获得环境变量 `DSH_SUPERAGENT_TICKET_FILE`。它指向一个 JSON 文件，包含 `name`、`ticket`、`title`、`assignment` 和 `repositories: [{ name, path }]`。原有的 `DSH_SUPERAGENT_DIR`、`NAME`、`TICKET` 保留。
+- 准备 Workspace 时，prepare 命令额外获得环境变量 `DSH_SUPERAGENT_TICKET_FILE`。它指向一个 JSON 文件，包含 `name`、`ticket`、`title`、`assignment` 和 `repositories: [{ name, path }]`。原有的 `DSH_SUPERAGENT_DIR`、`NAME`、`TICKET` 保留，另有 `DSH_SUPERAGENT_BRANCH` 给出 Ticket 的分支。
 - Home Repo 的 `scripts/prepare-workspace.sh` 按 `repositories` 处理每个仓库，并生成 `TICKET.md` 和 `<name>.code-workspace`：
-  - **有远程地址的 Git 仓库**：fetch 后从 `origin/<默认分支>` 创建 worktree `<dir>/<repo>`，分支为 `agent/<name>`；
+  - **有远程地址的 Git 仓库**：fetch 后从 `origin/<默认分支>` 创建 worktree `<dir>/<repo>`，分支为 `DSH_SUPERAGENT_BRANCH`；
   - **没有远程地址的 Git 仓库**：从本地默认分支创建 worktree；
   - **没有 Git 的目录**：不建 worktree，只在 `TICKET.md` 中列出原路径。
-- PR 归属：Worker 账号开出的 PR，只要所在仓库在授权列表中，且分支等于 `agent/<name>`，就归属于对应 Ticket。Ticket 的全部 PR 关闭后结束。
+- 分支名：Workspace 目录名是 `<英文短名>-<Ticket ID 前 12 位>`，用来识别会话；分支是 `agent/<英文短名>`，不带 ID。Ticket 创建时记下分支，与已有 Ticket（含已结束的）的分支或 `agent/<name>` 重名时，依次追加 `-2`、`-3`。
+- PR 归属：Worker 账号开出的 PR，只要所在仓库在授权列表中，且分支等于 Ticket 记下的分支，就归属于对应 Ticket。分支最后一段等于带 ID 的 `<name>` 时也归属，兼容旧 Ticket 的 `agent/<name>` 分支。Ticket 的全部 PR 关闭后结束。
 - 同一时间只允许一个未结束的 Ticket 修改某个本地目录。主 Session 路由时检查冲突，有冲突就排队或追问。
 
 ### C. 多仓库监听

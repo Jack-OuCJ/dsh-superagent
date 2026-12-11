@@ -72,9 +72,23 @@ export function agentPull(pr: { user: { login: string }; head?: { repo?: { full_
   const head = pr.head?.repo?.full_name
   return !!scope && !!head && sameName(pr.user.login, deployment.github.login) && sameScope(githubRepositoryScope(deployment, head), scope)
 }
-/** True when a branch belongs to the ticket: its last path segment is the ticket's short name, such as `agent/<name>`. */
+/**
+ * True when a branch belongs to the ticket: it is the branch recorded for the ticket, such as `agent/<short name>`, or its last
+ * path segment is the ticket's full name (short name and id prefix), as branches of tickets created before branches were
+ * recorded, or made by prepare commands from `DSH_SUPERAGENT_NAME`, are named.
+ */
 export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, ref: string): boolean =>
-  !!ticket.execution?.name && ref.split('/').at(-1) === ticket.execution.name
+  !!ticket.execution?.name && (ref === ticket.execution.branch || ref.split('/').at(-1) === ticket.execution.name)
+/**
+ * Like `ticketBranch`, except that a branch another ticket records as its own belongs to that ticket alone, even after it ended,
+ * so a reopened PR from it never goes to a ticket whose name only matches its last segment.
+ */
+const ownsBranch = (ctx: Pick<SourceContext, 'tickets'>, ticket: Pick<Ticket, 'id' | 'execution'>, ref: string): boolean => {
+  if (!ticketBranch(ticket, ref)) return false
+  if (ref === ticket.execution?.branch) return true
+  const owner = ctx.tickets.branchOwner(ref)
+  return owner === undefined || owner === ticket.id
+}
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 
 /**
@@ -94,10 +108,10 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
   const ref = githubThread(pr.number, scope), thread = threadKey(ref)
   const started = origin?.meta.isPr === true && origin.threads[0] && threadKey(origin.threads[0]) === thread
     && githubNumber(origin.meta.number) === pr.number && (origin.source === SOURCE || origin.source === 'github-issue')
-  const opened = agentPull(pr, ctx.deployment, scope) && ticketBranch(ticket, pr.head.ref)
+  const opened = agentPull(pr, ctx.deployment, scope) && ownsBranch(ctx, ticket, pr.head.ref)
   if (!started && !opened) {
     const { login } = ctx.deployment.github
-    return `PR does not belong to this ticket: use the source PR or a PR by ${login} from a branch whose last path segment is DSH_SUPERAGENT_NAME; omit pr_number when no PR exists`
+    return `PR does not belong to this ticket: use the source PR or a PR by ${login} from the branch DSH_SUPERAGENT_BRANCH names; omit pr_number when no PR exists`
   }
   if (ctx.tickets.open().some(ticket => ticket.id !== ticketId && ticket.follows?.some(follow => follow.thread === thread && !follow.closed))) {
     return 'PR already belongs to another active ticket'
@@ -126,7 +140,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   if (ended) closePull(ctx, pr, scope)
   else {
     const candidates = agentPull(pr, ctx.deployment, scope) ? ctx.tickets.open().filter(ticket =>
-      ticketBranch(ticket, pr.head.ref) && sameScope(executionScopeOf(ctx, ctx.triggers.get(ticket.origin.triggerId)), scope)) : []
+      ownsBranch(ctx, ticket, pr.head.ref) && sameScope(executionScopeOf(ctx, ctx.triggers.get(ticket.origin.triggerId)), scope)) : []
     const ticket = candidates.length === 1 ? candidates[0]! : undefined
     // A PR the ticket followed until it closed, and that is open again, is followed again.
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)
