@@ -39,7 +39,7 @@ let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
 const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
 let directory: string
-let controller: { create: ReturnType<typeof vi.fn>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
+let controller: { create: ReturnType<typeof vi.fn<(request: { sessionId: string; agentPreset?: string }) => Promise<void>>>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
 type RegisteredTool = { name: string; output: { render: (args: unknown, result: unknown) => unknown }; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
 let tools: Map<string, Map<string, RegisteredTool>>
 type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
@@ -47,12 +47,12 @@ let sections: Map<string, Section>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
-type HttpHandler = (req: unknown, res: unknown) => Promise<void>
+type HttpHandler = (req: unknown, res: unknown, peer?: unknown) => Promise<void>
 let http: HttpHandler
 async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
   let status = 0, text = ''
   const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' } }
-  await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+  await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, {})
   return { status, body: JSON.parse(text) }
 }
 let agents: Map<string, { id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }; cancel: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }>
@@ -211,7 +211,7 @@ beforeEach(async () => {
     return workspace
   })
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: createWorkspace }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: createWorkspace }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { kind: string; handler: HttpHandler }) => { if (route.kind === 'prefix') http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
@@ -223,6 +223,24 @@ beforeEach(async () => {
   deliveries.mockClear()
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+
+it('restores an adopted main Session without applying the generated Session defaults', async () => {
+  const initial = runtime.masterId
+  await controller.create({ sessionId: 'personal', agentPreset: 'standard' })
+  await runtime.rebindMaster('personal', initial)
+  const createCount = controller.create.mock.calls.length
+  const renameCount = controller.rename.mock.calls.length
+  const modelCount = controller.selectModel.mock.calls.length
+  const restored = await restart()
+  await restored.ready
+  expect(restored.masterId).toBe('personal')
+  expect(agents.get('personal')).toBeDefined()
+  expect(tools.get('personal')!.has('orchestrator_route')).toBe(true)
+  expect(tools.get(initial)!.has('orchestrator_route')).toBe(false)
+  expect(controller.create).toHaveBeenCalledTimes(createCount)
+  expect(controller.rename).toHaveBeenCalledTimes(renameCount)
+  expect(controller.selectModel).toHaveBeenCalledTimes(modelCount)
+})
 
 it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
   const { trigger, ticket, sessionId } = await acceptedTicket()
@@ -1351,7 +1369,7 @@ it('refuses a settings save with an unknown model or a Source kind that is not i
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
     const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, {})
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
   vi.mocked(services.llm as { resolveCallConfig: ReturnType<typeof vi.fn> }).resolveCallConfig.mockRejectedValueOnce(new Error('unknown provider nowhere'))
@@ -1433,7 +1451,7 @@ it('applies a changed prompt size limit to the next save and request without a r
     let status = 0, text = ''
     const chunks = [Buffer.from(JSON.stringify({ config, baseRevision: next.prompts.current().revision }))]
     const req = { method: 'PUT', url: '/orchestrator/api/prompts', headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, {})
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
   const config = next.prompts.current().config

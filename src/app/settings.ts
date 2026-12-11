@@ -212,6 +212,19 @@ export class Settings {
     this.host.requestPass()
     return { paused }
   }
+  /**
+   * Saves Source `id`'s Policy part with its kind's defaults when no part of it is saved and those defaults name allowed
+   * senders, as the local Source's `owner`; the gate reads saved settings only. Does nothing while waiting for setup, whose
+   * end restarts dsh-superagent and registers the kind again, and never once a part is saved, even an emptied one.
+   */
+  async seedPolicy(id: string): Promise<void> {
+    const { store, sources } = this.host
+    if (!this.host.setup.configured() || !sources.kind(id)?.policy) return
+    const revision = store.blockRevision('policy'), policy = store.settings().policy
+    const part = sources.policyPart(id)
+    if (policy.sources[id] || !part?.allowed.length) return
+    await this.save('policy', { ...policy, sources: { ...policy.sources, [id]: part } }, revision, 'sync')
+  }
   /** Returns the IDs of installed, enabled Sources whose policy section can synchronize now (empty while setup is not configured). */
   syncable(): string[] {
     const { sources } = this.host

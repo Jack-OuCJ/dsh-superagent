@@ -47,6 +47,7 @@ export class Effects {
   private readonly handlers = new Map<EffectKind, Handler<never>>()
   private readonly health = new Map<EffectKind, HealthEntry>()
   private readonly tasks = new Set<Task>()
+  private readonly held = new Map<EffectKind, number>()
   /** Kinds whose last dispatch failed; the next dispatch that succeeds refreshes their health. */
   private readonly broken = new Set<EffectKind>()
   private seq: number
@@ -86,6 +87,21 @@ export class Effects {
     this.scheduled = true
     queueMicrotask(() => { this.scheduled = false; this.dispatch() })
   }
+  /** Suspends dispatch for these kinds without affecting other work or deleting queued rows. */
+  hold(kinds: readonly EffectKind[]): () => void {
+    for (const kind of kinds) this.held.set(kind, (this.held.get(kind) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      for (const kind of kinds) {
+        const count = this.held.get(kind) ?? 0
+        if (count > 1) this.held.set(kind, count - 1)
+        else this.held.delete(kind)
+      }
+      if (!this.stopped) this.kick()
+    }
+  }
   /** Resolves once no effect of `kind` (or of any kind) is running and none can start because none is due or `limit()` has no room. */
   async idle(kind?: EffectKind): Promise<void> {
     for (;;) {
@@ -103,6 +119,7 @@ export class Effects {
   private dispatch(): void {
     if (!this.started || this.stopped) return
     for (const [kind, handler] of this.handlers) {
+      if (this.held.has(kind)) continue
       try {
         const running = new Set([...this.tasks].filter(task => task.kind === kind).map(task => task.key))
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.

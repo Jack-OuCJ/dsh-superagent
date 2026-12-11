@@ -3,6 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { expect, it, vi } from 'vitest'
 import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
+import { WorkerDelegation, workerErrorDetail } from '../src/executor/delegation.ts'
+import { delegationSessionId } from '../src/delegation-id.ts'
 import { jobRegistry } from './fixtures/host.ts'
 
 /** A context with DSH's job registry and subagents, and an idle worker agent with one live subagent, `child-1`. */
@@ -74,4 +76,52 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
     await stopping
   } finally { vi.useRealTimers() }
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+})
+
+it('closes the delegation tree before reusing its Session and keeps the Worker job', async () => {
+  const cleanup = Promise.withResolvers<void>()
+  const jobs = jobRegistry()
+  const workerId = 'worker-t1', rootId = delegationSessionId(workerId)
+  const agents = new Map<string, Agent>()
+  const native = { name: 'subagent', execute: vi.fn(async (_args: unknown, exec: { agent: Agent }) => exec.agent) }
+  let execute = native.execute
+  const worker = { id: workerId, status: 'idle', session: { header: { cwd: '/workspace' } }, options: {},
+    ctx: { get: () => undefined, tools: { get: (name: string) => name === 'subagent' ? native : undefined,
+      register: (tool: typeof native) => { execute = tool.execute; return () => {} } } } } as unknown as Agent
+  agents.set(workerId, worker)
+  const create = async () => {
+    const agent = { id: rootId, ctx: { on: () => {}, get: () => undefined }, session: {}, runMaintenance: async () => {} } as unknown as Agent
+    agents.set(rootId, agent)
+    return { agent, dispose: async () => { agents.delete(rootId) } }
+  }
+  const resume = vi.fn(create)
+  const trees = { waitForTreeWork: async () => false, drainDescendants: async ([root]: Agent[]) => {
+    if (root?.id === rootId) await cleanup.promise
+  } }
+  const ctx = { get: (name: string) => name === 'subagents' ? trees : name === 'jobs' ? jobs.service : undefined,
+    agents: { get: (id: string) => agents.get(id), create, resume },
+    sessionPersistence: { stat: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ header: { parentSession: workerId } }) },
+    permissionPresets: { current: () => 'danger-full-access' } } as unknown as Context
+  const lifetime = new AbortController().signal
+  const delegation = new WorkerDelegation(ctx, lifetime, () => true)
+  delegation.install(worker)
+  const shell = jobs.run(workerId, 'review service')
+  const run = () => execute({}, { agent: worker, signal: lifetime } as never)
+  const original = await run()
+  const handoff = stopSubagents(ctx, worker, true, delegation)
+  const next = run()
+  await Promise.resolve()
+  expect(resume).not.toHaveBeenCalled()
+  expect(jobs.service.list(workerId)).toContainEqual(expect.objectContaining({ id: shell, status: 'running' }))
+  cleanup.resolve()
+  await handoff
+  expect(await next).not.toBe(original)
+  expect(resume).toHaveBeenCalledWith(expect.objectContaining({ resumeSessionId: rootId }))
+  expect(agents.get(workerId)).toBe(worker)
+  await delegation.shutdown()
+})
+
+it('shows causes and every member of a nested cleanup failure', () => {
+  const error = new AggregateError([new Error('local teardown'), new Error('external teardown', { cause: new Error('startup rollback') })], 'cleanup failed')
+  expect(workerErrorDetail(error)).toBe('AggregateError: cleanup failed (Error: local teardown | Error: external teardown (Cause: Error: startup rollback))')
 })

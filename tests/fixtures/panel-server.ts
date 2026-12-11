@@ -294,6 +294,7 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
+  'PUT main-session': { body: true, answer: () => refuse(404, 'No Session registry in the panel fixture') },
   'GET overview': { answer: overviewView },
   'GET search': { query: ['q'], answer: async ({ query }) => {
     const q = query.q ?? ''
@@ -321,6 +322,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.threads = []
     return { removed, thread: params.key, context_delivery: 'injected' }
   } },
+  // The panel never dispatches; Sessions on this machine do.
+  'POST triggers': { body: true, answer: () => refuse(404, 'The local Source is not installed') },
   'POST triggers/:id/requeue': { answer: ({ params }) => { server.queued.add(params.id); return { queued: true } } },
   'GET decisions': { query: ['kind', 'window', 'offset', 'limit'], answer: ({ query }) =>
     ({ items: query.kind === 'ignore' ? [] : [acceptDecision()], next_offset: null }) },

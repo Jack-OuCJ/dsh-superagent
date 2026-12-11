@@ -22,8 +22,8 @@ function host(deployment: Deployment, config: GithubConfig, controller = new Abo
     state: { get: key => state.get(key) as never, set: (key, value) => { if (value === undefined) state.delete(key); else state.set(key, value) }, keys: () => [] },
     threads: { get: () => undefined, subscribed: () => [], patch: vi.fn(), describe: vi.fn() },
     tickets: { get: () => undefined, open: () => [], bindThread: vi.fn(), threadClosed: vi.fn() },
-    triggers: { get: () => undefined, latest: () => undefined },
-    report: (_, health) => { reports.push(health) },
+    triggers: { get: () => undefined, latest: () => undefined, reached: () => [] },
+    mainSession: vi.fn(async () => {}), session: vi.fn(async () => true), report: (_, health) => { reports.push(health) },
   }
   return { ctx, receive, state, reports }
 }

@@ -88,7 +88,9 @@ Run the profile-creation command only for a new installation. If the profile alr
 
 ## Machine configuration
 
-Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) to `~/.dsh/profiles/superagent/cordis.patch.yml`, replacing that file, and replace every `<placeholder>`. For Feishu, also enable the `dsh-superagent-feishu` entry there. The `webserver` entry sets the panel's port.
+Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) to `~/.dsh/profiles/superagent/cordis.patch.yml`, replacing that file, and replace every `<placeholder>`. For Feishu, also enable the `dsh-superagent-feishu` entry there; for local dispatch, the `dsh-superagent-local` entry. The `webserver` entry sets the panel's port.
+
+With local dispatch on, pick the **Super Agent Dispatcher** agent mode for a new Session to dispatch from it: its Tickets' acknowledgements, questions and results come back to that Session, and what you answer there goes to the same Ticket. Dispatches through `POST triggers` keep replying into the main Session.
 
 | Key | Required | Meaning |
 | --- | --- | --- |
@@ -188,6 +190,12 @@ Overview lists setup requirements and links to their settings. Changing a reposi
    List personal CLIs, such as one signed in to your own account, as blocked commands.
 4. **Prompts.** Set the team sections: the GitHub disclosure line, review bots, the commit author and the auto-merge condition.
 
+### Change the main Session
+
+In the Session you want to use, send `我要把当前 session 作为主 session` or `/superagent-master` as a standalone message. Use an ordinary Session in this SuperAgent instance. Only a direct owner submission can run the command, not a Feishu message, a shared-session guest submission, or text passed to the model by a tool. The new main Session keeps its own history, working directory, model, and preset. The old Session remains in the workspace, with its history and any passive notices already delivered there.
+
+The command redirects new assessments, relays, notices, and the panel's **Open main Session** button. It does not change Feishu settings, subscriptions, or active Tickets. If the old main Session is still working or has an unanswered assessment, finish it and retry the command. The operation does not restart the plugin.
+
 ### Management API
 
 The panel uses a local HTTP API that agents can also call. `SETUP.md` uses it to save settings, and the service script reads `GET state`.
@@ -201,6 +209,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 | Request | Answer |
 | --- | --- |
 | `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` once setup resolved them; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; and `masterId` |
+| `PUT main-session` | Set the main Session with `{ "sessionId": "<target>", "expectedMasterId": "<current>" }`. Get the current ID from `GET state`. Returns the old and new IDs and whether the binding changed; returns 409 if the old ID is stale or the handoff is busy. |
 | `GET settings` | `blocks`: `policy`, `eval` and `executor`, each with its `value` and its `revision`; `sources`: the Source instances, each with `id`, `kind`, `installed`, its block's `value`, `{"enabled": …, "config": {…}}`, and `revision`, its kind's form, and its setup `problem` when it has one; `policyVersion`; and `environment`, the execution environment's `root` and `variables` |
 | `GET sources` | Each Source's status: `state` (`missing`, `off`, `error`, `setup`, `starting`, `paused` or `ready`), the `health` of its parts, its setup `problem`, the last day's `stats`, the Triggers it `filtered` in that day, and the messages it `dropped` in that day, newest drop first, each with its `channel`, `preview`, `ticket` (`id` and `title`) when it was for one, its `thread` when the store has it, and `dropped.at` and `dropped.reason`, `channelGone` or `channelIgnored` |
 | `PUT settings/<block>` with `{"value": …, "revision": n}` | Saves one block: `saved`, the block's new `revision`, `policy_changed` and `restarting`. `value` is the whole block, as `GET settings` holds it; a missing key takes its default |
@@ -209,6 +218,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 | `POST policy-sync/<source id>` | Syncs that Source's allowed list now: `policy`, the Source's part as saved |
 | `GET prompts`, `PUT prompts` with `{"config", "baseRevision"}` | Reads the prompt configuration: `current`, with its `revision` and `config`, `defaults`, `sections`, the team sections in the order Sessions read them, `skillName`, the pattern of a team skill's name, `builtin`, the names a team skill cannot take, and `skillPrefix`, which Sessions load a skill's name under. Or saves it: the new `revision` |
 | `POST tickets/<id>/retry`, `POST tickets/<id>/stop` | Retries or stops a Ticket, as the panel does |
+| `POST triggers` with `{"title", "body"}` | Dispatches work to the local Source as the deployer: 202 with `trigger_id`. `title` is 1–200 characters once trimmed, `body` Markdown of 1–20000 characters; each dispatch starts a new Thread. A request without a DSH sign-in, such as a script's, must carry `Authorization: Bearer <token>`, where the token is the content of `dispatch-token` in the state directory, readable by the owner only; otherwise 401. 404 while the Source's plugin is not loaded, 409 while the Source is off |
 
 Health entries are grouped by responsibility:
 
@@ -226,7 +236,7 @@ A refusal has a status and `error`, its English text:
 
 - 400: an invalid value (`issues`, each with its `path`), a failed account check (`setup`), a fixed refusal (`code` and `values`), or a body that is not JSON or is too large.
 - 404: something that does not exist.
-- 409: a stale revision.
+- 409: a stale revision, or a dispatch while the local Source is off.
 - 500: anything else.
 
 The blocks:

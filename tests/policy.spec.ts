@@ -5,6 +5,7 @@ import { migrateSettings } from '../src/app/migration.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
+import { LOCAL, localKind, localTrigger } from '../src/sources/local.ts'
 import type { Thread, Ticket, Trigger } from '../src/core/index.ts'
 
 const MEMBER = 'ou_alice'
@@ -482,5 +483,28 @@ describe('bots and events without a sender', () => {
       ['pulls', { listedUnaddressed: false, unlistedAddressed: true, unlistedUnaddressed: false }],
       ['comments', { listedUnaddressed: false, unlistedAddressed: true, unlistedUnaddressed: false }],
       ['ci', { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false }]])
+  })
+})
+
+describe('local dispatch', () => {
+  const local = (allowed: { id: string }[] | undefined, enabled = true) => {
+    const settings = SettingsSchema.parse({ ...base, sources: { ...base.sources, local: { enabled, config: {} } },
+      policy: { ...base.policy, sources: { ...base.policy.sources, ...allowed ? { local: { allowed } } : {} } } })
+    const registry = new SourceRegistry(() => settings)
+    registry.register(localKind({ main: async () => {}, session: async () => true }))
+    return { registry, policy: settingsPolicy(settings, registry) }
+  }
+  const trigger = localTrigger({ title: 'Fix', body: 'Body' }, 'th', '')
+  const thread = { key: 'local:th', ref: { source: LOCAL, id: 'th' }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} }
+  it('makes the owner\'s dispatch an explicit request by its default Policy part, which names the owner', () => {
+    const { registry, policy } = local([{ id: 'owner' }])
+    expect(registry.policyPart(LOCAL, SettingsSchema.parse({}))).toEqual({ allowed: [{ id: 'owner' }], admission: {} })
+    expect(policy.gate(trigger, thread, [])).toMatchObject({ admissible: true, strength: 'explicit',
+      basis: { via: 'addressed', addressed: 'direct', sender: 'owner', row: LOCAL } })
+  })
+  it('admits nothing once the owner is off the list or the Source is off, and refuses any other identity on the list', () => {
+    expect(local([]).policy.gate(trigger, thread, [])).toMatchObject({ admissible: false })
+    expect(local([{ id: 'owner' }], false).registry.scope(trigger)).toEqual({ listened: false, reason: 'source_disabled' })
+    expect(() => local(undefined).registry.validatePolicy({ local: { allowed: [{ id: 'alice' }] } })).toThrow()
   })
 })

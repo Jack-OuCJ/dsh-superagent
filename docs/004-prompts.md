@@ -60,6 +60,8 @@ The environment section gives the main Session deployment-wide values and each E
 
 Executors also read DeepSeek Harness's coding prompt and the repository's `AGENTS.md`; the main Session does not. An inferred Ticket adds a final note limiting its Executor to the matched rules. Assignments and incoming messages arrive inline as Trigger cards, with resource pointers only for truncated content.
 
+The main Session routes requests for the projects in the Home Repo's repository index (`repos/README.md` in `~/Projects/home-repo`), not for one repository. A local dispatch is the deployer's own instruction: `runtime/dispatch` has the main Session accept it or attach it to the Ticket it names, never ignore it, and when it leaves a decision open, accept it anyway so that its Executor asks with `human_action`. `orchestrator_route` refuses to ignore one whatever the prompt says.
+
 Executors work unattended. Their tools exclude those that ask a person, present UI to them or change the profile, such as `ask_user_question`, `present` and `plugin_manager`.
 
 From strongest to weakest:

@@ -1,6 +1,7 @@
 /** Application composition root and lifecycle manager for dsh-superagent. */
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { freezeMessage, MessageId } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-session-persistence'
@@ -20,7 +21,7 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -30,6 +31,7 @@ import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
+import { dispatchToken } from './dispatch-token.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
@@ -43,7 +45,8 @@ import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
-import { Sessions } from './sessions.ts'
+import { Sessions, WORKER_PRESET } from './sessions.ts'
+import { isMasterCommand, MASTER_EFFECTS, MasterRebindError, type MasterRebindResult } from './master-command.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -76,7 +79,10 @@ export class Runtime extends Service implements SourceHost {
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
-  readonly masterId: string
+  private activeMasterId: string
+  private adoptedMaster: boolean
+  private rebinding: Promise<MasterRebindResult> | undefined
+  get masterId(): string { return this.activeMasterId }
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []
@@ -131,12 +137,16 @@ export class Runtime extends Service implements SourceHost {
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
-      const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
-      store.set(KV.runtime.masterId, masterId)
+      this.activeMasterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
+      this.adoptedMaster = store.get(KV.runtime.masterAdopted) ?? false
+      store.set(KV.runtime.masterId, this.masterId)
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
+        // Save the Policy part a kind names senders in by default once startup completes, so the gate, which reads saved settings, sees it.
+        if (kind.policy) void this.ready?.then(() => this.settings.seedPolicy(kind.kind))
+          .catch((error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) })
         // Sync source member lists once startup completes when a source plugin loads dynamically.
         if (kind.policy?.sync) void this.ready?.then(() => this.settings.syncable().includes(kind.kind) ? this.settings.sync(kind.kind) : undefined)
           .catch(() => { /* sync() records its failure in health. */ })
@@ -150,10 +160,12 @@ export class Runtime extends Service implements SourceHost {
       const githubReady = (trigger: Trigger) => !githubOrigin(trigger) || setup.configured()
         && !!githubContextRepository(trigger, setup.deployment, triggerThread(trigger))
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
-      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
+      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, context: ctx,
+        get masterId() { return runtime.masterId },
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'),
+        get masterId() { return runtime.masterId }, get masterAdopted() { return runtime.adoptedMaster },
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
@@ -176,7 +188,7 @@ export class Runtime extends Service implements SourceHost {
             && !githubContextRepository(trigger, setup.deployment, store.threads.get(threadKey(ref)))) return undefined
           return sources.threadContext(trigger)
         }, githubThread: key => store.threads.get(key),
-        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(this.masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
         targetAvailable: channel => channel.source !== 'github' || !setup.configured()
           || !!githubChannelRepository(channel, setup.deployment, store.threads.get(channel.thread)) })
@@ -217,7 +229,15 @@ export class Runtime extends Service implements SourceHost {
         configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
-        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
+        mainSession: (id, text, summary) => sessions.prompt(this.masterId, `source:${id}`, text, { inject: summary }),
+        session: async (session, id, text, summary, wake) => {
+          try { await sessions.prompt(session, `source:${id}`, text, wake ? { wake: summary } : { inject: summary }) } catch (error) {
+            if ((error as { code?: unknown } | undefined)?.code === 'session/not-found') return false
+            throw error
+          }
+          return true
+        } }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
@@ -262,6 +282,7 @@ export class Runtime extends Service implements SourceHost {
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
+    dispatchToken(this.machine.stateDir)
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
     if (!await this.setup.run(this.store.settings())) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
@@ -269,7 +290,10 @@ export class Runtime extends Service implements SourceHost {
     }
     this.sessions.install()
     this.executor.install()
-    await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    if (this.adoptedMaster) await this.sessions.restoreMaster()
+    else await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    await this.sessions.attachWorkers()
+    this.installMasterCommand()
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
@@ -280,12 +304,93 @@ export class Runtime extends Service implements SourceHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, setup, passes } = this
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,
+      get masterId() { return runtime.masterId }, rebindMaster: (id, expected) => runtime.rebindMaster(id, expected),
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
+      context: kind => runtime.context(kind),
+      dispatchToken: () => dispatchToken(runtime.machine.stateDir),
       checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+  }
+  /** The exact owner-authored command is host control, not an instruction passed to a model. */
+  private installMasterCommand(): void {
+    this.disposers.push(this.ctx.on('agent/pre-step', async ({ agent, messages, signal, step }, next) => {
+      const [message] = messages
+      if (step !== 1 || messages.length !== 1 || !message || !isMasterCommand(message)
+        || ticketOfSession(agent.id) !== undefined || agent.session.header.parentSession !== undefined) return next()
+      let text: string
+      try {
+        const result = await this.rebindMaster(agent.id, this.masterId, { agent, signal })
+        text = result.changed ? `已将当前会话设为 SuperAgent 主 Session（${agent.id}）。飞书绑定和工单保持不变。`
+          : `当前会话已经是 SuperAgent 主 Session（${agent.id}）。`
+      } catch (error) {
+        text = error instanceof MasterRebindError ? `未切换 SuperAgent 主 Session：${error.message}`
+          : '未能完成 SuperAgent 主 Session 换绑，请检查插件日志。'
+        if (!(error instanceof MasterRebindError)) this.ctx.logger.warn('SuperAgent master rebind failed: %s', String(error))
+      }
+      if (!signal.aborted && !this.closing()) {
+        // `inject` queues a next-step context; this control turn has no model step. Publish the receipt directly.
+        agent.session.append('user/message', freezeMessage({ role: 'user', id: MessageId(`dsh-superagent:master-command:${message.id}`),
+          content: [{ type: 'text', text }], source: { kind: 'dsh-superagent', form: 'notice', summary: text } }), { surfaceOp: 'append' })
+      }
+      return { kind: 'reject' }
+    }))
+  }
+  /** Compare-and-swap the live entry point, never the deployment, source instances, or worker sessions. */
+  rebindMaster(sessionId: string, expectedMasterId: string, command?: { agent: Agent; signal: AbortSignal }): Promise<MasterRebindResult> {
+    if (this.rebinding || expectedMasterId !== this.masterId) return Promise.reject(new MasterRebindError(409, '主会话正在切换或已变更，请重试。'))
+    const previous = this.masterId
+    if (sessionId === previous) return Promise.resolve({ masterId: previous, previousMasterId: previous, changed: false })
+    return this.rebinding = this.switchMaster(sessionId, previous, command).finally(() => { this.rebinding = undefined })
+  }
+  private async switchMaster(sessionId: string, previous: string, command?: { agent: Agent; signal: AbortSignal }): Promise<MasterRebindResult> {
+    if (!this.configured() || this.closing()) throw new MasterRebindError(409, 'SuperAgent 未就绪。')
+    if (ticketOfSession(sessionId) !== undefined) throw new MasterRebindError(400, '不能使用工单执行会话作为主会话。')
+    const resumeDelivery = this.effects.hold(MASTER_EFFECTS)
+    let resumeOnIdle = false
+    try {
+      const result = command ? { agent: command.agent } : await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
+      if ('error' in result) throw new MasterRebindError(404, '目标会话不存在或无法打开。')
+      const target = result.agent
+      if (target.session.header.parentSession !== undefined || target.session.header.agentPreset === WORKER_PRESET) {
+        throw new MasterRebindError(400, '不能使用子代理或工单执行会话作为主会话。')
+      }
+      await Promise.all(MASTER_EFFECTS.map(kind => this.effects.idle(kind)))
+      const old = await this.ctx.sessionController.resolveAgent(previous as SessionId)
+      if ('error' in old && old.error.code !== 'session/not-found') throw new MasterRebindError(409, '无法确认旧主会话的待处理消息。')
+      const previousAgent = 'agent' in old ? old.agent : undefined
+      const verify = () => {
+        if (this.closing() || command?.signal.aborted) throw new MasterRebindError(409, '换绑已取消。')
+        if (this.ctx.agents.get(target.id) !== target || (!command && target.status !== 'idle')) {
+          throw new MasterRebindError(409, '目标会话正在运行或已关闭，请稍后重试。')
+        }
+        if (this.ctx.agents.get(previous as SessionId) !== previousAgent
+          || (previousAgent && (previousAgent.status !== 'idle' || previousAgent.inbox.nextTurn.length
+            // Passive notices were accepted by the old Session. They stay there, without blocking the handoff.
+            || previousAgent.inbox.nextStep.some(message => !('form' in message.source) || message.source.form !== 'notice')))
+          || this.store.threads.active().some(thread => thread.evaluating?.delivered)) {
+          throw new MasterRebindError(409, '旧主会话还有待处理消息或研判，请处理完后重试。')
+        }
+      }
+      verify()
+      await this.sessions.adoptMaster(target, previousAgent, () => {
+        verify()
+        this.store.atomic(() => {
+          this.store.set(KV.runtime.masterId, sessionId)
+          this.store.set(KV.runtime.masterAdopted, true)
+        })
+        this.activeMasterId = sessionId
+        this.adoptedMaster = true
+      })
+      if (command) {
+        // A delivery steered into the no-model control turn would stay in its inbox without waking the next turn.
+        resumeOnIdle = true
+        void target.whenIdle().then(resumeDelivery, resumeDelivery)
+      }
+      return { masterId: sessionId, previousMasterId: previous, changed: true }
+    } finally { if (!resumeOnIdle) resumeDelivery() }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
@@ -293,6 +398,7 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
+      await this.rebinding?.catch(() => {})
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })

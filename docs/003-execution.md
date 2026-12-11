@@ -38,6 +38,8 @@ A handoff to a person frees the slot immediately and leaves the Report in effect
 
 At handoff, subagents stop. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 30-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
 
+On DSH 0.2.3-alpha.3, a Worker delegates through a separate Agent. Handoff drains the delegation tree and releases that Agent. The Worker keeps its Session and shell jobs. A later delegation resumes the delegation Session, and DSH's native subagent section continues to display its catalog inside the Worker Session panel.
+
 A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
 
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
@@ -209,6 +211,10 @@ A message is dropped only when its Source no longer listens to the conversation,
 The Sources answer that for a deleted Issue or a locked conversation on GitHub, and for a recalled message or one Feishu no longer finds on Feishu.
 
 A reply to a review comment that no longer exists goes to the pull request's conversation instead.
+
+The local Source's Channel puts each message into the main Session's history without waking it, labelled as a local dispatch's acknowledgement, reply or notice, at most once per message id; while the main Session cannot take it, such as before it exists, the message is retried. It is never dropped.
+
+A dispatch from a Super Agent Dispatcher Session carries that Session's id as its Channel's address, stored with the Trigger and with each queued message, so it holds across restarts. Its Ticket's messages go back into that Session at most once per message id: an acknowledgement into its history, any other message as a notice that wakes it so it can relay the message to the deployer. While that Session cannot take a message, it is retried; once the Session no longer exists, the message goes into the main Session instead, saying so. The deployer's replies there become Triggers from `owner` on the same Thread, which reach the Tickets that follow it as any person's message on a Ticket's Thread does. A reply names the Thread or Ticket it is for, among that Session's own dispatches; with several and no target, the Dispatcher refuses rather than guess. A reply for one Ticket on a Thread that several follow says which one it is for, and the others' Executors hand it back. A reply no Ticket takes, such as after a person stopped it, goes to the main Session as a new request. As on every Channel, only acknowledgements, answers, questions and results go out; progress stays internal.
 
 A dropped message keeps its record, with when and why it was dropped and the Ticket it was for, so it is never queued again; a dropped acknowledgement reads as dropped, not sent.
 ### Pause processing

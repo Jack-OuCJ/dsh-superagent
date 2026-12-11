@@ -23,6 +23,8 @@ export function health(state: Health['state'], code: HealthCode, values: Record<
 }
 export interface SourceHost {
   readonly sources: SourceRegistry
+  /** The id of the main Session, which a Source tool tells apart from the Sessions that call it; absent where none runs. */
+  readonly masterId?: string
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }
@@ -62,8 +64,25 @@ export interface SourceContext {
     /** Reports that a followed Thread closed at `at`; each open ticket following it ends once no `own` Thread remains open and no resumed work is still running. */
     threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void
   }
-  triggers: { get(id: string): Trigger | undefined; /** The newest Trigger on a Thread. */ latest(thread: string): Trigger | undefined }
+  triggers: {
+    get(id: string): Trigger | undefined
+    /** The newest Trigger on a Thread. */
+    latest(thread: string): Trigger | undefined
+    /** The tickets a Trigger reached on intake, by the Threads they follow; none for a Trigger that reached none or is unknown. */
+    reached(id: string): string[]
+  }
   notify(message: OutboundMessage): void
+  /**
+   * Puts `text` into the main Session's history under `id`, at most once per id and without waking it, labelled `summary`.
+   * @throws while the main Session cannot receive it, such as before it exists; the caller retries.
+   */
+  mainSession(id: string, text: string, summary: string): Promise<void>
+  /**
+   * Puts `text` into DSH Session `session` under `id`, at most once per id and labelled `summary`: as a notice that wakes it
+   * for its next turn when `wake`, else into its history without waking it.
+   * @returns false when the Session does not exist (any more); throws while it cannot receive it otherwise, and the caller retries.
+   */
+  session(session: string, id: string, text: string, summary: string, wake: boolean): Promise<boolean>
   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
   report(entry: string, health: Health): void
 }

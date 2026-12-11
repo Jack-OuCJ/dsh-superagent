@@ -245,3 +245,13 @@ describe('overrides of built-in parts', () => {
     })
   })
 })
+
+it('scopes the main Session to the Home Repo\'s projects and has it route a local dispatch, never ignore it', () => {
+  const main = composePrompt(defaultPrompts(), 'orchestrator')
+  expect(main).toContain('route requests for the projects in the Home Repo\'s repository index (repos/README.md in ~/Projects/home-repo)')
+  expect(main).not.toContain('requests for the deployment\'s repository')
+  expect(main).toContain('A local dispatch (source local) is the deployer\'s own instruction')
+  expect(main).toContain('Never ignore a local dispatch (source local): accept it, or attach it to the ticket it names; when it leaves a decision open, accept it anyway and its worker asks the deployer with human_action.')
+  // Workers never route, so the rule is the main Session's alone.
+  expect(composePrompt(defaultPrompts(), 'worker')).not.toContain('Never ignore a local dispatch')
+})
