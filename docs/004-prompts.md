@@ -76,7 +76,11 @@ From strongest to weakest:
 
 The preset registers a separate [prompt section](../src/dispatcher.ts). For dispatches it checks only the repository index. It marks an uncertain repository `待 Orchestrator 判断` and dispatches without guessing.
 
-It reads source only when explicitly asked to diagnose a problem, find where to change it, or investigate first. That inspection is read-only. The Executor owns implementation design.
+The Dispatcher reads source only on an explicit request to diagnose a problem, find where to change it, investigate first, or discuss requirements or an approach. That inspection is read-only.
+
+If the deployer asks to discuss or investigate first, the Dispatcher does that before dispatching. Discussion alone does not start a Ticket.
+
+If the deployer asks to proceed, the Dispatcher forwards the confirmed decisions. The Executor works out the implementation.
 
 `superagent_dispatch` takes a title and Markdown body, not files. The Dispatcher includes attachment and screenshot links or paths the receiving Sessions can open.
 

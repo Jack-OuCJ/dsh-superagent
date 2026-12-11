@@ -66,10 +66,20 @@ async function ask(ticket: { ticketId: string; worker: string }, question: strin
 it('instructs the Dispatcher to hand off requests without inspecting source by default', async () => {
   const a = await dispatcher('dispatcher-a')
   const prompt = a.sections.find(section => section.name === 'dsh-superagent-dispatcher')?.text()
-  expect(prompt).toContain('use only the repository index')
+  expect(prompt).toContain('dispatch it directly unless they ask to discuss or investigate first.')
+  expect(prompt).toContain('Use only the repository index')
   expect(prompt).toContain('Do not read or search project source code')
   expect(prompt).toMatch(/Only if the deployer explicitly asks .* may you inspect source code read-only/)
   expect(prompt).toContain('待 Orchestrator 判断')
+})
+
+it('allows read-only source inspection for an explicit discussion without treating it as a dispatch', async () => {
+  const a = await dispatcher('dispatcher-a')
+  const prompt = a.sections.find(section => section.name === 'dsh-superagent-dispatcher')?.text()
+  expect(prompt).toMatch(/Only if the deployer explicitly asks .* discuss requirements or work out an approach together may you inspect source code read-only/)
+  expect(prompt).toContain('discuss options and trade-offs with the deployer')
+  expect(prompt).toContain('A discussion alone is not a dispatch request.')
+  expect(prompt).toContain('When the deployer asks you to proceed, carry over only the decisions they confirmed.')
 })
 
 it('runs a dispatch end to end in its Dispatcher Session: question, answer on the same ticket, result', async () => {
