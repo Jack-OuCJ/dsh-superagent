@@ -868,6 +868,19 @@ it('reports each setup problem where the operator fixes it, and checks the agent
   expect(next.feishuProblem).toMatchObject({ place: 'feishu', code: 'feishuUserIdentity', values: { mode: 'off' } })
 })
 
+it('rechecks a previous repository name after a settings rename and ignores unreadable older settings revisions', async () => {
+  const { store } = runtime, settings = store.settings(), github = settings.sources.github!
+  const prior = store.settingsHistory(1)[0]!
+  // Historical snapshots from older schemas need not have the current settings shape.
+  store.set<unknown>(KV.settings.version(prior.revision), { ...prior, settings: {} })
+  store.saveSettings({ ...settings, sources: { ...settings.sources, github: { ...github, config: { ...github.config, repository: 'acme/old-widgets' } } } })
+  answers[`${AGENT()} api repos/acme/old-widgets --jq {name: .full_name, push: .permissions.push}`] = '{"name":"acme/widgets","push":true}'
+  const next = await restart()
+  await next.ready
+  expect(next.configured()).toBe(true)
+  expect(next.deployment).toMatchObject({ repository: 'acme/widgets', repositoryAliases: ['acme/old-widgets'] })
+})
+
 it('reports a failure to write the agent environment as environmentFailed and leaves this process\'s environment as it was', async () => {
   await runtime.stop()
   // The shim directory cannot be made: a file has its name.

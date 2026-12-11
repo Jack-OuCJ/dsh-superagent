@@ -2,6 +2,8 @@
 import { threadKey, type Thread, type Ticket, type Trigger } from '../../core/index.ts'
 import type { ThreadFilter } from '../api.ts'
 import type { TextCache } from '../cache.ts'
+import { findReferences } from '../links.ts'
+import type { GithubRepositoryNames } from '../../sources/github-trigger.ts'
 import { awaitingEval, channelLink, dayAgo, decisionView, newestFirst, page, snapshot, threadSummary, threadTitle, ticketLine,
   ticketSummary, triggerView, type ViewHost } from './records.ts'
 import { attribute } from './text.ts'
@@ -56,12 +58,12 @@ export type ThreadDetailView = NonNullable<ReturnType<typeof threadDetail>>
  * Searches triggers, threads, and tickets by text, ID, source-extracted references (e.g., `#N`, URLs), or cached Feishu AppLinks.
  * @param links - Feishu message AppLinks cached since startup, keyed by chat and message ID.
  */
-export function search(host: ViewHost, query: string, links: Pick<TextCache, 'entries'>) {
+export function search(host: ViewHost, query: string, links: Pick<TextCache, 'entries'>, github?: GithubRepositoryNames) {
   const { store, sources } = host
   const value = query.trim()
   if (!value) return { tickets: [], items: [], threads: [] }
   const view = snapshot(host)
-  const named = sources.find(value)
+  const named = findReferences({ store, sources }, value, undefined, github)
   const terms = new Set([value, ...named.terms])
   for (const [name, url] of links.entries()) if (url === value) terms.add(name.split(':').at(-1)!)
   const found = new Map<string, Trigger>()

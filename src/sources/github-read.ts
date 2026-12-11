@@ -2,7 +2,8 @@
 import { z } from 'zod'
 import type { ThreadFact } from '../core/index.ts'
 import { validItems, type Commands, type Tally } from '../infra/commands.ts'
-import { CommentSchema, IssueSchema, isHumanLogin, reviewPlace, type GithubComment } from './github-trigger.ts'
+import { CommentSchema, githubThreadAddress, IssueSchema, isHumanLogin, matchesGithubRepository, recordedRepository, reviewPlace,
+  type GithubComment } from './github-trigger.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 
 const CheckSchema = z.looseObject({ name: z.string(), status: z.string(), conclusion: z.string().nullable() })
@@ -165,6 +166,11 @@ export const githubThreadContext: ThreadContext<unknown> = {
       return { messages: [message], body: { status: 'branch_ci', messages: [message] }, status: 'branch_ci' }
     }
     const number = Number(trigger.meta.number)
+    const declared = recordedRepository(trigger.meta, trigger.url ?? trigger.channel?.address.url)
+    const qualified = githubThreadAddress(`github:${trigger.threads[0]?.id ?? ''}`)?.repository
+    if ([declared, qualified].some(repository => repository && !matchesGithubRepository(repository, commands.deployment))) {
+      throw new Error('GitHub context belongs to a different repository')
+    }
     if (trigger.meta.kind === 'inline' && typeof trigger.meta.commentId === 'number') {
       const thread = await reviewThread(commands, number, trigger.meta.commentId)
       const messages = threadMessages(thread, item => item.html_url ?? String(item.id))
