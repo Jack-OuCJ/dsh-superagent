@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { stat } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { z } from 'zod'
@@ -22,6 +23,12 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+
+/** Optional DSH working-directory service (available on DSH 0.2.3+) used to rebind an existing Worker Session after archival. */
+interface WorkingDirectoryHost {
+  get?(session: Agent['session']): string
+  set?(agent: Agent, path: string, signal?: AbortSignal): Promise<string>
+}
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -194,6 +201,17 @@ export class Sessions {
       result = await ctx.sessionController.resolveAgent(sessionId)
     }
     if ('error' in result) throw result.error
+    if (role === 'worker') {
+      const workingDirectory = (ctx as unknown as { workingDirectory?: WorkingDirectoryHost }).workingDirectory
+      if (workingDirectory?.set) {
+        const currentCwd = workingDirectory.get?.(result.agent.session)
+        if (currentCwd && currentCwd !== cwd
+          && !await stat(currentCwd).then(info => info.isDirectory(), () => false)
+          && await stat(cwd).then(info => info.isDirectory(), () => false)) {
+          await workingDirectory.set(result.agent, cwd, this.host.lifetime)
+        }
+      }
+    }
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)

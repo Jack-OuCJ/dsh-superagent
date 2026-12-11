@@ -1273,7 +1273,7 @@ it('keeps the shared dated parent directory when one concurrent prepare fails be
   expect(runtime.store.tickets.get(ticketB.id)!.assignments.at(-1)!.state).toBe('running')
 })
 
-it('relocates a missing legacy flat workspace when archived uniquely under a dated subdirectory, and skips ambiguous matches', async () => {
+it('relocates a missing legacy flat workspace when archived uniquely under a dated subdirectory, rebinds a missing Session cwd, and skips ambiguous matches', async () => {
   const { ticket, sessionId } = await acceptedTicket(feishu('14', '@bot 历史归档恢复'))
   await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'need retry' })
   const archiveRoot = join(directory, 'archive-work')
@@ -1285,13 +1285,43 @@ it('relocates a missing legacy flat workspace when archived uniquely under a dat
   const { root: _omitted, ...legacyExecution } = stored.execution!
   runtime.store.tickets.save({ ...stored, execution: { ...legacyExecution, directory: oldFlatDir } })
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: 'exit 9' } })
+  // Simulate DSH 0.2.3+ workingDirectory whose persisted cwd still points at the removed flat path.
+  let sessionCwd = oldFlatDir
+  let failOnce = true
+  const setWorkingDir = vi.fn(async (_agent: unknown, next: string) => {
+    if (failOnce) { failOnce = false; throw new Error('temporary cwd error') }
+    sessionCwd = next
+    return next
+  })
+  const runtimeCtx = (runtime.sessions as unknown as { ctx: { reflect: { provide: (name: string, value: unknown) => void } } }).ctx
+  runtimeCtx.reflect.provide('workingDirectory', { get: () => sessionCwd, set: setWorkingDir })
   subprocess.spawn.mockClear()
 
+  // First retry relocates the ticket directory in Store, then fails during workingDirectory.set.
   await runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
   expect(subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === 'sh')).toBe(false)
   expect(runtime.store.tickets.get(ticket.id)!.execution).toMatchObject({ directory: archivedDir, root: archiveRoot })
+  expect(setWorkingDir).toHaveBeenCalledWith(agents.get(sessionId), archivedDir, expect.any(AbortSignal))
+  expect(sessionCwd).toBe(oldFlatDir)
+
+  // Second retry still detects the missing Session cwd even though ticket.execution.directory is already updated.
+  await runtime.engine.retryTicket(ticket.id)
+  await runtime.idle()
+  expect(sessionCwd).toBe(archivedDir)
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running')
+  expect(runtime.ticketEnvironment(runtime.store.tickets.get(ticket.id)!)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ key: 'DSH_SUPERAGENT_DIR', value: archivedDir }),
+  ]))
+
+  // An existing custom Session cwd is preserved without being overwritten on resume.
+  const otherExistingDir = join(directory, 'manual-existing-cwd')
+  mkdirSync(otherExistingDir, { recursive: true })
+  sessionCwd = otherExistingDir
+  setWorkingDir.mockClear()
+  await runtime.sessions.ensure(sessionId, archivedDir, ticket.title, 'worker')
+  expect(setWorkingDir).not.toHaveBeenCalled()
+  expect(sessionCwd).toBe(otherExistingDir)
 
   // Ambiguous matches across two dated folders do not guess; prepare runs as usual.
   await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'ambiguous' })
