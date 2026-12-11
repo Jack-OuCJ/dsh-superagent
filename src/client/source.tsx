@@ -9,7 +9,7 @@ import { usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
-import { CheckSetupButton, Hint, LabelValue, LoadState, SetupMessage, StatusHead, When } from './widgets.tsx'
+import { CheckSetupButton, ExternalLink, Hint, LabelValue, LoadState, Section, SetupMessage, StatusHead, When } from './widgets.tsx'
 
 function SourceCard({ source }: { source: SourceView }) {
   const { t, call } = usePanel()
@@ -30,7 +30,11 @@ function SourceCard({ source }: { source: SourceView }) {
     labels={source.labels}
     refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
     onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
-  const advanced = source.fields.filter(spec => spec.advanced)
+  const visible = source.fields.filter(spec => {
+    const list = spec.whenListEmpty && value.config[spec.whenListEmpty]
+    return !Array.isArray(list) || !list.length
+  })
+  const advanced = visible.filter(spec => spec.advanced)
   return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
       <div className="dt-card-head">
@@ -47,7 +51,7 @@ function SourceCard({ source }: { source: SourceView }) {
         <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
       </div>}
       {!source.installed && <Hint>{t('sourceNotInstalledHint')}</Hint>}
-      {source.installed && source.fields.filter(spec => !spec.advanced).map(field)}
+      {source.installed && visible.filter(spec => !spec.advanced).map(field)}
       {source.installed && advanced.length > 0 && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advancedOpen}
         onToggle={() => setAdvancedOpen(!advancedOpen)}>
         <div className="dt-disclosure-body">{advanced.map(field)}</div>
@@ -92,6 +96,21 @@ function DroppedReplies({ items }: { items: DroppedReply[] }) {
     </div>
   </DisclosureRow>
 }
+function MentionInbox({ inbox }: { inbox: NonNullable<SourceStatusRow['mentionInbox']> }) {
+  const { t } = usePanel()
+  return <Section title={t('githubMentionInbox')} count={inbox.items.length} hint={t('githubMentionInboxHint')}>
+    <Hint>{t('githubMentionReadOnly')}</Hint>
+    <Hint>{inbox.repositories.join(t('listSeparator'))}</Hint>
+    {inbox.items.length ? <ul className="dt-list">{inbox.items.map(item => <li key={item.id} className="dt-row">
+      <div className="dt-row-main">
+        <div className="dt-row-title"><ExternalLink href={item.url}>{item.repository} #{item.number} · {item.title}</ExternalLink></div>
+        <div className="dt-row-meta"><Tag tone="neutral">{t(item.isPr ? 'githubMentionPr' : 'githubMentionIssue')}</Tag>
+          <span>@{item.author}</span><When at={item.at} /></div>
+        <div className="dt-clamp">{item.preview}</div>
+      </div>
+    </li>)}</ul> : <Hint>{t('githubMentionNone')}</Hint>}
+  </Section>
+}
 function SourceRow({ source }: { source: SourceStatusRow }) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
@@ -133,6 +152,7 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
           </div></li>)}</ul>
         </div>
       </DisclosureRow>}
+      {source.mentionInbox && <MentionInbox inbox={source.mentionInbox} />}
       {dropped.length > 0 && <DroppedReplies items={dropped} />}
     </div>
   </li>

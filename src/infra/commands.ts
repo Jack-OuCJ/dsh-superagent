@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
-import type { Deployment } from '../deployment.ts'
+import { GithubRepositorySchema, type Deployment } from '../deployment.ts'
 
 const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
@@ -91,10 +91,23 @@ export class Commands {
     const pages = z.array(z.array(z.unknown())).parse(await this.gh(['api', this.path(path), '--paginate', '--slurp']))
     return validItems(item, pages.flat(), tally)
   }
-  private path(path: string): string {
+  /** Read-only endpoints used by the mention inbox. The caller supplies a repository from its configured list. */
+  mentionReads(repository: string) {
+    const repo = GithubRepositorySchema.parse(repository)
+    const read = (path: string, ...flags: string[]) => this.run(this.deployment.github.cli, ['api', this.path(path, repo), '--method', 'GET', ...flags])
+    return {
+      included: (path: string) => read(path, '--include'),
+      one: async <T>(schema: z.ZodType<T>, path: string) => schema.parse(JSON.parse(await read(path))),
+      pages: async <T>(item: z.ZodType<T>, path: string) => {
+        const pages = z.array(z.array(z.unknown())).parse(JSON.parse(await read(path, '--paginate', '--slurp')))
+        return validItems(item, pages.flat())
+      },
+    }
+  }
+  private path(path: string, repository = this.repository): string {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)
     if (outside) throw new Error('GitHub calls are restricted to the configured repository')
-    return path ? `repos/${this.repository}/${path}` : `repos/${this.repository}`
+    return path ? `repos/${repository}/${path}` : `repos/${repository}`
   }
   /**
    * Runs the Feishu bot's `lark-cli` and returns the JSON `data` payload.

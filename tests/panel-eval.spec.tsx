@@ -67,7 +67,7 @@ it('keeps the Policy to its rules and each Source\'s part, in that Source\'s own
   expect(text()).toContain('名单内的人 @ 机器人或私聊机器人，总是明确的请求')
   await click(find(zh['source.github'], '.dt-subtab'))
   expect(text()).toContain('能发起工作的 GitHub 账号')
-  expect(text()).toContain('名单里的账号在 Issue 或评论里 @ 智能体的账号。')
+  expect(text()).toContain('仅在单仓库工作模式下，名单里的账号在 Issue 或评论里 @ 智能体。')
   // A saved account shows as its id; only a row being added is a field.
   expect(all('.dt-part .dt-rows-item .dt-row-label').map(label => label.textContent)).toEqual(['alice'])
 })
