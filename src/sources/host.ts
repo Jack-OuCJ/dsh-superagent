@@ -64,7 +64,13 @@ export interface SourceContext {
     /** Reports that a followed Thread closed at `at`; each open ticket following it ends once no `own` Thread remains open and no resumed work is still running. */
     threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void
   }
-  triggers: { get(id: string): Trigger | undefined; /** The newest Trigger on a Thread. */ latest(thread: string): Trigger | undefined }
+  triggers: {
+    get(id: string): Trigger | undefined
+    /** The newest Trigger on a Thread. */
+    latest(thread: string): Trigger | undefined
+    /** The tickets a Trigger reached on intake, by the Threads they follow; none for a Trigger that reached none or is unknown. */
+    reached(id: string): string[]
+  }
   notify(message: OutboundMessage): void
   /**
    * Puts `text` into the main Session's history under `id`, at most once per id and without waking it, labelled `summary`.

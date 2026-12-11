@@ -66,7 +66,8 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       bindThread: (id, thread, own) => { deps.engine.bindThread(id, thread, own) },
       threadClosed: (thread, outcome, at) => { deps.engine.threadClosed(thread, outcome, at) },
     },
-    triggers: { get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0] },
+    triggers: { get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0],
+      reached: id => store.triggers.disposition(id)?.fanout ?? [] },
     notify: message => { deps.outbox.send(message) },
     mainSession: async (id, text, summary) => {
       if (!deps.mainSession) throw new Error('No main Session receives Source messages here')

@@ -145,17 +145,19 @@ export function replyThread(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'st
 
 /**
  * Takes in the deployer's reply in Dispatcher Session `session` as a Trigger on the Thread `replyThread` picks, which reaches
- * the tickets that follow it as a person's message on their Thread does.
- * @returns The Trigger's id and Thread, or undefined when the Engine filtered it, as it does while the Source is off.
+ * every ticket that follows it, as a person's message on their Thread does, a ticket a person stopped excepted. One that
+ * reaches no ticket goes to the main Session as a new request on the Thread.
+ * @returns The Trigger's id and Thread, and the tickets it reached, or undefined when the Engine filtered it, as it does
+ * while the Source is off.
  * @throws ReplyTargetError as `replyThread` does.
  */
-export async function replyLocal(ctx: Pick<SourceContext, 'receive' | 'threads' | 'tickets' | 'state'>, session: string, text: string,
-  target: { thread?: string | undefined; ticket_id?: string | undefined }, id = randomUUID(), at = new Date().toISOString()):
-  Promise<{ trigger_id: string; thread: string } | undefined> {
+export async function replyLocal(ctx: Pick<SourceContext, 'receive' | 'threads' | 'tickets' | 'state' | 'triggers'>, session: string,
+  text: string, target: { thread?: string | undefined; ticket_id?: string | undefined }, id = randomUUID(), at = new Date().toISOString()):
+  Promise<{ trigger_id: string; thread: string; reached: string[] } | undefined> {
   const thread = replyThread(ctx, session, target)
   const trigger = localReply(text, thread, session, at, id)
   if (await ctx.receive(trigger) === 'filtered') return undefined
-  return { trigger_id: trigger.id, thread: `${LOCAL}:${thread}` }
+  return { trigger_id: trigger.id, thread: `${LOCAL}:${thread}`, reached: ctx.triggers.reached(trigger.id) }
 }
 
 /** The text a reply on the local Channel reaches the main Session with: what it is, its ticket and Thread, then the message. */

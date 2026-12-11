@@ -86,7 +86,8 @@ it('runs a dispatch end to end in its Dispatcher Session: question, answer on th
   const tickets = h.runtime.store.tickets.list().length
   const answer = await a.reply({ text: 'Yes, desktop too.' })
   await h.runtime.idle()
-  expect(answer).toMatchObject({ thread: ticket.thread, tickets: [{ ticket_id: ticket.ticketId, state: 'open', question: 'Desktop too?' }] })
+  expect(answer).toEqual({ trigger_id: expect.any(String), thread: ticket.thread,
+    delivered_to: [{ ticket_id: ticket.ticketId, title: 'Fix the footer', state: 'open', question: 'Desktop too?' }] })
   expect(h.relays(ticket.worker)).toEqual([expect.objectContaining({ trigger_id: answer.trigger_id, text: 'Yes, desktop too.' })])
   expect(h.runtime.store.triggers.disposition(answer.trigger_id as string)).toMatchObject({ fanout: [ticket.ticketId] })
   expect(h.candidates()).toEqual([])
@@ -142,6 +143,20 @@ it('locates a reply among one Dispatcher\'s dispatches by thread or ticket, and 
   expect(byThread.thread).toBe(first.thread)
   expect(h.relays(second.worker).map(item => item.text)).toEqual(['About the header.'])
   expect(h.relays(first.worker).map(item => item.text)).toEqual(['About the footer.'])
+})
+
+it('says so when a reply reaches no ticket, as after a person stopped it, and the main Session assesses it as a new request', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const ticket = await dispatched(a, 'Fix the footer')
+  h.runtime.engine.stopTicket(ticket.ticketId)
+  h.deliveries.mockClear()
+  const reply = await a.reply({ text: 'Try again, differently.' })
+  await h.runtime.idle()
+  expect(reply).toEqual({ trigger_id: expect.any(String), thread: ticket.thread, delivered_to: [],
+    note: expect.stringContaining('the main Session assesses it as a new request') })
+  expect(h.relays(ticket.worker)).toEqual([])
+  expect(h.candidates()).toEqual([reply.trigger_id])
 })
 
 it('keeps the reply address across a restart, delivers a pending message there once, and falls back to the main Session once it is gone', async () => {

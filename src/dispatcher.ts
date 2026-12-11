@@ -62,8 +62,9 @@ export function dispatcherTools(host: SourceHost) {
         return { trigger_id: triggerId, thread: `${LOCAL}:${thread}`, note: 'Its replies come back to this Session; continue it with superagent_reply on this thread.' }
       } },
     { name: 'superagent_reply', schema: ReplySchema,
-      description: 'Pass the deployer\'s answer or addition on to one of this Session\'s dispatches, which reaches the ticket that follows it. '
-        + 'Name its thread or ticket_id; without either, it goes to this Session\'s only dispatch and is refused when there are several.',
+      description: 'Pass the deployer\'s answer or addition on to one of this Session\'s dispatches: it reaches every ticket that follows the '
+        + 'dispatch\'s thread, usually one, or, when none does, the main Session as a new request. Name its thread or ticket_id; without '
+        + 'either, it goes to this Session\'s only dispatch and is refused when there are several.',
       run: async (session: string, args: z.infer<typeof ReplySchema>) => {
         const context = source(host)
         let sent
@@ -72,8 +73,9 @@ export function dispatcherTools(host: SourceHost) {
           throw error
         }
         if (!sent) throw new Error(OFF)
-        const dispatch = dispatcherThreads(context, session).find(item => item.thread === sent.thread)
-        return { ...sent, tickets: dispatch?.tickets ?? [] }
+        const tickets = dispatcherThreads(context, session).find(item => item.thread === sent.thread)?.tickets ?? []
+        return { trigger_id: sent.trigger_id, thread: sent.thread, delivered_to: tickets.filter(ticket => sent.reached.includes(ticket.ticket_id)),
+          ...sent.reached.length ? {} : { note: 'No ticket takes it, such as one a person stopped: the main Session assesses it as a new request on this thread.' } }
       } },
     { name: 'superagent_dispatches', schema: ListSchema,
       description: 'List this Session\'s dispatches, newest first, with the tickets that follow each and their open questions.',
