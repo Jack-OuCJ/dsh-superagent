@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { key } from '../src/core/index.ts'
 import { DISPATCHER_PRESET, DISPATCHER_PROMPT, apply as applyDispatcher } from '../src/dispatcher.ts'
-import { LOCAL, LOCAL_KIND, OWNER, apply as applyLocal } from '../src/sources/local.ts'
+import { DISPATCHER_THREADS, LOCAL, LOCAL_KIND, OWNER, apply as applyLocal, dispatchLocal } from '../src/sources/local.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
@@ -143,6 +143,46 @@ it('locates a reply among one Dispatcher\'s dispatches by thread or ticket, and 
   expect(byThread.thread).toBe(first.thread)
   expect(h.relays(second.worker).map(item => item.text)).toEqual(['About the header.'])
   expect(h.relays(first.worker).map(item => item.text)).toEqual(['About the footer.'])
+})
+
+it('lists and continues only dispatches whose stored Trigger names the Session, so a crash between the two leaves nothing half-owned', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const ticket = await dispatched(a, 'Fix the footer')
+  const context = h.runtime.context(LOCAL_KIND)
+  // A Thread recorded before a crash that stored no Trigger, and another Session's Thread copied into this Session's list.
+  const other = await dispatcher('dispatcher-b')
+  const foreign = await other.dispatch({ title: 'Fix the header', body: 'Please.' })
+  context.state.set(DISPATCHER_THREADS('dispatcher-a'), [...context.state.get(DISPATCHER_THREADS('dispatcher-a'))!, 'never-stored',
+    (foreign.thread as string).slice('local:'.length)])
+  expect((await a.list({})).dispatches).toEqual([expect.objectContaining({ thread: ticket.thread })])
+  expect(await a.reply({ text: 'x', thread: 'local:never-stored' })).toMatchObject({ refused: 'Thread local:never-stored is not a dispatch of this Session' })
+  expect(await a.reply({ text: 'x', thread: foreign.thread })).toMatchObject({ refused: `Thread ${foreign.thread} is not a dispatch of this Session` })
+  // The only dispatch of its own stays the default target.
+  expect(await a.reply({ text: 'Yes.' })).toMatchObject({ thread: ticket.thread })
+  // A dispatch the Engine filters is taken off the list again.
+  const filtered = { receive: async () => 'filtered' as const, threads: context.threads, state: context.state, atomic: context.atomic }
+  expect(await dispatchLocal(filtered, { title: 'Off', body: 'Off.' }, 'off-thread', new Date().toISOString(), 'dispatcher-a')).toBeUndefined()
+  expect(context.state.get(DISPATCHER_THREADS('dispatcher-a'))).not.toContain('off-thread')
+})
+
+it('names the ticket a reply is for when several follow its thread, and reaches each, whose workers decide', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const first = await dispatched(a, 'Fix the footer'), second = await dispatched(a, 'Fix the header')
+  h.runtime.context(LOCAL_KIND).tickets.bindThread(second.ticketId, { source: LOCAL, id: first.thread.slice('local:'.length) }, false)
+  h.deliveries.mockClear()
+  const reply = await a.reply({ text: 'Desktop too.', ticket_id: first.ticketId })
+  await h.runtime.idle()
+  expect(reply.thread).toBe(first.thread)
+  const text = `For ticket ${first.ticketId}:\n\nDesktop too.`
+  expect(h.relays(first.worker).map(item => item.text)).toEqual([text])
+  expect(h.relays(second.worker).map(item => item.text)).toEqual([text])
+  // With one ticket on the thread, the deployer's words go on unchanged.
+  h.deliveries.mockClear()
+  await a.reply({ text: 'Dark mode too.', ticket_id: second.ticketId, thread: second.thread })
+  await h.runtime.idle()
+  expect(h.relays(second.worker).map(item => item.text)).toEqual(['Dark mode too.'])
 })
 
 it('says so when a reply reaches no ticket, as after a person stopped it, and the main Session assesses it as a new request', async () => {

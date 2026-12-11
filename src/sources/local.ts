@@ -74,21 +74,35 @@ export function localReply(text: string, thread: string, session: string, at: st
   }
 }
 
+/** Adds Thread `thread` to, or with `remove` takes it off, the dispatches Dispatcher Session `session` lists. */
+function index(ctx: Pick<SourceContext, 'state' | 'atomic'>, session: string, thread: string, remove = false): void {
+  ctx.atomic(() => {
+    const threads = (ctx.state.get(DISPATCHER_THREADS(session)) ?? []).filter(item => item !== thread)
+    ctx.state.set(DISPATCHER_THREADS(session), remove ? threads : [...threads, thread])
+  })
+}
 /**
  * Takes in one dispatch as a Trigger on a new Thread and names the Thread after its title. A dispatch from Dispatcher Session
- * `session` records the Thread among the Session's, whose replies its tickets' messages go back to.
+ * `session` records the Thread among the Session's first, so a Trigger whose replies go back to the Session is always one
+ * it can continue; a Thread recorded for a Trigger that was never stored is not the Session's (see `ownThreads`).
  * @returns The id of the Trigger, or undefined when the Engine filtered it, as it does while the Source is off.
  */
 export async function dispatchLocal(ctx: Pick<SourceContext, 'receive' | 'threads' | 'state' | 'atomic'>, dispatch: Dispatch,
-  thread = randomUUID(), at = new Date().toISOString(), session?: string): Promise<string | undefined> {
+  thread: string = randomUUID(), at = new Date().toISOString(), session?: string): Promise<string | undefined> {
   const trigger = localTrigger(dispatch, thread, at, session)
-  if (await ctx.receive(trigger) === 'filtered') return undefined
-  ctx.threads.describe(`${LOCAL}:${thread}`, { label: dispatch.title })
-  if (session) {
-    ctx.threads.patch(`${LOCAL}:${thread}`, { dispatcher: session })
-    ctx.atomic(() => ctx.state.set(DISPATCHER_THREADS(session), [...ctx.state.get(DISPATCHER_THREADS(session)) ?? [], thread]))
+  if (session) index(ctx, session, thread)
+  if (await ctx.receive(trigger) === 'filtered') {
+    if (session) index(ctx, session, thread, true)
+    return undefined
   }
+  ctx.threads.describe(`${LOCAL}:${thread}`, { label: dispatch.title })
+  if (session) ctx.threads.patch(`${LOCAL}:${thread}`, { dispatcher: session })
   return trigger.id
+}
+/** The Threads Dispatcher Session `session` dispatched, oldest first: those it recorded whose first Trigger names it as the reply address. */
+function ownThreads(ctx: Pick<SourceContext, 'state' | 'triggers'>, session: string): string[] {
+  return (ctx.state.get(DISPATCHER_THREADS(session)) ?? [])
+    .filter(thread => ctx.triggers.get(key(LOCAL, thread))?.channel?.address.session === session)
 }
 
 /** One dispatch of a Dispatcher Session: its Thread, title, first Trigger and the tickets that follow its Thread. */
@@ -105,8 +119,8 @@ function threadTickets(ctx: Pick<SourceContext, 'threads' | 'tickets'>, thread: 
   return [...ids].flatMap(id => ctx.tickets.get(id) ?? [])
 }
 /** The dispatches of Dispatcher Session `session`, newest first, with the tickets each reached. */
-export function dispatcherThreads(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'state'>, session: string): DispatcherThread[] {
-  return (ctx.state.get(DISPATCHER_THREADS(session)) ?? []).toReversed().map(thread => ({
+export function dispatcherThreads(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'state' | 'triggers'>, session: string): DispatcherThread[] {
+  return ownThreads(ctx, session).toReversed().map(thread => ({
     thread: `${LOCAL}:${thread}`,
     title: String(ctx.threads.get(`${LOCAL}:${thread}`)?.meta.label ?? ''),
     trigger_id: key(LOCAL, thread),
@@ -123,9 +137,9 @@ export class ReplyTargetError extends Error {}
  * a guess between several.
  * @throws ReplyTargetError when the target is not the Session's, does not match, or is ambiguous.
  */
-export function replyThread(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'state'>, session: string,
+export function replyThread(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'state' | 'triggers'>, session: string,
   target: { thread?: string | undefined; ticket_id?: string | undefined }): string {
-  const own = ctx.state.get(DISPATCHER_THREADS(session)) ?? []
+  const own = ownThreads(ctx, session)
   const named = target.thread?.trim().replace(/^local:/, '')
   if (named !== undefined && !own.includes(named)) throw new ReplyTargetError(`Thread ${target.thread} is not a dispatch of this Session`)
   const candidates = named !== undefined ? [named] : own
@@ -146,7 +160,8 @@ export function replyThread(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'st
 /**
  * Takes in the deployer's reply in Dispatcher Session `session` as a Trigger on the Thread `replyThread` picks, which reaches
  * every ticket that follows it, as a person's message on their Thread does, a ticket a person stopped excepted. One that
- * reaches no ticket goes to the main Session as a new request on the Thread.
+ * reaches no ticket goes to the main Session as a new request on the Thread. A reply for ticket `ticket_id` on a Thread that
+ * several tickets follow says which one it is for, so the others' workers can hand it back.
  * @returns The Trigger's id and Thread, and the tickets it reached, or undefined when the Engine filtered it, as it does
  * while the Source is off.
  * @throws ReplyTargetError as `replyThread` does.
@@ -155,7 +170,8 @@ export async function replyLocal(ctx: Pick<SourceContext, 'receive' | 'threads' 
   text: string, target: { thread?: string | undefined; ticket_id?: string | undefined }, id = randomUUID(), at = new Date().toISOString()):
   Promise<{ trigger_id: string; thread: string; reached: string[] } | undefined> {
   const thread = replyThread(ctx, session, target)
-  const trigger = localReply(text, thread, session, at, id)
+  const shared = target.ticket_id !== undefined && threadTickets(ctx, thread).length > 1
+  const trigger = localReply(shared ? `For ticket ${target.ticket_id}:\n\n${text}` : text, thread, session, at, id)
   if (await ctx.receive(trigger) === 'filtered') return undefined
   return { trigger_id: trigger.id, thread: `${LOCAL}:${thread}`, reached: ctx.triggers.reached(trigger.id) }
 }
