@@ -38,6 +38,8 @@ A handoff to a person frees the slot immediately and leaves the Report in effect
 
 At handoff, subagents stop. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 30-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
 
+On DSH 0.2.3-alpha.3, a Worker delegates through a separate Agent. Handoff drains the delegation tree and releases that Agent. The Worker keeps its Session and shell jobs. A later delegation resumes the delegation Session, and DSH's native subagent section continues to display its catalog inside the Worker Session panel.
+
 A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
 
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
@@ -209,6 +211,8 @@ A message is dropped only when its Source no longer listens to the conversation,
 The Sources answer that for a deleted Issue or a locked conversation on GitHub, and for a recalled message or one Feishu no longer finds on Feishu.
 
 A reply to a review comment that no longer exists goes to the pull request's conversation instead.
+
+The local Source's Channel puts each message into the main Session's history without waking it, labelled as a local dispatch's acknowledgement, reply or notice, at most once per message id; while the main Session cannot take it, such as before it exists, the message is retried. It is never dropped.
 
 A dropped message keeps its record, with when and why it was dropped and the Ticket it was for, so it is never queued again; a dropped acknowledgement reads as dropped, not sent.
 ### Pause processing

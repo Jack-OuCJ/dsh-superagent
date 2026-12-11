@@ -15,6 +15,8 @@ The Source records whether a message addresses the agent: `mention` for a mentio
 - Other human messages use the admission table for their receiving scope.
 - A bot on the Source's bot list can produce an inferred candidate, never an explicit request. Other bots are not admitted.
 
+A local dispatch (the `local` Source) comes from the deployer, actor `owner`, and is `direct`. The local Source's Policy names `owner` on its allowed list by default, so a dispatch is an explicit request. The host saves that default Policy part once the Source's plugin loads and setup is done, because the gate reads only saved settings; a part saved since, even with an empty list, is kept. The main Session must route a dispatch: `orchestrator_route` refuses to ignore one.
+
 ### Subscriptions: continuing existing work
 
 Every message on a subscribed Thread reaches its subscribed Tickets as context, including messages from bots and CI. This delivery bypasses the gate and grants no new authority. Each Ticket remains limited by its Mandate.
@@ -59,6 +61,7 @@ Each Source's Policy has an admission table. Its rows are receiving scopes:
 
 - **Feishu:** each configured chat, other chats the bot receives mentions from, and direct messages. Other chats are received only when **其他群** is set to **仅 @** on the Feishu card.
 - **GitHub:** new Issues, new pull requests, comments and the default branch's CI.
+- **Local dispatch:** one row whose only sender is `owner`, who always addresses the agent, so it offers no cell.
 
 A row has up to three cells. Each cell decides whether a message becomes an explicit request, an inferred candidate or nothing:
 
