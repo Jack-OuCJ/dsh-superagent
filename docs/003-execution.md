@@ -71,7 +71,7 @@ The prepare command and Executor instructions receive the same execution variabl
 | Variable | Registered by | Value |
 | --- | --- | --- |
 | `DSH_SUPERAGENT_DIR`, `DSH_SUPERAGENT_NAME`, `DSH_SUPERAGENT_TICKET` | Executor | The Ticket's directory, name and id. The name is the short English name followed by the first 12 characters of the id, and also names the directory |
-| `DSH_SUPERAGENT_BRANCH` | Executor | The Ticket's branch, `agent/<short name>` without the id. A short name another Ticket's branch already uses gets `-2`, `-3` and so on. Tickets created before branches were recorded use `agent/<name>` |
+| `DSH_SUPERAGENT_BRANCH` | Executor | The Ticket's branch, `agent/<short name>` without the id. A short name that another Ticket's branch or `agent/<name>` already uses gets `-2`, `-3` and so on. Tickets created before branches were recorded use `agent/<name>` |
 | `DSH_SUPERAGENT_BLOCKED_COMMANDS` | Executor | Commands the Executor may not run |
 | `DSH_SUPERAGENT_GITHUB_REPOSITORY` | GitHub | The Ticket's execution repository, `owner/name` |
 | `DSH_SUPERAGENT_GITHUB_ACCOUNT`, `DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL` | GitHub | The agent account and its commit email |

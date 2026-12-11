@@ -111,12 +111,15 @@ export function ticketBranchName(short: string, taken: ReadonlySet<string>): str
  * Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, branch, and assignment text.
  * The directory keeps the ticket id in its name to identify the Session; the branch carries only the short name, made
  * unique against `others`, every ticket recorded before it, ended ones included, since their branches may still exist.
+ * Each other ticket's `agent/<name>` is reserved too: a PR from a branch whose last segment is a ticket's name binds to that
+ * ticket (see `ticketBranch`), so a short name equal to another ticket's name must not yield that branch.
  */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
   stateDir: string, others: readonly Pick<Ticket, 'execution'>[] = []): Execution {
   const short = WorktreeNameSchema.parse(outcome.name ?? '')
   const name = ticketWorktreeName(short, ticket.id)
-  const branch = ticketBranchName(short, new Set(others.flatMap(other => other.execution ? [executionBranch(other.execution)] : [])))
+  const branch = ticketBranchName(short, new Set(others.flatMap(other => other.execution
+    ? [executionBranch(other.execution), `agent/${other.execution.name}`] : [])))
   const source = ticket.origin.triggerId
   const note = outcome.note ? `\nRouting note (not the source request): ${outcome.note}` : ''
   const ruleIds = ticket.mandate.basis.rules

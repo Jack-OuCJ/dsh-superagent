@@ -48,7 +48,7 @@
   - **有远程地址的 Git 仓库**：fetch 后从 `origin/<默认分支>` 创建 worktree `<dir>/<repo>`，分支为 `DSH_SUPERAGENT_BRANCH`；
   - **没有远程地址的 Git 仓库**：从本地默认分支创建 worktree；
   - **没有 Git 的目录**：不建 worktree，只在 `TICKET.md` 中列出原路径。
-- 分支名：Workspace 目录名是 `<英文短名>-<Ticket ID 前 12 位>`，用来识别会话；分支是 `agent/<英文短名>`，不带 ID。Ticket 创建时记下分支，与已有 Ticket（含已结束的）的分支重名时，依次追加 `-2`、`-3`。
+- 分支名：Workspace 目录名是 `<英文短名>-<Ticket ID 前 12 位>`，用来识别会话；分支是 `agent/<英文短名>`，不带 ID。Ticket 创建时记下分支，与已有 Ticket（含已结束的）的分支或 `agent/<name>` 重名时，依次追加 `-2`、`-3`。
 - PR 归属：Worker 账号开出的 PR，只要所在仓库在授权列表中，且分支等于 Ticket 记下的分支，就归属于对应 Ticket。分支最后一段等于带 ID 的 `<name>` 时也归属，兼容旧 Ticket 的 `agent/<name>` 分支。Ticket 的全部 PR 关闭后结束。
 - 同一时间只允许一个未结束的 Ticket 修改某个本地目录。主 Session 路由时检查冲突，有冲突就排队或追问。
 

@@ -914,6 +914,9 @@ describe('the Executor\'s parts', () => {
     expect(ticketExecution(ticket, accept('fix-typo'), settings, '/state', [...others({ name: 'fix-typo-aaaaaaaaaaaa', branch: 'agent/fix-typo' },
       { name: 'fix-typo-bbbbbbbbbbbb', branch: 'agent/fix-typo-2' }), { execution: undefined }]).branch).toBe('agent/fix-typo-3')
     expect(ticketExecution(ticket, accept('fix-typo'), settings, '/state', others({ name: 'fix-typo-2' })).branch).toBe('agent/fix-typo')
+    // A short name equal to another ticket's name, whose last segment that ticket also claims, is not given that branch.
+    expect(ticketExecution(ticket, accept('fix-a1b2c3d4e5f6'), settings, '/state', others({ name: 'fix-a1b2c3d4e5f6', branch: 'agent/fix' })).branch)
+      .toBe('agent/fix-a1b2c3d4e5f6-2')
     expect(ticketBranchName('fix-typo', new Set(['agent/fix-typo', 'agent/fix-typo-3']))).toBe('agent/fix-typo-2')
     // A short name that already ends in a number gets its own suffix.
     expect(ticketBranchName('fix-2', new Set(['agent/fix-2']))).toBe('agent/fix-2-2')
