@@ -28,7 +28,7 @@ export function declaredVariables(sources: SourceRegistry, settings?: Settings):
 }
 
 export function environmentOf(input: { deployment: Deployment; sources: SourceRegistry; settings: Settings;
-  ticket?: { id: string; name: string; directory: string; branch: string }; trigger?: Trigger; originThread?: Thread }): Variable[] {
+  ticket?: { id: string; name: string; directory: string; branch: string; repository?: string }; trigger?: Trigger; originThread?: Thread }): Variable[] {
   const { deployment, sources, settings, ticket, trigger, originThread } = input
   const executor: Record<string, string> = { DSH_SUPERAGENT_BLOCKED_COMMANDS: settings.executor.blockedCommands.join(' '), ...ticket ? { DSH_SUPERAGENT_DIR: ticket.directory, DSH_SUPERAGENT_NAME: ticket.name, DSH_SUPERAGENT_TICKET: ticket.id,
     DSH_SUPERAGENT_BRANCH: ticket.branch } : {} }
@@ -36,8 +36,8 @@ export function environmentOf(input: { deployment: Deployment; sources: SourceRe
   for (const { kind, environment, config } of sources.environments(settings)) {
     let target = deployment, origin = trigger
     if (ticket && kind.kind === GITHUB) {
-      const scope = githubExecutionScope(deployment, trigger, originThread)
-      // A disabled or conflicting origin must not silently point the worker at the primary repository.
+      const scope = githubExecutionScope(deployment, trigger, originThread, ticket.repository)
+      // A disabled, conflicting or no longer configured repository must not silently point the worker at the primary repository.
       target = { ...deployment, repository: scope?.repository ?? '' }
       if (!scope || (trigger?.source !== GITHUB && trigger?.source !== 'github-issue')) origin = undefined
     }
@@ -47,12 +47,12 @@ export function environmentOf(input: { deployment: Deployment; sources: SourceRe
   return result
 }
 
-/** Combines a ticket's fixed directory, name, branch, and origin trigger with the deployment's current settings. */
+/** Combines a ticket's fixed directory, name, branch, execution repository and origin trigger with the deployment's current settings. */
 export function ticketEnvironment(input: { deployment: Deployment; sources: SourceRegistry; settings: Settings; ticket: Ticket;
   trigger?: Trigger; originThread?: Thread }) {
   const { ticket, trigger, ...rest } = input
   const values = { id: ticket.id, name: ticket.execution?.name ?? '', directory: ticket.execution?.directory ?? '',
-    branch: ticket.execution ? executionBranch(ticket.execution) : '' }
+    branch: ticket.execution ? executionBranch(ticket.execution) : '', ...ticket.execution?.repository ? { repository: ticket.execution.repository } : {} }
   return environmentOf({ ...rest, ticket: values, ...trigger?.id === ticket.origin.triggerId ? { trigger } : {} })
 }
 export function environmentLines(variables: Variable[]): string {

@@ -38,7 +38,7 @@ import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { githubChannelRepository, githubThreadTarget } from '../sources/github-channel.ts'
 import { githubContextRepository } from '../sources/github-read.ts'
-import { recordedRepository } from '../sources/github-trigger.ts'
+import { githubRepositoryScope, recordedRepository } from '../sources/github-trigger.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -176,7 +176,15 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         target: ticket => {
           const origin = store.triggers.get(ticket.origin.triggerId)
-          if (!origin || !githubOrigin(origin)) return undefined
+          if (!origin || !githubOrigin(origin)) {
+            // The directory of a ticket not from GitHub need not be a checkout of its repository, which its worker may choose
+            // later, so nothing is verified; a chosen repository removed from the settings stops it, as an origin's does.
+            const chosen = ticket.execution?.repository
+            if (chosen && (!setup.configured() || !githubRepositoryScope(setup.deployment, chosen))) {
+              throw new Error(`The ticket’s GitHub repository ${chosen} is no longer available for execution`)
+            }
+            return undefined
+          }
           if (!githubReady(origin)) throw new Error('The ticket’s GitHub repository is no longer available for execution')
           const repository = githubContextRepository(origin, setup.deployment, triggerThread(origin))!
           return setup.deployment.repositories?.find(target => target.repository === repository)

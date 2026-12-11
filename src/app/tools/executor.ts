@@ -1,9 +1,9 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
-import { IM_WORDS } from '../../infra/text.ts'
-import { claimPull, executionScopeOf, readPull, threadInScope } from '../../sources/github-pull.ts'
-import { SOURCE } from '../../sources/github-trigger.ts'
+import { liveTicket, threadKey, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { IM_WORDS, sameName } from '../../infra/text.ts'
+import { chooseExecutionRepository, claimPull, readPull, threadInScope, ticketScopeOf } from '../../sources/github-pull.ts'
+import { githubThreadAddress, SOURCE } from '../../sources/github-trigger.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
@@ -12,7 +12,7 @@ import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
 export interface ExecutorToolsHost {
-  readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
+  readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
@@ -22,7 +22,7 @@ export interface ExecutorToolsHost {
 }
 
 function executionScope(ctx: Pick<SourceContext, 'deployment' | 'threads' | 'triggers'>, ticket: Ticket) {
-  const scope = executionScopeOf(ctx, ctx.triggers.get(ticket.origin.triggerId))
+  const scope = ticketScopeOf(ctx, ticket)
   if (!scope) throw new Error('The ticket has no configured GitHub execution repository')
   return scope
 }
@@ -30,7 +30,28 @@ function executionGithub(ctx: SourceContext, ticket: Ticket): SourceContext {
   const scope = executionScope(ctx, ticket)
   return { ...ctx, repositoryScope: scope, commands: scope.legacyKeys ? ctx.commands : ctx.commands.forRepository(scope.repository) }
 }
-
+/**
+ * The execution repository a worker reports, resolved among the configured ones: `{ repository }` to record, undefined standing
+ * for the primary repository, or undefined when the ticket already works there. A ticket from GitHub keeps its origin's, and
+ * a ticket that follows a pull request keeps the repository it follows it in.
+ * @throws when `requested` is not a configured repository, or the ticket cannot move to it.
+ */
+function repositoryChange(ctx: SourceContext, ticket: Ticket, requested: string): { repository: string | undefined } | undefined {
+  const origin = ctx.triggers.get(ticket.origin.triggerId), ref = origin?.threads[0]
+  const chosen = chooseExecutionRepository(ctx.deployment, origin, ref && ctx.threads.get(threadKey(ref)), requested)
+  if ('refused' in chosen) throw new Error(chosen.refused)
+  const current = ticketScopeOf(ctx, ticket)
+  const next = ticketScopeOf(ctx, withRepository(ticket, chosen.repository))
+  if (current && next && sameName(current.repository, next.repository)) return undefined
+  const followed = ticket.follows?.find(item => githubThreadAddress(item.thread))
+  if (followed) throw new Error(`The ticket already follows ${followed.thread}, so it stays in ${current?.repository ?? 'its repository'}`)
+  return { repository: chosen.repository }
+}
+function withRepository(ticket: Ticket, repository: string | undefined): Ticket {
+  if (!ticket.execution) return ticket
+  const { repository: _old, ...execution } = ticket.execution
+  return { ...ticket, execution: repository ? { ...execution, repository } : execution }
+}
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
   return [
@@ -71,7 +92,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const source = args.thread.slice(0, at)
         if (source === SOURCE) {
           const { deployment, threads, triggers } = host.github
-          const scope = executionScope({ deployment, threads, triggers }, ticket)
+          const scope = executionScope({ deployment, threads, triggers }, host.store.tickets.get(ticketId) ?? ticket)
           if (!threadInScope({ deployment, threads, repositoryScope: scope }, args.thread)) {
             throw new Error('GitHub thread belongs to a different repository than the ticket')
           }
@@ -98,16 +119,22 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         summary: z.string().min(1),
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
-        pr_number: z.number().int().positive().nullish().describe(`PR number in DSH_SUPERAGENT_GITHUB_REPOSITORY: its source PR, or one by ${host.github.deployment.github.login} from this ticket's branch (DSH_SUPERAGENT_BRANCH).`),
+        pr_number: z.number().int().positive().nullish().describe(`PR number in DSH_SUPERAGENT_GITHUB_REPOSITORY, or in repository when given: its source PR, or one by ${host.github.deployment.github.login} from this ticket's branch (DSH_SUPERAGENT_BRANCH).`),
+        repository: z.string().trim().min(1).optional().describe('For a ticket that did not start on GitHub, when its work and PR go to another configured repository than DSH_SUPERAGENT_GITHUB_REPOSITORY names: that repository, owner/name, which becomes DSH_SUPERAGENT_GITHUB_REPOSITORY. Report it once you know it, before or with pr_number; a ticket that follows a PR keeps its repository.'),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
-        const github = args.pr_number != null ? executionGithub(host.github, current) : undefined
+        const change = args.repository !== undefined ? repositoryChange(host.github, current, args.repository) : undefined
+        const target = change ? withRepository(current, change.repository) : current
+        const github = args.pr_number != null ? executionGithub(host.github, target) : undefined
         const pull = github && args.pr_number != null ? await readPull(github, args.pr_number, signal) : undefined
-        // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
+        // Record the repository, claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
+          // The ticket may have followed a PR while the PR was read: check the move again.
+          const moved = args.repository !== undefined ? repositoryChange(host.github, host.store.tickets.get(ticketId) ?? current, args.repository) : undefined
+          if (moved) host.engine.executionRepository(ticketId, moved.repository)
           const refused = github && pull && claimPull(github, ticketId, pull)
           if (refused) throw new Error(refused)
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
@@ -117,7 +144,8 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const relay = reportRelay(updated, report)
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'
-          return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }
+          const repository = args.repository !== undefined ? { repository: ticketScopeOf(host.github, updated)?.repository ?? '' } : {}
+          return { reported: true, notification, ...repository, ...(updated.attention ? { attention: updated.attention } : {}) }
         })
       },
     }),
