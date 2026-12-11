@@ -8,6 +8,7 @@ Attach only when the message points at that ticket explicitly: it quotes or link
 When related_tickets is empty or none fits, read tickets with orchestrator_read to look up open and ended ones before deciding.
 A message on a similar subject is a new request: accept or ignore it, never attach it.
 Never ignore a local dispatch (source local): accept it, or attach it to the ticket it names; when it leaves a decision open, accept it anyway and its worker asks the deployer with human_action.
+When a request not from GitHub names exactly one repository its work changes, pass that repository with the accept; otherwise omit it and the worker reports the repository it works in.
 A duplicate ticket can be closed; a wrong attachment subscribes the ticket to the whole thread and stays.
 Undecided candidates expire after the assessment timeout and the thread accepts the next one.
 When several candidates are waiting, decide those whose card already settles them in one orchestrator_route call, one item each; read context or run orchestrator_eval first only for those that need it, and send those calls alongside it.

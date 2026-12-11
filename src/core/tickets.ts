@@ -413,6 +413,19 @@ export class Tickets extends EnginePart {
     this.repo.threads.save(thread)
     return true
   }
+  /**
+   * Record the repository an open ticket's work goes to (see `Execution.repository`); undefined for the default one.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  executionRepository(ticketId: string, repository: string | undefined): Ticket {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (!ticket.execution || ticket.execution.repository === repository) return ticket
+    const { repository: _old, ...execution } = ticket.execution
+    const updated: Ticket = { ...ticket, execution: repository ? { ...execution, repository } : execution, updatedAt: this.now() }
+    this.repo.tickets.save(updated)
+    return updated
+  }
   /** Subscribe a ticket to a Thread; later Triggers on it reach the ticket as Inputs, as the ticket's own once it was for context. */
   private subscribe(ticketId: string, ref: ThreadRef): void {
     const thread = this.thread(ref)

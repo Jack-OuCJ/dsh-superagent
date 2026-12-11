@@ -6,7 +6,7 @@ import { sameName } from '../infra/text.ts'
 import { githubNumber, githubThreadTarget, githubUrlMatches } from './github-channel.ts'
 import { githubContextRepository } from './github-read.ts'
 import { githubPage, githubRepositoryScope, githubThread, githubThreadAddress, primaryGithubScope,
-  SOURCE, UserSchema, type GithubScope } from './github-trigger.ts'
+  SOURCE, UserSchema, type GithubRepositories, type GithubScope } from './github-trigger.ts'
 import type { SourceContext } from './host.ts'
 
 const PullSchema = z.looseObject({
@@ -49,15 +49,51 @@ export function threadInScope(ctx: GithubThreads, key: string): boolean {
   return !!target && sameScope(githubRepositoryScope(ctx.deployment, target.repository), scopeOf(ctx))
 }
 
-/** The origin, never a later mention or context subscription, fixes a ticket's execution repository. */
-export function githubExecutionScope(deployment: Deployment, origin?: Trigger, thread?: Thread): GithubScope | undefined {
-  if (!origin || (origin.source !== SOURCE && origin.source !== 'github-issue')) return githubRepositoryScope(deployment)
+/**
+ * A ticket's execution repository. A ticket from GitHub works in its origin's repository; a later mention or context
+ * subscription never changes it. Any other ticket, such as a local dispatch or a Feishu request, works in the repository
+ * `chosen` for it (see `Execution.repository`), else in the primary repository. A chosen repository that is no longer
+ * configured gives none, rather than falling back to another repository.
+ */
+export function githubExecutionScope(deployment: Deployment, origin?: Trigger, thread?: Thread, chosen?: string): GithubScope | undefined {
+  if (!githubOrigin(origin)) return chosen ? githubRepositoryScope(deployment, chosen) : githubRepositoryScope(deployment)
   const repository = githubContextRepository(origin, deployment, thread)
   return repository ? githubRepositoryScope(deployment, repository) : undefined
 }
-export function executionScopeOf(ctx: GithubThreads, origin?: Trigger): GithubScope | undefined {
+const githubOrigin = (origin?: Trigger): origin is Trigger => !!origin && (origin.source === SOURCE || origin.source === 'github-issue')
+export function executionScopeOf(ctx: GithubThreads, origin?: Trigger, chosen?: string): GithubScope | undefined {
   const ref = origin?.threads[0]
-  return githubExecutionScope(ctx.deployment, origin, ref && ctx.threads.get(threadKey(ref)))
+  return githubExecutionScope(ctx.deployment, origin, ref && ctx.threads.get(threadKey(ref)), chosen)
+}
+/** The execution repository of an existing ticket, as `githubExecutionScope` gives it. */
+export const ticketScopeOf = (ctx: GithubThreads & { triggers: Pick<SourceContext['triggers'], 'get'> }, ticket: Pick<Ticket, 'origin' | 'execution'>) =>
+  executionScopeOf(ctx, ctx.triggers.get(ticket.origin.triggerId), ticket.execution?.repository)
+/** Every repository a ticket may work in: the primary repository and the additional ones that passed setup. */
+export function configuredRepositories(deployment: GithubRepositories): string[] {
+  return [...deployment.primaryUnavailable ? [] : [deployment.repository], ...(deployment.repositories ?? []).map(entry => entry.repository)]
+}
+/**
+ * Resolves `requested`, an `owner/name` or a bare name that only one configured repository has, to the configured repository a
+ * ticket not from GitHub works in: `repository` is its canonical name, or undefined for the primary repository, which such a
+ * ticket uses without one. A ticket from GitHub works only in its origin's repository, so it takes `requested` only when that
+ * names the same one, and then records nothing. `refused` explains why `requested` cannot be the ticket's repository.
+ */
+export function chooseExecutionRepository(deployment: Deployment, origin: Trigger | undefined, thread: Thread | undefined, requested: string):
+  { repository?: string } | { refused: string } {
+  const configured = configuredRepositories(deployment)
+  const name = requested.trim()
+  const named = name.includes('/') ? name : configured.filter(item => sameName(item.split('/')[1] ?? '', name))
+  const scope = typeof named === 'string' ? githubRepositoryScope(deployment, named) : named.length === 1 ? githubRepositoryScope(deployment, named[0]!) : undefined
+  if (!scope) {
+    const list = configured.length ? configured.join(', ') : 'none'
+    return { refused: `${name} is not a configured GitHub repository${typeof named === 'string' || !named.length ? '' : ' with a unique name'}; configured: ${list}` }
+  }
+  if (githubOrigin(origin)) {
+    const own = githubExecutionScope(deployment, origin, thread)
+    return own && sameName(own.repository, scope.repository) ? {}
+      : { refused: `A ticket from GitHub works in its origin's repository${own ? `, ${own.repository}` : ''}` }
+  }
+  return scope.legacyKeys ? {} : { repository: scope.repository }
 }
 /** Validate both the PR response's base repository and the stored identity of its thread. */
 function pullInScope(ctx: SourceContext, pr: Pull, scope: GithubScope): boolean {
@@ -101,7 +137,7 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
   const scope = scopeOf(ctx)
   if (!pullInScope(ctx, pr, scope)) return 'PR does not belong to the configured GitHub repository'
   const origin = ctx.triggers.get(ticket.origin.triggerId)
-  const ticketScope = executionScopeOf(ctx, origin)
+  const ticketScope = executionScopeOf(ctx, origin, ticket.execution?.repository)
   if (!sameScope(ticketScope, scope) || ticket.follows?.some(item => githubThreadAddress(item.thread) && !threadInScope(ctx, item.thread))) {
     return 'PR belongs to a different repository than the ticket'
   }
@@ -140,7 +176,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   if (ended) closePull(ctx, pr, scope)
   else {
     const candidates = agentPull(pr, ctx.deployment, scope) ? ctx.tickets.open().filter(ticket =>
-      ownsBranch(ctx, ticket, pr.head.ref) && sameScope(executionScopeOf(ctx, ctx.triggers.get(ticket.origin.triggerId)), scope)) : []
+      ownsBranch(ctx, ticket, pr.head.ref) && sameScope(ticketScopeOf(ctx, ticket), scope)) : []
     const ticket = candidates.length === 1 ? candidates[0]! : undefined
     // A PR the ticket followed until it closed, and that is open again, is followed again.
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)

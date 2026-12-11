@@ -54,7 +54,7 @@ Before the first Assignment, if the Ticket directory does not exist, the prepare
 
 A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again.
 
-For a checkout made with `git worktree`, select the local clone using `DSH_SUPERAGENT_GITHUB_REPOSITORY`. The worktree inherits the clone's `origin`.
+The prepare command runs before the Executor starts, so it sees the repository chosen on acceptance, not one the Executor reports later. For a checkout made with `git worktree`, select the local clone using `DSH_SUPERAGENT_GITHUB_REPOSITORY`. The worktree inherits the clone's `origin`.
 
 ### Concurrency
 
@@ -78,7 +78,16 @@ The prepare command and Executor instructions receive the same execution variabl
 | `DSH_SUPERAGENT_GITHUB_NUMBER`, `DSH_SUPERAGENT_GITHUB_PR_HEAD` | GitHub | The Issue or pull request that started the Ticket, and its head ref when it is a pull request |
 | `DSH_SUPERAGENT_FEISHU_BOT`, `DSH_SUPERAGENT_FEISHU_CHAT` | Feishu | The bot, and the chat that started the Ticket |
 
-A GitHub Ticket uses the repository of its originating Trigger. Later messages and context Threads do not change it. Manual dispatch and non-GitHub Sources use the primary repository.
+A GitHub Ticket uses the repository of its originating Trigger. Later messages and context Threads do not change it.
+
+Any other Ticket, such as a local dispatch or a Feishu request, uses one of the configured repositories that passed setup. Two steps can choose it:
+
+- When the request names exactly one repository to change, the main Session passes it as `repository` on the `orchestrator_route` accept. A full `owner/name` works, and so does a bare name that only one configured repository has.
+- The Executor passes `repository` to `orchestrator_report` once it knows where the work goes, before or with `pr_number`. `DSH_SUPERAGENT_GITHUB_REPOSITORY`, `github/` reads and PR binding follow from then on. A Ticket that already follows a PR keeps its repository.
+
+Without a choice, the Ticket uses the primary repository, as before. A repository that is not configured is refused with the configured list, and nothing changes. If a chosen repository is later removed from the settings, the Ticket has no execution repository: `DSH_SUPERAGENT_GITHUB_REPOSITORY` is empty and reports with `pr_number` fail. It never falls back to the primary repository.
+
+A Ticket has one execution repository. If the work also needs a PR in another repository, open it there, but only the PR in the execution repository binds to the Ticket and decides when it ends.
 
 If setup could not verify the Ticket's repository, `DSH_SUPERAGENT_GITHUB_REPOSITORY` is empty. Reads of `github/` resources and reports with `pr_number` fail rather than switch repositories.
 

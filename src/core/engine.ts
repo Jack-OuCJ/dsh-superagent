@@ -215,6 +215,13 @@ export class Engine {
     return this.repo.atomic(() => this.tickets.followForContext(ticketId, thread))
   }
   /**
+   * An Executor's record of the repository its ticket's work goes to: see `Tickets.executionRepository`.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  executionRepository(ticketId: string, repository: string | undefined): Ticket {
+    return this.repo.atomic(() => this.tickets.executionRepository(ticketId, repository))
+  }
+  /**
    * A fact the main Session gives an open ticket's Executor: see `Tickets.note`.
    * @throws UserError when the ticket is unknown or has ended.
    */
@@ -267,4 +274,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository' | 'reply'>

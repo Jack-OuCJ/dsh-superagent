@@ -316,8 +316,11 @@ export interface Follow { thread: string; own: boolean; closed?: { at: string; o
  * What a ticket's Executor chose: its `name`, the short English name followed by the id prefix, which names its `directory`;
  * its assignment text; and `branch`, the git branch its work goes on, `agent/<short name>` made unique among tickets.
  * Tickets created before branches were recorded have no `branch` and use `agent/<name>` (see `executionBranch`).
+ * `repository` is the configured GitHub repository, `owner/name`, that a ticket not from GitHub works in, as the main Session
+ * chose it on accepting the ticket or its worker reported it; without one, such a ticket uses the primary repository. A ticket
+ * from GitHub always works in its origin's repository.
  */
-export interface Execution { name: string; directory: string; assignment: string; branch?: string }
+export interface Execution { name: string; directory: string; assignment: string; branch?: string; repository?: string }
 /** The git branch a ticket's work goes on: the recorded one, else `agent/<name>` as before branches were recorded. */
 export const executionBranch = (execution: Pick<Execution, 'name' | 'branch'>): string => execution.branch ?? `agent/${execution.name}`
 

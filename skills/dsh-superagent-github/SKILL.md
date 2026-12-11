@@ -5,6 +5,8 @@ description: Read GitHub issues, pull requests, reviews and CI using gh.
 
 Use `DSH_SUPERAGENT_GITHUB_REPOSITORY` for GitHub operations. If it is empty, do not substitute another repository. Pass its value as `--repo` when using `gh pr` or `gh issue`.
 
+A Ticket that did not start on GitHub may belong to another configured repository than `DSH_SUPERAGENT_GITHUB_REPOSITORY` names. Once you know which repository the work goes to, call `orchestrator_report` with that `repository` (`owner/name`), before or with `pr_number`; the variable then names it. A Ticket that already follows a PR keeps its repository.
+
 Push to `origin` only after checking that its push URL points to the execution repository.
 
 Use `orchestrator_read` for GitHub context. Unqualified paths use the Ticket's execution repository. An explicit path such as `github/repos/acme/gadgets/issues/42` must name the same repository.

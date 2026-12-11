@@ -215,8 +215,8 @@ const ROUTES: readonly Route[] = [
       const ticket = host.store.tickets.get(ticketId)
       if (!ticket) throw new UserError('unknownTicket')
       const origin = sourceTrigger(host, ticket), ref = origin?.threads[0]
-      const scope = githubExecutionScope(commands.deployment, origin, ref && host.store.threads.get(threadKey(ref)))
-      if (!scope) throw new Error('The ticket origin does not name an unambiguous configured GitHub repository')
+      const scope = githubExecutionScope(commands.deployment, origin, ref && host.store.threads.get(threadKey(ref)), ticket.execution?.repository)
+      if (!scope) throw new Error('The ticket\'s execution repository is not an unambiguous configured GitHub repository')
       commands = commands.forRepository(scope.repository)
     }
     const target = githubReadRequest(commands, read.resource, !!ticketId)

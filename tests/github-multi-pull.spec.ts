@@ -11,7 +11,7 @@ import { Engine, threadKey, type Ticket, type Trigger } from '../src/core/index.
 import { Commands } from '../src/infra/commands.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
-import { claimPull, observePull, pullEndNotices, pullNumbersFor, threadInScope, type Pull } from '../src/sources/github-pull.ts'
+import { chooseExecutionRepository, claimPull, observePull, pullEndNotices, pullNumbersFor, threadInScope, type Pull } from '../src/sources/github-pull.ts'
 import { branchCiTrigger, issueTrigger, primaryGithubScope, pullTrigger, type GithubScope } from '../src/sources/github-trigger.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -190,4 +190,62 @@ it('uses only the origin for Worker variables and rejects context follows in a d
   h.store.threads.save({ key: 'github:42', ref: { source: 'github', id: '42' }, subscriptions: [legacy.id], correlated: [], pending: [],
     createdAt: started, meta: { repository: 'someone/else' } })
   expect(h.env(legacy)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: '', DSH_SUPERAGENT_GITHUB_NUMBER: '', DSH_SUPERAGENT_GITHUB_PR_HEAD: '' })
+})
+
+const local = (id: string): Trigger => ({ id, source: 'local', threads: [{ source: 'local', id }], actor: { source: 'local', id: 'owner' },
+  human: true, at: started, text: '# Fix the docs\n\nThe change is in acme/gadgets.', channel: { source: 'local', thread: `local:${id}`, address: { thread: id } }, meta: {} })
+
+it('works a ticket not from GitHub in its chosen repository, binds only its PRs there and never falls back to the primary', async () => {
+  const h = fixture()
+  const chosen = h.save('chosen', local('dispatch-1')), plain = h.save('plain', local('dispatch-2'))
+  h.store.tickets.save({ ...chosen, execution: { ...chosen.execution!, repository: extra.repository } })
+  expect(h.env(h.store.tickets.get(chosen.id)!)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: extra.repository, DSH_SUPERAGENT_GITHUB_NUMBER: '' })
+  expect(h.env(plain)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: primary.repository })
+  // The same agent branch in both repositories: each PR binds the ticket that works in its repository.
+  const own = (scope: GithubScope) => ({ ...pull(scope, true), number: 43, html_url: `https://github.com/${scope.repository}/pull/43` })
+  await observePull(h.scoped, own(extra))
+  expect(h.store.tickets.get(chosen.id)?.follows).toEqual([{ thread: 'github:acme/gadgets:43', own: true }])
+  expect(h.store.tickets.get(plain.id)?.follows).toBeUndefined()
+  await observePull(h.ctx, own(primary))
+  expect(h.store.tickets.get(plain.id)?.follows).toEqual([{ thread: 'github:43', own: true }])
+  expect(h.store.tickets.get(chosen.id)?.follows).toEqual([{ thread: 'github:acme/gadgets:43', own: true }])
+  await observePull(h.scoped, { ...own(extra), state: 'closed', merged: true, merged_at: ended })
+  expect(h.store.tickets.get(chosen.id)?.ended?.outcome).toBe('merged')
+  expect(h.store.tickets.get(plain.id)?.ended).toBeUndefined()
+
+  // A chosen repository removed from the settings leaves the ticket without one, rather than on the primary.
+  const gone = h.save('gone', local('dispatch-3'))
+  h.store.tickets.save({ ...gone, execution: { ...gone.execution!, repository: 'acme/retired' } })
+  expect(h.env(h.store.tickets.get(gone.id)!)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: '' })
+  await expect(h.run(gone, 'orchestrator_report', { state: 'progress', summary: 'PR', pr_number: 43 })).rejects.toThrow('no configured GitHub execution repository')
+})
+
+it('keeps a ticket from GitHub in its origin\'s repository whatever repository is named for it', async () => {
+  const h = fixture()
+  const ticket = h.save('github', origin(extra, false))
+  expect(chooseExecutionRepository(testDeployment({ repository: primary.repository, repositories: [extra] }), origin(extra, false), undefined, primary.repository))
+    .toEqual({ refused: 'A ticket from GitHub works in its origin\'s repository, acme/gadgets' })
+  expect(chooseExecutionRepository(testDeployment({ repository: primary.repository, repositories: [extra] }), origin(extra, false), undefined, 'gadgets'))
+    .toEqual({})
+  await expect(h.run(ticket, 'orchestrator_report', { state: 'progress', summary: 'move', repository: primary.repository }))
+    .rejects.toThrow('works in its origin\'s repository')
+  // A stored choice never moves it either.
+  h.store.tickets.save({ ...ticket, execution: { ...ticket.execution!, repository: primary.repository } })
+  expect(h.env(h.store.tickets.get(ticket.id)!)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: extra.repository })
+})
+
+it('resolves a named repository among the verified ones, by owner/name or by a name only one of them has', () => {
+  const deployment = testDeployment({ repository: primary.repository, repositoryAliases: ['acme/old-widgets'],
+    repositories: [extra, { repository: 'other/widgets' }] })
+  const named = (name: string) => chooseExecutionRepository(deployment, local('d'), undefined, name)
+  expect(named('acme/gadgets')).toEqual({ repository: 'acme/gadgets' })
+  expect(named('ACME/Gadgets')).toEqual({ repository: 'acme/gadgets' })
+  expect(named('gadgets')).toEqual({ repository: 'acme/gadgets' })
+  // The primary repository, by its name or a verified alias, is the default, which needs no record.
+  expect(named('acme/widgets')).toEqual({})
+  expect(named('acme/old-widgets')).toEqual({})
+  expect(named('widgets')).toEqual({ refused: 'widgets is not a configured GitHub repository with a unique name; configured: acme/widgets, acme/gadgets, other/widgets' })
+  expect(named('acme/unknown')).toEqual({ refused: 'acme/unknown is not a configured GitHub repository; configured: acme/widgets, acme/gadgets, other/widgets' })
+  expect(chooseExecutionRepository({ ...deployment, primaryUnavailable: true }, local('d'), undefined, 'acme/widgets'))
+    .toEqual({ refused: 'acme/widgets is not a configured GitHub repository; configured: acme/gadgets, other/widgets' })
 })
