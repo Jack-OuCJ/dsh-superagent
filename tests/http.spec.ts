@@ -1,26 +1,32 @@
 import { expect, it } from 'vitest'
 import { z } from 'zod'
-import { registerHttp } from '../src/app/http.ts'
+import { DISPATCH_ROUTE, registerHttp } from '../src/app/http.ts'
+
+const TOKEN = 'a'.repeat(43)
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
 
-type Handler = (req: unknown, res: unknown) => Promise<void>
+type Handler = (req: unknown, res: unknown, peer?: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
 /** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
 function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
-  let handler: Handler = async () => {}
-  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
-  registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
-  return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
+  const handlers = new Map<string, Handler>()
+  const ctx = { webServer: { host, port: 3082, register: (route: { kind: string; path: string; auth?: string; handler: Handler }) => {
+    handlers.set(`${route.kind}:${route.path}:${route.auth ?? 'required'}`, route.handler); return () => {}
+  } } }
+  registerHttp(ctx as never, { ready: Promise.resolve(), dispatchToken: () => TOKEN, ...runtime } as unknown as HttpHost)
+  /** Calls the panel route with a signed-in Peer, or with `anonymous` the dispatch route as a script without one. */
+  return async (method: string, path: string, body?: unknown, headers: Headers = {}, anonymous = false) => {
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
     const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
       value]) => value !== undefined))
     const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    const handler = anonymous ? handlers.get(`exact:${DISPATCH_ROUTE}:anonymous`)! : handlers.get('prefix:/orchestrator:required')!
+    await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, anonymous ? undefined : {})
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
 }
@@ -125,4 +131,11 @@ it('takes a dispatch only as a same-origin request from this machine, and answer
   const answer = await call('POST', 'triggers', json)
   expect(answer).toEqual({ status: 202, body: { trigger_id: received[0] } })
   expect(await call('POST', 'triggers', 'not json')).toEqual({ status: 400, body: { error: 'The request body is not JSON' } })
+
+  // A script without a DSH sign-in reaches only the dispatch route, and only with the dispatch token.
+  const bearer = { authorization: `Bearer ${TOKEN}` }
+  expect(await call('POST', 'triggers', json, {}, true)).toMatchObject({ status: 401 })
+  expect(await call('POST', 'triggers', json, { authorization: `Bearer ${'b'.repeat(43)}` }, true)).toMatchObject({ status: 401 })
+  expect(await call('POST', 'triggers', json, { ...bearer, origin: 'http://evil.example' }, true)).toMatchObject({ status: 403 })
+  expect(await call('POST', 'triggers', json, bearer, true)).toEqual({ status: 202, body: { trigger_id: received[1] } })
 })

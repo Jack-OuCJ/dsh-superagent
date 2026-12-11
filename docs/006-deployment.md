@@ -184,7 +184,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 | `POST policy-sync/<source id>` | Syncs that Source's allowed list now: `policy`, the Source's part as saved |
 | `GET prompts`, `PUT prompts` with `{"config", "baseRevision"}` | Reads the prompt configuration: `current`, with its `revision` and `config`, `defaults`, `sections`, the team sections in the order Sessions read them, `skillName`, the pattern of a team skill's name, `builtin`, the names a team skill cannot take, and `skillPrefix`, which Sessions load a skill's name under. Or saves it: the new `revision` |
 | `POST tickets/<id>/retry`, `POST tickets/<id>/stop` | Retries or stops a Ticket, as the panel does |
-| `POST triggers` with `{"title", "body"}` | Dispatches work to the local Source as the deployer: 202 with `trigger_id`. `title` is 1–200 characters once trimmed, `body` Markdown of 1–20000 characters; each dispatch starts a new Thread. 404 while the Source's plugin is not loaded, 409 while the Source is off |
+| `POST triggers` with `{"title", "body"}` | Dispatches work to the local Source as the deployer: 202 with `trigger_id`. `title` is 1–200 characters once trimmed, `body` Markdown of 1–20000 characters; each dispatch starts a new Thread. A request without a DSH sign-in, such as a script's, must carry `Authorization: Bearer <token>`, where the token is the content of `dispatch-token` in the state directory, readable by the owner only; otherwise 401. 404 while the Source's plugin is not loaded, 409 while the Source is off |
 
 Health entries are grouped by responsibility:
 

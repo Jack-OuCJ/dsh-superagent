@@ -17,6 +17,7 @@ import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health, SourceContext } from '../sources/host.ts'
 import { DispatchSchema, LOCAL, LOCAL_KIND, dispatchLocal } from '../sources/local.ts'
+import { bearerMatches } from './dispatch-token.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
@@ -55,6 +56,8 @@ export interface HttpHost {
   ticketEnvironment(ticket: Ticket): Variable[]
   /** The context of a Source kind, through which the local Source's dispatches arrive. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
+  /** The secret a script presents to dispatch without a signed-in Peer. */
+  dispatchToken(): string
   checkSetup(): void
   requestPass(): void
   models(): Promise<ModelCatalog>
@@ -255,21 +258,31 @@ function match(table: Routes, method: string, segments: string[]) {
   }
   return undefined
 }
+/** The dispatch route, which scripts without a DSH sign-in reach by presenting the dispatch token. */
+export const DISPATCH_ROUTE = '/orchestrator/api/triggers'
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
+  // DSH admits the panel's routes with a signed-in Peer; the dispatch route also admits anonymous requests, which must carry the token.
+  const handler = async (req: IncomingMessage, res: ServerResponse, peer?: unknown) => {
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
+    if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+    if (peer === undefined && (url.pathname !== DISPATCH_ROUTE || !bearerMatches(req.headers.authorization, runtime.dispatchToken()))) {
+      json(res, 401, { error: 'A dispatch token is required' }); return
+    }
+    try {
+      await runtime.ready
+      const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
+      if (!route) throw new RouteError(404, 'Unknown operation')
+      const query = Object.fromEntries(url.searchParams)
+      json(res, route.status, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
+    } catch (error) { json(res, ...failure(error)) }
+  }
+  // DSH 0.2.3 admits a route by its `auth`; the 0.2.1 typings this package builds against predate the field, and older hosts ignore it.
+  const dispatchRoute = { kind: 'exact' as const, path: DISPATCH_ROUTE, auth: 'anonymous' as const, handler }
   const disposers = [
-    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
-      const url = new URL(req.url ?? '/', 'http://localhost')
-      if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
-      try {
-        await runtime.ready
-        const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
-        if (!route) throw new RouteError(404, 'Unknown operation')
-        const query = Object.fromEntries(url.searchParams)
-        json(res, route.status, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
-      } catch (error) { json(res, ...failure(error)) }
-    } })]
+    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler }),
+    ctx.webServer.register(dispatchRoute)]
   return () => { for (const dispose of disposers) dispose() }
 }
