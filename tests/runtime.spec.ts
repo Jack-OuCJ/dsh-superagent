@@ -3,7 +3,7 @@ import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
@@ -75,6 +75,7 @@ async function receive(trigger: Trigger, target = runtime) {
   return result
 }
 let services: Record<string, unknown>
+let createWorkspace: (cwd: string, title?: string) => Promise<{ id: string; title: string }>
 /** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
 let jobs: ReturnType<typeof jobRegistry>
 /** What worker commands of the startup checks print, by argv; an Error makes the command fail with its message. */
@@ -202,8 +203,15 @@ beforeEach(async () => {
     prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
     inspect: vi.fn(async () => ({ events: [] })),
   }
+  // The host registry uses the title only on first creation and reuses the record by path.
+  const workspaces = new Map<string, { id: string; title: string }>()
+  createWorkspace = vi.fn(async (cwd: string, title = basename(cwd)) => {
+    let workspace = workspaces.get(cwd)
+    if (!workspace) workspaces.set(cwd, workspace = { id: cwd, title })
+    return workspace
+  })
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: createWorkspace }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
@@ -238,6 +246,28 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
     thread: `feishu:${CHAT}:om_1`, text: trigger.text }) })
   expect(first.trigger).not.toHaveProperty('read')
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
+})
+
+it('uses the Ticket title only for a new Worker workspace and leaves the Session and Orchestrator titles alone', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  expect(createWorkspace).toHaveBeenCalledWith(ticket.execution!.directory, '[Agent] 修复回归')
+  expect(controller.rename).toHaveBeenCalledWith({ sessionId, title: '修复回归' })
+  expect(createWorkspace).toHaveBeenCalledWith(directory)
+})
+
+it('uses a single prefix when the Ticket title already starts with [Agent]', async () => {
+  const cwd = join(directory, 'prefixed-worker')
+  await runtime.sessions.ensure('prefixed-worker', cwd, '[Agent] [Agent] 修复回归', 'worker')
+  expect(createWorkspace).toHaveBeenCalledWith(cwd, '[Agent] 修复回归')
+})
+
+it.each(['existing-worker', '手动改名的工作区'])('preserves an existing workspace title (%s) when creating a Worker Session', async title => {
+  const cwd = join(directory, 'existing-worker')
+  const existing = await createWorkspace(cwd, title)
+  const sessionId = 'worker-existing-workspace'
+  await runtime.sessions.ensure(sessionId, cwd, '修复回归', 'worker')
+  expect(controller.create).toHaveBeenCalledWith(expect.objectContaining({ sessionId, workspaceId: existing.id }))
+  expect(await createWorkspace(cwd)).toMatchObject({ title })
 })
 
 it('fans a person\'s later thread message out to the live worker as context and tells the orchestrator, without an Eval', async () => {
