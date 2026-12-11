@@ -62,6 +62,8 @@
               edit: false
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
           - id: skill-filesystem
@@ -70,6 +72,9 @@
             name: '@deepseek-ai/dsh-tool-skill'
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
           - id: compaction
             name: cordis:group
             group: true
