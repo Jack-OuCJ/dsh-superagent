@@ -109,3 +109,20 @@ it('validates both IDs and requires local management authorization before rebind
   expect(await call('PUT', 'main-session', body)).toEqual({ status: 200, body: { masterId: 'target', previousMasterId: 'old', changed: true } })
   expect(seen).toEqual([['target', 'old']])
 })
+
+it('takes a dispatch only as a same-origin request from this machine, and answers 202 with its Trigger id', async () => {
+  const received: unknown[] = []
+  const call = serve({
+    sources: { kind: (id: string) => id === 'local' ? { kind: 'local' } : undefined },
+    context: () => ({ config: () => ({}), receive: (trigger: { id: string }) => { received.push(trigger.id); return 'stored' },
+      threads: { describe: () => {} } }),
+  })
+  const json = { title: 'Fix the footer', body: 'It overlaps the menu.' }
+  for (const headers of [{ 'x-orchestrator-request': undefined }, { host: 'evil.example:3082' }, { origin: 'http://evil.example' }]) {
+    expect(await call('POST', 'triggers', json, headers), JSON.stringify(headers)).toMatchObject({ status: 403 })
+  }
+  expect(received).toEqual([])
+  const answer = await call('POST', 'triggers', json)
+  expect(answer).toEqual({ status: 202, body: { trigger_id: received[0] } })
+  expect(await call('POST', 'triggers', 'not json')).toEqual({ status: 400, body: { error: 'The request body is not JSON' } })
+})

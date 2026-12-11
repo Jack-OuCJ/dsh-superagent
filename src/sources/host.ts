@@ -61,6 +61,11 @@ export interface SourceContext {
   }
   triggers: { get(id: string): Trigger | undefined; /** The newest Trigger on a Thread. */ latest(thread: string): Trigger | undefined }
   notify(message: OutboundMessage): void
+  /**
+   * Puts `text` into the main Session's history under `id`, at most once per id and without waking it, labelled `summary`.
+   * @throws while the main Session cannot receive it, such as before it exists; the caller retries.
+   */
+  mainSession(id: string, text: string, summary: string): Promise<void>
   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
   report(entry: string, health: Health): void
 }

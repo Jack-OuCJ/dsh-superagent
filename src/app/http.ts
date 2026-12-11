@@ -15,7 +15,8 @@ import { MasterRebindError, type MasterRebindResult } from './master-command.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
-import type { Health } from '../sources/host.ts'
+import type { Health, SourceContext } from '../sources/host.ts'
+import { DispatchSchema, LOCAL, LOCAL_KIND, dispatchLocal } from '../sources/local.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
@@ -52,15 +53,17 @@ export interface HttpHost {
   configured(): boolean
   links(): LinkTarget
   ticketEnvironment(ticket: Ticket): Variable[]
+  /** The context of a Source kind, through which the local Source's dispatches arrive. */
+  context(kind: { kind: string; health: readonly string[] }): SourceContext
   checkSetup(): void
   requestPass(): void
   models(): Promise<ModelCatalog>
 }
 /**
- * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
- * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
+ * Represents a client-facing 400, 404 or 409 error raised during management route parsing or lookup.
+ * Route handlers throw it when request bodies are malformed, target records are missing or the local Source is off, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 404, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 404 | 409, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -149,6 +152,23 @@ const PromptsQuery = z.object({ revision: count.optional(), offset: count.defaul
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+/** Routes that answer 202: the work they take in goes on after the answer. */
+const ACCEPTED: ReadonlySet<string> = new Set<keyof Api>(['POST triggers'])
+
+/** Takes in a dispatch from a Session on this machine as a local Trigger on a new Thread. */
+async function dispatch(runtime: HttpHost, body: (maxBytes?: number) => Promise<unknown>): Promise<{ trigger_id: string }> {
+  if (!runtime.sources.kind(LOCAL)) throw new RouteError(404, 'The local Source is not installed')
+  const source = runtime.context(LOCAL_KIND)
+  if (!source.config(LOCAL)) throw new RouteError(409, 'The local Source is off')
+  const request = DispatchSchema.safeParse(await body(256 * 1024))
+  if (!request.success) {
+    throw new RouteError(400, `Invalid dispatch: ${request.error.issues.map(issue => `${issue.path.join('.') || 'body'}: ${issue.message}`).join('; ')}`)
+  }
+  const id = await dispatchLocal(source, request.data)
+  // The Source was switched off since the check above.
+  if (!id) throw new RouteError(409, 'The local Source is off')
+  return { trigger_id: id }
+}
 
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
@@ -181,6 +201,7 @@ function routes(runtime: HttpHost): Routes {
       const removed = runtime.engine.unsubscribe(params.key)
       return { removed, thread: params.key, context_delivery: await runtime.sessions.delivery(`subscription:${params.key}`) }
     },
+    'POST triggers': ({ body }) => dispatch(runtime, body),
     'POST triggers/:id/requeue': ({ params }) => {
       const queued = runtime.engine.reevaluate(params.id)
       runtime.requestPass()
@@ -230,7 +251,7 @@ function match(table: Routes, method: string, segments: string[]) {
     if (verb !== method || !fits) continue
     const params: Record<string, string> = {}
     pattern.forEach((part, index) => { if (part.startsWith(':')) params[part.slice(1)] = decoded(segments[index]!) })
-    return { run: run as (input: Input<keyof Api>) => unknown, params }
+    return { run: run as (input: Input<keyof Api>) => unknown, params, status: ACCEPTED.has(route) ? 202 : 200 }
   }
   return undefined
 }
@@ -247,7 +268,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
+        json(res, route.status, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
       } catch (error) { json(res, ...failure(error)) }
     } })]
   return () => { for (const dispose of disposers) dispose() }

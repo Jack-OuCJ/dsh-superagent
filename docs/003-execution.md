@@ -190,6 +190,8 @@ The Sources answer that for a deleted Issue or a locked conversation on GitHub, 
 
 A reply to a review comment that no longer exists goes to the pull request's conversation instead.
 
+The local Source's Channel puts each message into the main Session's history without waking it, labelled as a local dispatch's acknowledgement, reply or notice, at most once per message id; while the main Session cannot take it, such as before it exists, the message is retried. It is never dropped.
+
 A dropped message keeps its record, with when and why it was dropped and the Ticket it was for, so it is never queued again; a dropped acknowledgement reads as dropped, not sent.
 ### Pause processing
 
