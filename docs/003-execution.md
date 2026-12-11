@@ -214,6 +214,8 @@ A reply to a review comment that no longer exists goes to the pull request's con
 
 The local Source's Channel puts each message into the main Session's history without waking it, labelled as a local dispatch's acknowledgement, reply or notice, at most once per message id; while the main Session cannot take it, such as before it exists, the message is retried. It is never dropped.
 
+A dispatch from a Super Agent Dispatcher Session carries that Session's id as its Channel's address, stored with the Trigger and with each queued message, so it holds across restarts. Its Ticket's messages go back into that Session at most once per message id: an acknowledgement into its history, any other message as a notice that wakes it so it can relay the message to the deployer. While that Session cannot take a message, it is retried; once the Session no longer exists, the message goes into the main Session instead, saying so. The deployer's replies there become Triggers from `owner` on the same Thread, which reach the Tickets that follow it as any person's message on a Ticket's Thread does.
+
 A dropped message keeps its record, with when and why it was dropped and the Ticket it was for, so it is never queued again; a dropped acknowledgement reads as dropped, not sent.
 ### Pause processing
 

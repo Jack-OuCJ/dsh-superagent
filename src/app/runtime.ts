@@ -230,7 +230,14 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
-        mainSession: (id, text, summary) => sessions.prompt(this.masterId, `source:${id}`, text, { inject: summary }) }
+        mainSession: (id, text, summary) => sessions.prompt(this.masterId, `source:${id}`, text, { inject: summary }),
+        session: async (session, id, text, summary, wake) => {
+          try { await sessions.prompt(session, `source:${id}`, text, wake ? { wake: summary } : { inject: summary }) } catch (error) {
+            if ((error as { code?: unknown } | undefined)?.code === 'session/not-found') return false
+            throw error
+          }
+          return true
+        } }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),

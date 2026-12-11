@@ -23,6 +23,8 @@ export function health(state: Health['state'], code: HealthCode, values: Record<
 }
 export interface SourceHost {
   readonly sources: SourceRegistry
+  /** The id of the main Session, which a Source tool tells apart from the Sessions that call it; absent where none runs. */
+  readonly masterId?: string
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }
@@ -69,6 +71,12 @@ export interface SourceContext {
    * @throws while the main Session cannot receive it, such as before it exists; the caller retries.
    */
   mainSession(id: string, text: string, summary: string): Promise<void>
+  /**
+   * Puts `text` into DSH Session `session` under `id`, at most once per id and labelled `summary`: as a notice that wakes it
+   * for its next turn when `wake`, else into its history without waking it.
+   * @returns false when the Session does not exist (any more); throws while it cannot receive it otherwise, and the caller retries.
+   */
+  session(session: string, id: string, text: string, summary: string, wake: boolean): Promise<boolean>
   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
   report(entry: string, health: Health): void
 }

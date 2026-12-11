@@ -491,7 +491,7 @@ describe('local dispatch', () => {
     const settings = SettingsSchema.parse({ ...base, sources: { ...base.sources, local: { enabled, config: {} } },
       policy: { ...base.policy, sources: { ...base.policy.sources, ...allowed ? { local: { allowed } } : {} } } })
     const registry = new SourceRegistry(() => settings)
-    registry.register(localKind(async () => {}))
+    registry.register(localKind({ main: async () => {}, session: async () => true }))
     return { registry, policy: settingsPolicy(settings, registry) }
   }
   const trigger = localTrigger({ title: 'Fix', body: 'Body' }, 'th', '')

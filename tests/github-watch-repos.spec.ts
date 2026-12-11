@@ -23,7 +23,7 @@ function host(deployment: Deployment, config: GithubConfig, controller = new Abo
     threads: { get: () => undefined, subscribed: () => [], patch: vi.fn(), describe: vi.fn() },
     tickets: { get: () => undefined, open: () => [], bindThread: vi.fn(), threadClosed: vi.fn() },
     triggers: { get: () => undefined, latest: () => undefined },
-    mainSession: vi.fn(async () => {}), report: (_, health) => { reports.push(health) },
+    mainSession: vi.fn(async () => {}), session: vi.fn(async () => true), report: (_, health) => { reports.push(health) },
   }
   return { ctx, receive, state, reports }
 }

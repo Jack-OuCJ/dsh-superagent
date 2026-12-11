@@ -26,6 +26,8 @@ export interface SourceContextDeps {
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
   /** Delivers into the main Session once per id without waking it; absent where no main Session runs, such as in tests. */
   mainSession?(id: string, text: string, summary: string): Promise<void>
+  /** Delivers into another Session once per id, answering false when it does not exist; absent where no Sessions run, such as in tests. */
+  session?(session: string, id: string, text: string, summary: string, wake: boolean): Promise<boolean>
 }
 
 /**
@@ -69,6 +71,10 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     mainSession: async (id, text, summary) => {
       if (!deps.mainSession) throw new Error('No main Session receives Source messages here')
       await deps.mainSession(id, text, summary)
+    },
+    session: async (session, id, text, summary, wake) => {
+      if (!deps.session) throw new Error('No Session receives Source messages here')
+      return deps.session(session, id, text, summary, wake)
     },
     report: (entry, value) => {
       if (!kind.health.includes(entry)) throw new Error(`The ${kind.kind} Source has no health entry ${entry}`)

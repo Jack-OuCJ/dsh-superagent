@@ -17,6 +17,7 @@
     "./github-watch": "./lib/github-watch.js",
     "./feishu-watch": "./lib/feishu-watch.js",
     "./local-dispatch": "./lib/local-dispatch.js",
+    "./dispatcher": "./lib/dispatcher.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },

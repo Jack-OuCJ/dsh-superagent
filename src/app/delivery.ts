@@ -11,6 +11,12 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
+/**
+ * How a message reaches a Session: `queue` for its next turn and `steer` into the current one, both as relays; `wake`, a
+ * notice labelled with it for the next turn, which starts one while the Session is idle; `inject`, a notice labelled with it
+ * put into history without waking the Session.
+ */
+export type DeliveryMode = 'queue' | 'steer' | { wake: string } | { inject: string }
 type Seen = { ids: Set<string>; loaded?: Promise<void> }
 /** The id of the message delivered under `requestId`, the same on every retry. */
 export const messageId = (requestId: string) => MessageId(`dsh-superagent:${requestId}`)
@@ -62,8 +68,11 @@ export class AgentDelivery {
     const id = messageId(requestId)
     return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
   }
-  /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
-  async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, signal: AbortSignal, authorize?: () => void,
+  /**
+   * Delivers once to the selected inbox, as a notice labelled `wake` for the next turn, or injects into history without
+   * waking the agent, and flushes Session persistence before acknowledging the producer.
+   */
+  async send(agent: Agent, requestId: string, text: string, mode: DeliveryMode, signal: AbortSignal, authorize?: () => void,
     accepted?: () => void): Promise<void> {
     signal.throwIfAborted()
     const seen = await this.history(agent)
@@ -73,10 +82,10 @@ export class AgentDelivery {
     const id = messageId(requestId)
     const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
     if (!seen.ids.has(id) && !pending) {
-      const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject }
+      const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: 'inject' in mode ? mode.inject : mode.wake }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
       const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }], source })
-      if (typeof mode === 'object') { agent.inject(message); seen.ids.add(id) }
+      if (typeof mode === 'object' && 'inject' in mode) { agent.inject(message); seen.ids.add(id) }
       else if (mode === 'steer') agent.steer(message)
       else agent.followup(message)
     }

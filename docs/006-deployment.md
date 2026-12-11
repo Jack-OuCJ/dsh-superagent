@@ -90,6 +90,8 @@ Run the profile-creation command only for a new installation. If the profile alr
 
 Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) to `~/.dsh/profiles/superagent/cordis.patch.yml`, replacing that file, and replace every `<placeholder>`. For Feishu, also enable the `dsh-superagent-feishu` entry there; for local dispatch, the `dsh-superagent-local` entry. The `webserver` entry sets the panel's port.
 
+With local dispatch on, pick the **Super Agent Dispatcher** agent mode for a new Session to dispatch from it: its Tickets' acknowledgements, questions and results come back to that Session, and what you answer there goes to the same Ticket. Dispatches through `POST triggers` keep replying into the main Session.
+
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |

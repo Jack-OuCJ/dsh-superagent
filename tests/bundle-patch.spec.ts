@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { ROUTER_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
+import { DISPATCHER_PRESET } from '../src/dispatcher.ts'
 
 interface Row { id?: string; name: string; disabled?: unknown; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
 /** The patch as DSH reads it: Cordis's include plugin parses `!!js` scalars, and applies the inserts to an entry list. */
@@ -29,7 +30,7 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
   const rows = await patched()
   expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-local',
-    'dsh-superagent-worker-preset',
+    'dsh-superagent-dispatcher-preset', 'dsh-superagent-worker-preset',
     'dsh-superagent-router-preset'])
   const preset = presetOf(rows, WORKER_PRESET)
   expect(preset.id).toBe(WORKER_PRESET)
@@ -71,4 +72,22 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
     '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-ask-user', '@deepseek-ai/dsh-tool-present', '@deepseek-ai/dsh-plan-mode',
     '@deepseek-ai/dsh-plugin-manager/tools', '@deepseek-ai/dsh-plugin-market/tools', '@deepseek-ai/dsh-tool-schedule', '@deepseek-ai/dsh-tool-goal',
     '@deepseek-ai/dsh-command-goal', '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc']) expect(names, name).not.toContain(name)
+})
+
+it('defines the Super Agent Dispatcher preset a person picks: its dispatch tools, lookups, and nothing that works on a ticket', async () => {
+  const rows = await patched()
+  const preset = rows.map(row => row.config as { id?: string; name?: string; order?: number; plugins: Row[] }).find(config => config?.id === DISPATCHER_PRESET)!
+  expect(preset).toMatchObject({ name: 'Super Agent Dispatcher', order: 10 })
+  const plugins = flat(preset.plugins)
+  const named = (name: string) => plugins.filter(row => row.name === name).map(row => row.config)
+  expect(named('dsh-superagent/dispatcher')).toHaveLength(1)
+  // It reads files but writes none; a long command and a job wait keep DSH's defaults, as a person waits on them.
+  expect(named('@deepseek-ai/dsh-tool-fs')).toEqual([{ write: false, edit: false }])
+  expect(named('@deepseek-ai/dsh-bash-sandbox')).toEqual([undefined])
+  for (const name of ['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-fs-search', '@deepseek-ai/dsh-tool-skill',
+    '@deepseek-ai/dsh-tool-web', '@deepseek-ai/dsh-compaction-basic']) expect(named(name).length, name).toBeGreaterThan(0)
+  const names = plugins.map(row => row.name)
+  for (const name of ['@deepseek-ai/dsh-tool-subagent', '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc',
+    '@deepseek-ai/dsh-tool-goal', '@deepseek-ai/dsh-tool-schedule', '@deepseek-ai/dsh-plugin-manager/tools', '@deepseek-ai/dsh-plugin-market/tools'])
+    expect(names, name).not.toContain(name)
 })

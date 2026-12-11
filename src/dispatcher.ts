@@ -1,0 +1,97 @@
+/**
+ * Super Agent Dispatcher: the plugin of the `dsh-superagent-dispatcher` agent preset (cordis.patch.yml), which a person picks
+ * for a Session to hand work to dsh-superagent and carry on its tickets' conversations there. Its tools exist only in
+ * Sessions under that preset. Each takes the calling Session's id from the call itself, never from the model, so a dispatch
+ * carries its true reply address: the replies of its tickets come back into this Session (see `sources/local.ts`), and the
+ * deployer's replies here go on to the same tickets. The Dispatcher neither routes nor works on tickets.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-tools'
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { ticketOfSession } from './executor/dsh.ts'
+import type { SourceContext, SourceHost } from './sources/host.ts'
+import { DispatchSchema, LOCAL, LOCAL_KIND, ReplyTargetError, ReplyTextSchema, dispatchLocal, dispatcherThreads, replyLocal } from './sources/local.ts'
+
+export const DISPATCHER_PRESET = 'dsh-superagent-dispatcher'
+
+/** The Dispatcher's instructions, a section of its system prompt. */
+export const DISPATCHER_PROMPT = `## Super Agent Dispatcher
+You are a Super Agent Dispatcher: the deployer hands work to dsh-superagent from this Session and carries on its tickets' conversations here. dsh-superagent's main Session routes each dispatch and its workers do the work; you neither route nor work on tickets.
+- To hand work over, draft a ticket from what the deployer asked: a one-line title, and a Markdown body with the request and its key constraints in the deployer's words, the repositories involved and verifiable acceptance criteria. Mark what you cannot determine as for the orchestrator to decide, and send it with superagent_dispatch. Do not dispatch with a script or skill that posts to the dispatch endpoint: its replies would go to the main Session instead of this one.
+- Messages of your dispatches' tickets arrive here as notices: acknowledgements, questions for the deployer, answers and results. Relay each question, answer or result to the deployer briefly in their language, naming its ticket, with the actual question or link intact.
+- When the deployer answers or adds to a ticket, pass their words on faithfully with superagent_reply, naming the thread or ticket_id they mean; add no requirements of your own. With several dispatches and no clear target, ask the deployer which one; never guess. superagent_dispatches lists this Session's dispatches, their tickets and open questions.
+- A new, unrelated request is a new dispatch, not a reply.`
+
+const ReplySchema = z.object({
+  text: ReplyTextSchema.describe('The deployer\'s answer or addition, in their words.'),
+  thread: z.string().min(1).optional().describe('The thread of the dispatch it continues, such as local:…, as its messages name it.'),
+  ticket_id: z.string().min(1).optional().describe('The ticket it is for, as its messages name it.'),
+}).strict()
+const ListSchema = z.object({}).strict()
+
+/** The calling Session, if it may dispatch: not the main Session, an Executor Session or a subagent. */
+function caller(host: SourceHost, agent: Agent | undefined): string {
+  if (!agent) throw new Error('A Super Agent Dispatcher tool runs only in a Session')
+  if (agent.id === host.masterId || ticketOfSession(agent.id) !== undefined || agent.session.header.parentSession !== undefined) {
+    throw new Error('Only a Super Agent Dispatcher Session dispatches; the main Session, Executor Sessions and subagents do not')
+  }
+  return agent.id
+}
+/** The local Source, which dispatches and replies go through, while it is installed and on. */
+function source(host: SourceHost): SourceContext {
+  if (!host.sources.kind(LOCAL)) throw new Error('The local Source is not installed; enable the dsh-superagent-local plugin')
+  const context = host.context(LOCAL_KIND)
+  if (!context.config(LOCAL)) throw new Error('The local Source is off; turn it on in the Superagent panel')
+  return context
+}
+const OFF = 'The local Source is off; turn it on in the Superagent panel'
+
+/** The Dispatcher's tools, each run for the calling Session `session`. */
+export function dispatcherTools(host: SourceHost) {
+  return [
+    { name: 'superagent_dispatch', schema: DispatchSchema,
+      description: 'Dispatch a ticket to dsh-superagent from this Session. Its acknowledgement, questions, answers and result come back here.',
+      run: async (session: string, args: z.infer<typeof DispatchSchema>) => {
+        const context = source(host)
+        const thread = randomUUID()
+        const triggerId = await dispatchLocal(context, args, thread, new Date().toISOString(), session)
+        if (!triggerId) throw new Error(OFF)
+        return { trigger_id: triggerId, thread: `${LOCAL}:${thread}`, note: 'Its replies come back to this Session; continue it with superagent_reply on this thread.' }
+      } },
+    { name: 'superagent_reply', schema: ReplySchema,
+      description: 'Pass the deployer\'s answer or addition on to one of this Session\'s dispatches, which reaches the ticket that follows it. '
+        + 'Name its thread or ticket_id; without either, it goes to this Session\'s only dispatch and is refused when there are several.',
+      run: async (session: string, args: z.infer<typeof ReplySchema>) => {
+        const context = source(host)
+        let sent
+        try { sent = await replyLocal(context, session, args.text, args) } catch (error) {
+          if (error instanceof ReplyTargetError) return { refused: error.message, dispatches: dispatcherThreads(context, session) }
+          throw error
+        }
+        if (!sent) throw new Error(OFF)
+        const dispatch = dispatcherThreads(context, session).find(item => item.thread === sent.thread)
+        return { ...sent, tickets: dispatch?.tickets ?? [] }
+      } },
+    { name: 'superagent_dispatches', schema: ListSchema,
+      description: 'List this Session\'s dispatches, newest first, with the tickets that follow each and their open questions.',
+      run: async (session: string) => ({ dispatches: dispatcherThreads(source(host), session) }) },
+  ] as const
+}
+
+export const name = 'dsh-superagent-dispatcher'
+export const inject = ['orchestrator', 'tools', 'systemPrompt']
+/** Registers the Dispatcher's tools and instructions on the Session that runs the preset. */
+export function apply(ctx: Context): void {
+  const host = ctx.orchestrator
+  for (const tool of dispatcherTools(host)) {
+    ctx.effect(() => ctx.tools.register({ name: tool.name, description: tool.description, parameters: z.toJSONSchema(tool.schema) as never,
+      output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] },
+      execute: async (args: unknown, execution: { agent?: Agent }) => tool.run(caller(host, execution.agent), tool.schema.parse(args) as never) } as never),
+    `dispatcher: ${tool.name}`)
+  }
+  ctx.effect(() => ctx.systemPrompt.section({ name: 'dsh-superagent-dispatcher', order: 9000, interpolate: false, text: () => DISPATCHER_PROMPT }),
+    'dispatcher: instructions')
+}

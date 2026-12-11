@@ -106,12 +106,15 @@ it('never ignores a dispatch: the main Session accepts it, and its acknowledgeme
 })
 
 it('delivers each message under its own id and retries one the main Session could not take', async () => {
-  const deliver = vi.fn(async () => {}).mockRejectedValueOnce(new Error('no main Session yet'))
-  const kind = localKind(deliver)
+  const main = vi.fn(async () => {}).mockRejectedValueOnce(new Error('no main Session yet'))
+  const session = vi.fn(async () => true)
+  const kind = localKind({ main, session })
   const message: OutboundMessage = { id: 'm1', kind: 'reply', text: 'Done: PR #3.', ticketId: 't1', channel: { source: LOCAL, thread: 'local:th', address: { thread: 'th' } } }
   await expect(kind.channel!.send({ commands: undefined as never }, message)).rejects.toThrow('no main Session yet')
   expect(await kind.channel!.send({ commands: undefined as never }, message)).toBe('sent')
-  expect(deliver.mock.calls).toEqual([['local:m1', localText(message), 'dsh-superagent local dispatch reply'],
+  expect(main.mock.calls).toEqual([['local:m1', localText(message), 'dsh-superagent local dispatch reply'],
     ['local:m1', localText(message), 'dsh-superagent local dispatch reply']])
+  // A dispatch without a Dispatcher Session never reaches another Session.
+  expect(session).not.toHaveBeenCalled()
   expect(kind.channel!.link({ thread: 'th' }, {})).toEqual({ url: '', label: { zh: '主 Session', en: 'Main Session' } })
 })

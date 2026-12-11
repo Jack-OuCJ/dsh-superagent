@@ -11,7 +11,7 @@ import { mandateInstructions, ticketOfSession, workerSessionId } from '../execut
 import { WorkerDelegation, workerErrorDetail } from '../executor/delegation.ts'
 import { delegationWorkerId } from '../delegation-id.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { AgentDelivery, messageId } from './delivery.ts'
+import { AgentDelivery, messageId, type DeliveryMode } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
@@ -205,8 +205,11 @@ export class Sessions {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     return !('error' in result) && await this.agentDelivery.holds(result.agent, key(requestId))
   }
-  /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
-  async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
+  /**
+   * Deliver a message once per request id: to the next turn, the current one, as a notice that `wake`s the agent for its next
+   * turn, or `inject`ed with its label without waking the agent.
+   */
+  async prompt(sessionId: string, requestId: string, text: string, mode: DeliveryMode, authorize?: () => void,
     accepted?: () => void): Promise<void> {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) throw result.error
