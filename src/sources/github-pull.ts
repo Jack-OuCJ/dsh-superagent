@@ -79,10 +79,16 @@ export function agentPull(pr: { user: { login: string }; head?: { repo?: { full_
  */
 export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, ref: string): boolean =>
   !!ticket.execution?.name && (ref === ticket.execution.branch || ref.split('/').at(-1) === ticket.execution.name)
-/** Like `ticketBranch`, except that a branch another open ticket records as its own belongs to that ticket alone. */
-const ownsBranch = (ctx: Pick<SourceContext, 'tickets'>, ticket: Pick<Ticket, 'id' | 'execution'>, ref: string): boolean =>
-  ticketBranch(ticket, ref) && (ref === ticket.execution?.branch
-    || !ctx.tickets.open().some(other => other.id !== ticket.id && other.execution?.branch === ref))
+/**
+ * Like `ticketBranch`, except that a branch another ticket records as its own belongs to that ticket alone, even after it ended,
+ * so a reopened PR from it never goes to a ticket whose name only matches its last segment.
+ */
+const ownsBranch = (ctx: Pick<SourceContext, 'tickets'>, ticket: Pick<Ticket, 'id' | 'execution'>, ref: string): boolean => {
+  if (!ticketBranch(ticket, ref)) return false
+  if (ref === ticket.execution?.branch) return true
+  const owner = ctx.tickets.branchOwner(ref)
+  return owner === undefined || owner === ticket.id
+}
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 
 /**

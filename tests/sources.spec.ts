@@ -546,6 +546,12 @@ describe('github source', () => {
     await observePull(h, agentsPull(60, 'agent/fix-a1b2c3d4e5f6'))
     expect(pullOf(h.store.tickets.get('t1')!)).toBe(60)
     expect(pullOf(h.store.tickets.get('t2')!)).toBeUndefined()
+    // The branch stays t1's after t1 ended with its PR closed, so the reopened PR does not go to t2.
+    expect(await observePull(h, endedPull(60, '2026-09-02T00:00:00Z', false))).toBe(true)
+    expect(h.store.tickets.get('t1')).toMatchObject({ ended: { outcome: 'closed' } })
+    await observePull(h, agentsPull(60, 'agent/fix-a1b2c3d4e5f6'))
+    expect(claimPull(h, 't2', agentsPull(60, 'agent/fix-a1b2c3d4e5f6'))).toContain('PR does not belong to this ticket')
+    expect(pullOf(h.store.tickets.get('t2')!)).toBeUndefined()
     h.store.close()
   })
   it('follows a PR it opened again when it reopens, while another PR it opened is open', async () => {

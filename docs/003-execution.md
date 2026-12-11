@@ -108,7 +108,7 @@ Reviews without a body, such as approvals, also arrive as Triggers and can wake 
 - **Nothing to do:** an Executor that finds no work for a person to act on, such as a request that does not reproduce or is superseded, reports `dropped`. The Ticket ends without a message, unless a matched rule asks for one, and a person's later message on its Threads resumes it.
 ### Pull requests
 
-The `pr_number` in an Executor Report refers to the execution repository. Report the source PR, or a PR the agent opened from the Ticket's branch in that repository. The branch is the one `DSH_SUPERAGENT_BRANCH` names. A branch whose last path segment is the Ticket's name, as in `agent/$DSH_SUPERAGENT_NAME`, also belongs to the Ticket, so Tickets created before branches were recorded and prepare commands that still use the name keep working. A branch that an open Ticket records as its own belongs to that Ticket alone.
+The `pr_number` in an Executor Report refers to the execution repository. Report the source PR, or a PR the agent opened from the Ticket's branch in that repository. The branch is the one `DSH_SUPERAGENT_BRANCH` names. A branch whose last path segment is the Ticket's name, as in `agent/$DSH_SUPERAGENT_NAME`, also belongs to the Ticket, so Tickets created before branches were recorded and prepare commands that still use the name keep working. A branch that a Ticket records as its own belongs to that Ticket alone, even after it ends.
 
 A Ticket follows the PR once the Executor reports it, or when the GitHub Source finds a PR opened for the Ticket. Reopened PRs are followed again.
 
