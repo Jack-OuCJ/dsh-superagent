@@ -75,6 +75,31 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   expect(tab(zh['tab.trigger']).getAttribute('aria-selected')).toBe('true')
 })
 
+it('keeps a GitHub Ticket and its original message distinct from a same-number context Thread', async () => {
+  const primary = 'acme/widgets', repository = 'docs/handbook'
+  const other = threadSummary({ key: 'github:42', source: 'github', title: '#42 Fix login', repository: primary,
+    url: `https://github.com/${primary}/pull/42`, facts: { number: { value: '#42' } } })
+  const related = { ...other, context: true as const }, url = `https://github.com/${repository}/pull/42`
+  const home = threadSummary({ ...other, key: `github:${repository}:42`, repository, url })
+  const original = `${url}#discussion_r314159`
+  const review = { id: 'r1', actor: { source: 'github', id: 'alice' }, human: true, preview: '修复标题', thread: home.key,
+    url: original, repository }
+  server.tickets.open = [ticketSummary({ repository, threads: [related, home] })]
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, repository, threads: [related, home], opening: { source: 'github', url: original },
+    inputs: [{ id: 'i1', kind: 'trigger', triggerId: review.id, at: '2026-09-22T00:03:00Z', delivered: false, trigger: review }] }
+  at({ page: 'execution' })
+  await mount()
+  expect(all('.dt-chip').map(chip => [chip.textContent, chip.getAttribute('href')])).toEqual([
+    [`GitHub${primary}#42`, other.url], [`GitHub${repository}#42`, home.url],
+  ])
+  expect(document.querySelector('.dt-ticket-meta > .dt-lv')?.textContent).toBe(`${zh.repositoryLabel} ${repository}`)
+  await click('修复回归')
+  expect(document.querySelector('.dt-status-line')?.textContent).toContain(`${zh.repositoryLabel} ${repository}`)
+  expect(document.querySelector('.dt-status-line')?.textContent).not.toContain(primary)
+  expect(document.querySelector('.dt-page-head a')?.getAttribute('href')).toBe(original)
+  expect(all('.dt-row-meta a').find(link => link.textContent === zh.openOriginalMessage)?.getAttribute('href')).toBe(original)
+})
+
 it('reports a missing Ticket instead of rendering an empty page', async () => {
   at({ page: 'execution', id: 'missing' })
   await mount()

@@ -5,7 +5,17 @@ import { Icon, Tag } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel } from './text.ts'
-import { ActionLink, ConfirmButton, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
+import { ActionLink, ConfirmButton, ExternalLink, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
+
+export function RepositoryLabel({ repository }: { repository?: string | undefined }) {
+  const { t } = usePanel()
+  return repository ? <LabelValue label={t('repositoryLabel')} value={repository} /> : null
+}
+export function OriginalMessageLink({ source, url }: { source?: string | undefined; url?: string | undefined }) {
+  const { t } = usePanel()
+  return source === 'github' && url && /^https:\/\/(?:github\.com|api\.github\.com)\//i.test(url)
+    ? <ExternalLink href={url}>{t('openOriginalMessage')}</ExternalLink> : null
+}
 
 export function TicketLine({ ticket, question, onChanged, context }: {
   ticket: TicketRow; question?: boolean; onChanged?: () => Promise<void>; context?: boolean
@@ -15,12 +25,16 @@ export function TicketLine({ ticket, question, onChanged, context }: {
   const after = async (request: Promise<unknown>) => { await request; await onChanged?.() }
   const note = question && ticket.note && { ...ticket.note, text: readableMarkers(t, ticket.note.text) }
   const answer = ticket.reply && ticket.stage === 'person' && ticket.action === 'answer' ? ticket.reply : undefined
+  const repository = ticket.repository
+  const belongs = (thread: ThreadFacts) => repository && thread.repository?.toLowerCase() === repository.toLowerCase()
+  const identifiesTicket = ticket.threads.length > 0 && ticket.threads.every(belongs)
   return <li className="dt-row dt-link dt-ticket" data-state={question ? status.dot : undefined}>
     <div className="dt-ticket-stage"><StageMark state={status.dot} icon={status.icon} label={status.label} /></div>
     <div className="dt-ticket-body">
       <div className="dt-row-title"><button type="button" className="dt-open" onClick={() => navigate({ page: 'execution',
         id: ticket.id })}>{ticket.title}</button></div>
       <div className="dt-row-meta dt-ticket-meta">
+        {!identifiesTicket && <RepositoryLabel repository={repository} />}
         {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
         {context && <ContextTag />}
         {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
@@ -101,10 +115,11 @@ export function DecisionLine({ decision }: { decision: DecisionRow }) {
   </li>
 }
 
-function ThreadChip({ thread }: { thread: Pick<ThreadFacts, 'source' | 'facts' | 'url' | 'title'> }) {
+function ThreadChip({ thread }: { thread: Pick<ThreadFacts, 'source' | 'facts' | 'url' | 'title' | 'repository'> }) {
   const { t } = usePanel()
   const cells = <>
     <span className="dt-chip-source">{valueLabel(t, 'source', thread.source)}</span>
+    {thread.repository && <span className="dt-chip-fact" title={thread.repository}>{thread.repository}</span>}
     {Object.entries(thread.facts).map(([id, fact]) => <span key={id} className={fact.problem ? 'dt-chip-fact dt-chip-problem'
       : 'dt-chip-fact'}>
       {fact.label && <span className="dt-chip-label">{localized(t, fact.label)}</span>}{localized(t, fact.value)}
@@ -126,7 +141,10 @@ export function automatedRuns<I>(items: I[], sender: (item: I) => string | undef
   }
   return runs
 }
-export function Earlier({ items }: { items: { id: string; at: string; preview: string }[] }) {
+export interface EarlierMessage {
+  id: string; at: string; preview: string; source?: string | undefined; repository?: string | undefined; url?: string | undefined
+}
+export function Earlier({ items }: { items: EarlierMessage[] }) {
   const { t } = usePanel()
   const [open, setOpen] = useState(false)
   if (!items.length) return null
@@ -135,6 +153,9 @@ export function Earlier({ items }: { items: { id: string; at: string; preview: s
       {open ? t('collapse') : t('automatedEarlier', { count: items.length })}
     </button>
     {open && <ul className="dt-plain-list dt-hint">{items.map(item => <li key={item.id}><When
-      at={item.at} /> · {readableMarkers(t, item.preview) || t('empty')}</li>)}</ul>}
+      at={item.at} /> · {readableMarkers(t, item.preview) || t('empty')}
+      {(item.repository || item.url) && <div className="dt-row-meta">
+        <RepositoryLabel repository={item.repository} /><OriginalMessageLink source={item.source} url={item.url} />
+      </div>}</li>)}</ul>}
   </div>
 }

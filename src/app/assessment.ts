@@ -2,13 +2,14 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type EngineForMainSession,
-  type Trigger } from '../core/index.ts'
+  type Thread, type Trigger } from '../core/index.ts'
 import { AdmissionDirectionSchema, RuleAssessmentSchema, assessmentOutcome, directionAllowed, type Settings } from '../policy.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
 import { admissionContext } from '../sources/admission-context.ts'
-import { readRepositoryPath } from '../sources/github-read.ts'
+import { githubContextRepository, readRepositoryPath } from '../sources/github-read.ts'
+import { SOURCE as GITHUB } from '../sources/github-trigger.ts'
 import type { TriggerContext } from '../sources/kind.ts'
 import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
@@ -58,6 +59,8 @@ export interface AssessorHost {
   paused(): boolean
   /** Thread context reader for `trigger`'s Source, or `undefined` when the Source has none. */
   threadContext(trigger: Trigger): TriggerContext | undefined
+  /** Stored Thread metadata corroborating a GitHub Trigger's repository. */
+  githubThread?(key: string): Thread | undefined
   /** Delivers a candidate card to the main Session once per request ID, resolving after the Session receives it. */
   deliver(requestId: string, text: string): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
@@ -237,7 +240,13 @@ export class MasterAssessor implements Assessor {
         const key = read.image_id!.slice(read.image_id!.indexOf('/') + 1)
         return source.image(agent, commands, image, key, this.host.deployment.stateDir, signal)
       }
-      const cacheKey = JSON.stringify([read.resource, read.path, read.cursor, read.message_id])
+      let repository: string | undefined
+      if ((read.resource === 'file' || read.resource === 'directory') && (trigger.source === GITHUB || trigger.source === 'github-issue')) {
+        const ref = trigger.threads[0]
+        repository = githubContextRepository(trigger, commands.deployment, ref && this.host.githubThread?.(threadKey(ref)))
+        if (!repository) throw new Error('GitHub context belongs to a different repository or has an invalid thread address')
+      }
+      const cacheKey = JSON.stringify([read.resource, read.path, read.cursor, read.message_id, repository])
       if (read.offset > 0) {
         const cached = snapshots.get(cacheKey)
         if (cached === undefined) throw new Error('Read this resource at offset 0 first')
@@ -263,7 +272,8 @@ export class MasterAssessor implements Assessor {
         body = JSON.stringify({ images: references, next_read: next, ...result.body })
       }
       else {
-        body = await readRepositoryPath(commands, read.path!, read.resource === 'directory' ? 'directory' : 'file')
+        const scoped = repository && repository !== commands.repository ? commands.forRepository(repository) : commands
+        body = await readRepositoryPath(scoped, read.path!, read.resource === 'directory' ? 'directory' : 'file')
       }
       snapshots.set(cacheKey, body)
       return textPage(read.resource, body, read.offset, 4000)

@@ -7,6 +7,7 @@ import { SaveBar } from './draft.tsx'
 import { sourceMark } from './marks.ts'
 import { usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
+import { OriginalMessageLink, RepositoryLabel } from './rows.tsx'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { CheckSetupButton, Hint, LabelValue, LoadState, SetupMessage, StatusHead, When } from './widgets.tsx'
@@ -20,8 +21,8 @@ function SourceCard({ source }: { source: SourceView }) {
     { id: source.id }); await reload(); return added }
   const draft = useBlockDraft(`source:${source.id}`, source.value, source.revision)
   const value = draft.value
-  const { problem, value: saved } = source
-  const changed = (key: string) => String(value.config[key] ?? '') !== String(saved.config[key] ?? '')
+  const { problem, unavailableRepositories, value: saved } = source
+  const changed = (key: string) => JSON.stringify(value.config[key]) !== JSON.stringify(saved.config[key])
   // Saving a modified setup-sensitive field restarts dsh-superagent, interrupting running Assignments.
   const restarts = draft.dirty && source.restarts.some(changed)
   const description = localized(t, source.description)
@@ -43,8 +44,16 @@ function SourceCard({ source }: { source: SourceView }) {
         {source.installed && <Switch checked={value.enabled} onChange={enabled => draft.edit({ ...value, enabled })}
           label={t('sourceEnable', { name: localized(t, source.title) })} />}
       </div>
-      {problem && <div className="dt-row-buttons">
+      {problem ? <div className="dt-row-buttons">
         <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
+      </div> : !!unavailableRepositories?.length && <div className="dt-banner">
+        <div role="status">
+          <div className="dt-banner-label">{t('githubRepositoriesUnavailable')}</div>
+          <ul className="dt-plain-list">{unavailableRepositories.map(({ repository, detail }) => <li key={repository}>
+            <strong>{repository}</strong>{detail && <span>{t('labelSeparator')}{detail.split(/\r?\n/, 1)[0]}</span>}
+          </li>)}</ul>
+        </div>
+        <div className="dt-banner-actions"><CheckSetupButton /></div>
       </div>}
       {!source.installed && <Hint>{t('sourceNotInstalledHint')}</Hint>}
       {source.installed && source.fields.filter(spec => !spec.advanced).map(field)}
@@ -129,7 +138,9 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
             className="dt-row-main">
             <div className="dt-row-title">{actorName(t, item.actor)}{t('labelSeparator')}{readableMarkers(t, item.preview)
               || t('empty')}</div>
-            <div className="dt-row-meta"><Tag tone="neutral">{reasonLabel(t, item.reason)}</Tag><When at={item.at} /></div>
+            <div className="dt-row-meta"><Tag tone="neutral">{reasonLabel(t, item.reason)}</Tag><When at={item.at} />
+              <RepositoryLabel repository={item.repository} /><OriginalMessageLink source={item.actor.source} url={item.url} />
+            </div>
           </div></li>)}</ul>
         </div>
       </DisclosureRow>}

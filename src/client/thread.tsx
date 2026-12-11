@@ -4,7 +4,7 @@ import { ApiError, usePoll, type ThreadPageView, type TriggerRow } from './api.t
 import { Button, DisclosureRow, Icon, Tag } from './controls.tsx'
 import { decisionMark } from './marks.ts'
 import { useAction, usePanel } from './provider.tsx'
-import { DecisionLine, Earlier, TicketLine, automatedRuns } from './rows.tsx'
+import { DecisionLine, Earlier, OriginalMessageLink, RepositoryLabel, TicketLine, automatedRuns } from './rows.tsx'
 import { actorName, errorText, readableMarkers, reasonLabel, valueLabel, when, type T } from './text.ts'
 import { ActionLink, ClampText, ConfirmButton, Hint, LoadState, PageHead, Section, When } from './widgets.tsx'
 
@@ -37,8 +37,9 @@ function TriggerItem({ trigger, earlier, target, subscribed, requeue }: {
   }
   return <li id={`trigger-${trigger.id}`} className={`dt-event${target === trigger.id ? ' dt-highlight' : ''}${trigger.human ? ''
     : ' dt-event-quiet'}`} ref={scroll}>
-    <div className="dt-event-foot"><strong className="dt-event-actor">{actorName(t, trigger.actor)}</strong><When
-      at={trigger.at} /></div>
+    <div className="dt-event-foot"><strong className="dt-event-actor">{actorName(t, trigger.actor)}</strong><When at={trigger.at} />
+      <RepositoryLabel repository={trigger.repository} /><OriginalMessageLink source={trigger.source} url={trigger.url} />
+    </div>
     <ClampText text={readableMarkers(t, trigger.text || trigger.preview)} />
     <Earlier items={earlier} />
     {trigger.disposition.handbacks.map(item => <Hint key={item.ticketId}>{t('handedBack', { ticket: item.title,
@@ -129,8 +130,8 @@ export function ThreadPage({ id, target }: { id: string; target?: string }) {
     <PageHead title={readableMarkers(t, data.title)}>{data.url && <ActionLink href={data.url}>{t('openOriginal')}</ActionLink>}</PageHead>
     {error && <LoadState error={error} loading={false} />}
     <div className="dt-row-meta dt-status-line">
-      <span>{valueLabel(t, 'source', data.source)}</span><span>{t('threadLatest',
-        { time: when(data.lastAt, t('lang')) })}</span><span>{t('threadCreated', { time: when(data.createdAt, t('lang')) })}</span>
+      <span>{valueLabel(t, 'source', data.source)}</span><RepositoryLabel repository={data.repository} />
+      <span>{t('threadLatest', { time: when(data.lastAt, t('lang')) })}</span><span>{t('threadCreated', { time: when(data.createdAt, t('lang')) })}</span>
     </div>
     {data.evaluating && <p className="dt-banner">
       {t('evaluatingBanner', { count: data.evaluating.triggers, strength: valueLabel(t, 'strength', data.evaluating.strength),

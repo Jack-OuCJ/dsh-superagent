@@ -8,14 +8,17 @@ import { server, found } from './fixtures/panel-server.ts'
 
 usePanel()
 it('states why a filtered search result has no Thread instead of opening an empty one', async () => {
+  const url = 'https://github.com/docs/handbook/issues/7#issuecomment-9'
   server.search = { items: [found('e9', '2026-09-20T00:00:00Z', { source: 'github', actor: { source: 'github', id: 'someone' },
-    preview: 'issue text', threads: ['github:7'],
+    preview: 'issue text', repository: 'docs/handbook', url, threads: ['github:docs/handbook:7'],
     filtered: 'source_disabled' })], threads: [] }
   await mount()
   await type(field<HTMLInputElement>(zh.searchLabel), 'issue')
   await act(async () => { field<HTMLInputElement>(zh.searchLabel).closest('form')!.requestSubmit() }); await settle()
   expect(text()).toContain('被来源过滤：来源已停用')
   expect(all('.dt-search-results button').some(button => button.textContent === 'issue text')).toBe(false)
+  expect(text()).toContain(`${zh.repositoryLabel} docs/handbook`)
+  expect(all('.dt-search-results a').map(link => [link.textContent, link.getAttribute('href')])).toContainEqual([zh.openOriginalMessage, url])
 })
 
 it('opens a search result older than the newest page around its Trigger', async () => {

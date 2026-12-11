@@ -1,11 +1,13 @@
 /** Pull request binding, lifecycle observation, and terminal IM notification helpers. */
 import { z } from 'zod'
-import { key, liveTicket, threadKey, type Follow, type OutboundMessage, type ThreadFact, type Ticket } from '../core/index.ts'
+import { key, liveTicket, threadKey, type Follow, type OutboundMessage, type Thread, type ThreadFact, type Ticket, type Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
+import { githubNumber, githubThreadTarget, githubUrlMatches } from './github-channel.ts'
+import { githubContextRepository } from './github-read.ts'
+import { githubPage, githubRepositoryScope, githubThread, githubThreadAddress, primaryGithubScope,
+  SOURCE, UserSchema, type GithubScope } from './github-trigger.ts'
 import type { SourceContext } from './host.ts'
-import { githubLocation, githubPage, githubThread, githubThreadAddress, isPrimaryGithubThread, matchesGithubRepository, primaryGithubScope,
-  recordedRepository, SOURCE, UserSchema } from './github-trigger.ts'
 
 const PullSchema = z.looseObject({
   title: z.string().optional(), state: z.string(), html_url: z.string(), user: UserSchema,
@@ -14,31 +16,62 @@ const PullSchema = z.looseObject({
   head: z.looseObject({ sha: z.string(), ref: z.string(), repo: z.looseObject({ full_name: z.string() }).nullish() }),
 })
 export type Pull = z.infer<typeof PullSchema> & { number: number; repository?: string }
+const scopeOf = (ctx: Pick<SourceContext, 'deployment' | 'repositoryScope'>): GithubScope =>
+  ctx.repositoryScope ?? primaryGithubScope(ctx.deployment.repository)
 export const readPull = async (ctx: SourceContext, number: number, signal?: AbortSignal): Promise<Pull & { repository: string }> =>
   // This is the base repository that owns the PR number. `head.repo` can be a fork.
-  ({ ...await ctx.commands.withSignal(signal).api(PullSchema, `pulls/${number}`), number, repository: ctx.deployment.repository })
-/** Only the legacy primary namespace projects into the existing numeric worker/polling interface. */
-const pullNumber = (thread: string): number | undefined => {
-  const address = githubThreadAddress(thread)
-  return address && !address.repository ? address.number : undefined
+  ({ ...await ctx.commands.withSignal(signal).api(PullSchema, `pulls/${number}`), number, repository: scopeOf(ctx).repository })
+
+type GithubThreads = Pick<SourceContext, 'deployment' | 'repositoryScope'> & { threads: Pick<SourceContext['threads'], 'get'> }
+type PullAddress = NonNullable<ReturnType<typeof githubThreadAddress>>
+function pullAddresses(ticket: Pick<Ticket, 'follows'>, open = false): PullAddress[] {
+  return (ticket.follows ?? []).filter(item => !open || !item.closed).flatMap(item => githubThreadAddress(item.thread) ?? [])
 }
+const namespaceOf = (scope: GithubScope): string | undefined => scope.legacyKeys ? undefined : scope.keyRepository ?? scope.repository
+function inScope(repository: string | undefined, scope: GithubScope): boolean {
+  const namespace = namespaceOf(scope)
+  return repository === undefined || namespace === undefined ? repository === namespace : sameName(repository, namespace)
+}
+function sameScope(a: GithubScope | undefined, b: GithubScope): boolean {
+  return !!a && sameName(a.repository, b.repository) && inScope(namespaceOf(a), b)
+}
+/** Numbers are meaningful only in the repository supplied by the caller. */
+export const pullNumbersFor = (ticket: Pick<Ticket, 'follows'>, scope: GithubScope, open = false): number[] =>
+  pullAddresses(ticket, open).filter(address => inScope(address.repository, scope)).map(address => address.number)
+/** Retains the legacy primary-only projection for callers without a repository. */
 export const pullsOf = (ticket: Pick<Ticket, 'follows'>, open = false): number[] =>
-  (ticket.follows ?? []).filter(item => !open || !item.closed).flatMap(item => pullNumber(item.thread) ?? [])
-export function primaryThread(ctx: Pick<SourceContext, 'deployment' | 'threads'>, key: string): boolean {
-  if (githubThreadAddress(key)?.repository) return false
-  return isPrimaryGithubThread(ctx.threads.get(key)?.meta ?? {}, ctx.deployment)
-}
-function primaryPull(ctx: SourceContext, pr: Pull): boolean {
-  const linked = githubLocation(pr.html_url)
-  return (!pr.repository || matchesGithubRepository(pr.repository, ctx.deployment))
-    && (!linked || (linked.number === pr.number && linked.pr && matchesGithubRepository(linked.repository, ctx.deployment)))
-    && primaryThread(ctx, threadKey(githubThread(pr.number)))
-}
+  pullAddresses(ticket, open).filter(address => !address.repository).map(address => address.number)
 export const pullOf = (ticket: Pick<Ticket, 'follows'>): number | undefined => pullsOf(ticket, true).at(-1) ?? pullsOf(ticket).at(-1)
+export const pullAddressOf = (ticket: Pick<Ticket, 'follows'>): PullAddress | undefined => pullAddresses(ticket, true).at(-1) ?? pullAddresses(ticket).at(-1)
+
+export function threadInScope(ctx: GithubThreads, key: string): boolean {
+  const target = githubThreadTarget(key, ctx.deployment, ctx.threads.get(key))
+  return !!target && sameScope(githubRepositoryScope(ctx.deployment, target.repository), scopeOf(ctx))
+}
+
+/** The origin, never a later mention or context subscription, fixes a ticket's execution repository. */
+export function githubExecutionScope(deployment: Deployment, origin?: Trigger, thread?: Thread): GithubScope | undefined {
+  if (!origin || (origin.source !== SOURCE && origin.source !== 'github-issue')) return githubRepositoryScope(deployment)
+  const repository = githubContextRepository(origin, deployment, thread)
+  return repository ? githubRepositoryScope(deployment, repository) : undefined
+}
+export function executionScopeOf(ctx: GithubThreads, origin?: Trigger): GithubScope | undefined {
+  const ref = origin?.threads[0]
+  return githubExecutionScope(ctx.deployment, origin, ref && ctx.threads.get(threadKey(ref)))
+}
+/** Validate both the PR response's base repository and the stored identity of its thread. */
+function pullInScope(ctx: SourceContext, pr: Pull, scope: GithubScope): boolean {
+  return (pr.repository === undefined || sameScope(githubRepositoryScope(ctx.deployment, pr.repository), scope))
+    && githubUrlMatches(ctx.deployment, { repository: scope.repository, number: pr.number }, pr.html_url, true)
+    && threadInScope(ctx, threadKey(githubThread(pr.number, scope)))
+}
 /** True when the PR was opened by the agent account from a branch in the configured repository (not a fork). */
-export const agentPull = (pr: { user: { login: string }; head?: { repo?: { full_name: string } | null } | null },
-  deployment: Pick<Deployment, 'github' | 'repository'>): boolean =>
-  sameName(pr.user.login, deployment.github.login) && sameName(pr.head?.repo?.full_name ?? '', deployment.repository)
+export function agentPull(pr: { user: { login: string }; head?: { repo?: { full_name: string } | null } | null },
+  deployment: Pick<Deployment, 'github' | 'repository' | 'repositoryAliases' | 'repositories' | 'primaryUnavailable'>,
+  scope = githubRepositoryScope(deployment)): boolean {
+  const head = pr.head?.repo?.full_name
+  return !!scope && !!head && sameName(pr.user.login, deployment.github.login) && sameScope(githubRepositoryScope(deployment, head), scope)
+}
 /** True when a branch belongs to the ticket: its last path segment is the ticket's short name, such as `agent/<name>`. */
 export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, ref: string): boolean =>
   !!ticket.execution?.name && ref.split('/').at(-1) === ticket.execution.name
@@ -51,24 +84,31 @@ const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge
 export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): string | undefined {
   const ticket = ctx.tickets.get(ticketId)
   if (!ticket || !liveTicket(ticket)) return 'Ticket ended because its PR was closed'
-  if (!primaryPull(ctx, pr)) return 'PR does not belong to the configured GitHub repository'
-  const source = ctx.triggers.get(ticket.origin.triggerId)
-  const declared = source?.source === SOURCE ? recordedRepository(source.meta, source.url ?? source.channel?.address.url) : undefined
-  const qualified = source?.source === SOURCE && source.threads[0] ? githubThreadAddress(threadKey(source.threads[0]))?.repository : undefined
-  if ([declared, qualified].some(repository => repository && !matchesGithubRepository(repository, ctx.deployment))) {
+  const scope = scopeOf(ctx)
+  if (!pullInScope(ctx, pr, scope)) return 'PR does not belong to the configured GitHub repository'
+  const origin = ctx.triggers.get(ticket.origin.triggerId)
+  const ticketScope = executionScopeOf(ctx, origin)
+  if (!sameScope(ticketScope, scope) || ticket.follows?.some(item => githubThreadAddress(item.thread) && !threadInScope(ctx, item.thread))) {
     return 'PR belongs to a different repository than the ticket'
   }
-  const started = source?.source === SOURCE && source.meta.isPr === true && source.meta.number === pr.number
-  const opened = agentPull(pr, ctx.deployment) && ticketBranch(ticket, pr.head.ref)
+  const ref = githubThread(pr.number, scope), thread = threadKey(ref)
+  const started = origin?.meta.isPr === true && origin.threads[0] && threadKey(origin.threads[0]) === thread
+    && githubNumber(origin.meta.number) === pr.number && (origin.source === SOURCE || origin.source === 'github-issue')
+  const opened = agentPull(pr, ctx.deployment, scope) && ticketBranch(ticket, pr.head.ref)
   if (!started && !opened) {
     const { login } = ctx.deployment.github
     return `PR does not belong to this ticket: use the source PR or a PR by ${login} from a branch whose last path segment is DSH_SUPERAGENT_NAME; omit pr_number when no PR exists`
   }
-  const thread = threadKey(githubThread(pr.number))
-  const owner = ctx.tickets.open().find(ticket => ticket.follows?.some(follow => follow.thread === thread && !follow.closed))
-  if (owner && owner.id !== ticketId) return 'PR already belongs to another active ticket'
+  if (ctx.tickets.open().some(ticket => ticket.id !== ticketId && ticket.follows?.some(follow => follow.thread === thread && !follow.closed))) {
+    return 'PR already belongs to another active ticket'
+  }
   const follow = ticket.follows?.find(item => item.thread === thread)
-  if (pr.state === 'open' && (!follow || follow.closed || (opened && !follow.own))) bind(ctx, ticketId, pr, opened)
+  if (pr.state === 'open' && (!follow || follow.closed || (opened && !follow.own))) {
+    ctx.atomic(() => {
+      ctx.tickets.bindThread(ticketId, ref, opened)
+      ctx.threads.patch(thread, { repository: scope.repository, number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login })
+    })
+  }
   return undefined
 }
 /**
@@ -79,12 +119,14 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
  */
 export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean> {
   const ended = pr.state === 'closed' || !!pr.merged
-  if (!primaryPull(ctx, pr)) return ended
-  const ref = githubThread(pr.number), thread = threadKey(ref)
-  ctx.threads.patch(thread, { repository: ctx.deployment.repository })
-  if (ended) closePull(ctx, pr)
+  const scope = scopeOf(ctx)
+  if (!pullInScope(ctx, pr, scope)) return ended
+  const ref = githubThread(pr.number, scope), thread = threadKey(ref)
+  ctx.threads.patch(thread, { repository: scope.repository })
+  if (ended) closePull(ctx, pr, scope)
   else {
-    const candidates = agentPull(pr, ctx.deployment) ? ctx.tickets.open().filter(ticket => ticketBranch(ticket, pr.head.ref)) : []
+    const candidates = agentPull(pr, ctx.deployment, scope) ? ctx.tickets.open().filter(ticket =>
+      ticketBranch(ticket, pr.head.ref) && sameScope(executionScopeOf(ctx, ctx.triggers.get(ticket.origin.triggerId)), scope)) : []
     const ticket = candidates.length === 1 ? candidates[0]! : undefined
     // A PR the ticket followed until it closed, and that is open again, is followed again.
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)
@@ -94,19 +136,12 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   ctx.threads.describe(thread, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
   return ended
 }
-function bind(ctx: SourceContext, ticketId: string, pr: Pull, own: boolean): void {
-  ctx.atomic(() => {
-    const ref = githubThread(pr.number, primaryGithubScope(ctx.deployment.repository))
-    ctx.tickets.bindThread(ticketId, ref, own)
-    ctx.threads.patch(threadKey(ref), { repository: ctx.deployment.repository, number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login })
-  })
-}
 /**
  * Reports a merged or closed PR once to the open tickets that follow it, whose end the core decides.
  * Their subscription to the PR stays so a later human comment there resumes the ticket.
  */
-function closePull(ctx: SourceContext, pr: Pull): void {
-  const ref = githubThread(pr.number), key = threadKey(ref)
+function closePull(ctx: SourceContext, pr: Pull, scope: GithubScope): void {
+  const ref = githubThread(pr.number, scope), key = threadKey(ref)
   if (!ctx.tickets.open().some(ticket => ticket.follows?.some(follow => follow.thread === key && !follow.closed))) return
   const at = pr.merged_at ?? pr.closed_at ?? new Date().toISOString()
   ctx.tickets.threadClosed(ref, pr.merged ? 'merged' : 'closed', at)
@@ -120,12 +155,14 @@ export function pullEndNotices(ticket: Ticket, request: string, repository: stri
   storedRepository: (thread: string) => string | undefined = () => undefined): OutboundMessage[] {
   const outcome = ticket.ended?.outcome
   const follows = (ticket.follows ?? []).filter(item => item.closed && githubThreadAddress(item.thread))
-  const latest = (items: Follow[]) => items.sort((a, b) => b.closed!.at.localeCompare(a.closed!.at))[0]
+  const latest = (items: Follow[]) => items.sort((a, b) => a.closed!.at.localeCompare(b.closed!.at)).at(-1)
   const follow = latest(follows.filter(item => item.own)) ?? latest(follows)
   if ((outcome !== 'merged' && outcome !== 'closed') || !follow) return []
   const { number, repository: qualifiedRepo } = githubThreadAddress(follow.thread)!
-  const url = githubPage(qualifiedRepo ?? storedRepository(follow.thread) ?? repository, number, true)
-  const identity = qualifiedRepo ? follow.thread : String(number)
+  const owner = storedRepository(follow.thread) ?? qualifiedRepo ?? repository
+  const url = githubPage(owner, number, true)
+  // The URL may move after a rename. The notice identity stays with the persisted Thread key.
+  const identity = qualifiedRepo ? follow.thread : !sameName(owner, repository) ? threadKey(githubThread(number, { repository: owner })) : String(number)
   const chinese = /\p{Script=Han}/u.test(request) && !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(request)
   const text = chinese
     ? outcome === 'merged' ? `[PR #${number}](${url}) 已合并。` : `[PR #${number}](${url}) 已关闭，未合并。`

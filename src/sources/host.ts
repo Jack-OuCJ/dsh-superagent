@@ -2,6 +2,7 @@
 import type { ChannelRef, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
+import type { GithubScope } from './github-trigger.ts'
 import type { SourceRegistry } from './registry.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { Family, Key } from '../kv.ts'
@@ -31,6 +32,8 @@ export interface ThreadDescription { label?: string; url?: string; facts?: Recor
 export interface SourceContext {
   readonly deployment: Deployment
   readonly commands: Commands
+  /** The repository of this GitHub polling or PR operation; omitted on the base context. */
+  readonly repositoryScope?: GithubScope
   readonly ready: Promise<void>
   /** True once setup resolved the repository and accounts; Sources poll only then. */
   configured(): boolean

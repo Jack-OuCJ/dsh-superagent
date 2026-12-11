@@ -5,13 +5,13 @@ import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
-import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
+import { Earlier, OriginalMessageLink, RepositoryLabel, ThreadLine, automatedRuns, type EarlierMessage } from './rows.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { ActionLink, ConfirmButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, MarkdownLite, PageHead, Section, SessionButton,
   StageMark, When } from './widgets.tsx'
 
 type Input = TicketPageView['inputs'][number]
-function InputLine({ input, earlier = [] }: { input: Input; earlier?: { id: string; at: string; preview: string }[] }) {
+function InputLine({ input, earlier = [] }: { input: Input; earlier?: EarlierMessage[] }) {
   const { t, navigate } = usePanel()
   const trigger = input.kind === 'trigger' ? input.trigger : undefined
   return <li className="dt-row">
@@ -21,8 +21,9 @@ function InputLine({ input, earlier = [] }: { input: Input; earlier?: { id: stri
         id: trigger.thread, query: { trigger: trigger.id } })}>
         {actorName(t, trigger.actor)}{t('labelSeparator')}{readableMarkers(t, trigger.preview) || t('empty')}
       </button></div> : <div className="dt-row-title">{valueLabel(t, 'input', input.kind)}</div>}
-      <div className="dt-row-meta">{input.kind === 'trigger' && <span>{valueLabel(t, 'input', input.kind)}</span>}<When
-        at={input.at} /></div>
+      <div className="dt-row-meta">{input.kind === 'trigger' && <span>{valueLabel(t, 'input', input.kind)}</span>}<When at={input.at} />
+        <RepositoryLabel repository={trigger?.repository} /><OriginalMessageLink source={trigger?.actor.source} url={trigger?.url} />
+      </div>
       {(input.kind === 'text' || input.kind === 'note') && input.text && <div className="dt-row-quote"><MarkdownLite text={input.text} /></div>}
       {trigger?.handback && <Hint>{t('inputHandedBack', { reason: trigger.handback.reason })}</Hint>}
       <Earlier items={earlier} />
@@ -31,8 +32,12 @@ function InputLine({ input, earlier = [] }: { input: Input; earlier?: { id: stri
 }
 function InputList({ inputs }: { inputs: Input[] }) {
   const sender = (input: Input) => input.kind === 'trigger' && input.trigger && !input.trigger.human
-    ? `${input.trigger.actor.source}:${input.trigger.actor.id}` : undefined
-  const shown = (input: Input) => ({ id: input.id, at: input.at, preview: input.kind === 'trigger' ? input.trigger?.preview ?? '' : '' })
+    ? `${input.trigger.actor.source}:${input.trigger.actor.id}:${input.trigger.repository ?? ''}` : undefined
+  const shown = (input: Input): EarlierMessage => {
+    const trigger = input.kind === 'trigger' ? input.trigger : undefined
+    return { id: input.id, at: input.at, preview: trigger?.preview ?? '', source: trigger?.actor.source,
+      repository: trigger?.repository, url: trigger?.url }
+  }
   return <ul className="dt-list">{automatedRuns(inputs, sender).map(run => <InputLine key={run.item.id} input={run.item}
     earlier={run.earlier.map(shown)} />)}</ul>
 }
@@ -118,7 +123,7 @@ export function TicketPage({ id }: { id: string }) {
   const undelivered = data.inputs.filter(input => !input.delivered)
   const failedText = /^(?:\w+Error|Error)\b[:：]/.test(data.summary)
   const failed = data.stage === 'person' && data.action === 'failed'
-  const opening = data.threads.find(thread => thread.url)
+  const opening = data.review ?? data.opening ?? data.threads.find(thread => thread.url && !thread.context)
   const ended = data.ended && (() => {
     const outcome = valueLabel(t, 'outcome', data.ended.outcome), reason = reasonLabel(t, data.ended.reason), time = when(data.ended.at,
       t('lang'))
@@ -138,6 +143,7 @@ export function TicketPage({ id }: { id: string }) {
       <StageMark state={status.dot} icon={status.icon} label={status.label} />
       <LabelValue label={t('ticketMandateLabel')} value={valueLabel(t, 'strength', data.mandate.strength)} />
       <LabelValue label={t('ticketActorLabel')} value={`${valueLabel(t, 'source', data.mandate.actor.source)} · ${actor}`} />
+      <RepositoryLabel repository={data.repository} />
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}

@@ -99,15 +99,15 @@ it('shows the account each CLI signs in as, and keeps a saved CLI on screen whil
   const github = all('.dt-card')[1]!
   expect(github.textContent).toContain('当前账号 @agent-bot')
   const labels = () => [...github.querySelectorAll('label')].map(label => label.textContent)
-  expect(labels()).toEqual(['监听的仓库', '智能体的 GitHub CLI'])
-  expect(field<HTMLInputElement>('监听的仓库').value).toBe('acme/widgets')
+  expect(labels()).toEqual(['主仓库', '智能体的 GitHub CLI'])
+  expect(field<HTMLInputElement>('主仓库').value).toBe('acme/widgets')
   // A fact describes the saved value, so an edited CLI shows none until it is saved.
   await type(field<HTMLInputElement>('智能体的 GitHub CLI'), 'gh-other')
   expect(github.textContent).not.toContain('当前账号 @agent-bot')
   await click(zh.discard)
   expect(github.textContent).toContain('当前账号 @agent-bot')
   await click([...github.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes('高级'))!)
-  expect(labels()).toEqual(['监听的仓库', '智能体的 GitHub CLI', '轮询间隔 / 秒', '连续失败几次后报告异常'])
+  expect(labels()).toEqual(['主仓库', '智能体的 GitHub CLI', '轮询间隔 / 秒', '连续失败几次后报告异常'])
   expect(all('.dt-card')[0]!.textContent).toContain('当前机器人 Widgets Bot')
   await type(field<HTMLInputElement>('智能体的 GitHub CLI'), '/opt/bin/gh-agent')
   expect(github.textContent).toContain('保存会重启 dsh-superagent：2 个进行中的派工会中断，并带恢复说明重新开始。')
@@ -118,6 +118,56 @@ it('shows the account each CLI signs in as, and keeps a saved CLI on screen whil
   expect(field<HTMLInputElement>('智能体的 GitHub CLI').value).toBe('/opt/bin/gh-agent')
   expect(field('智能体的 GitHub CLI').matches(':disabled')).toBe(true)
   expect(sessionStorage.getItem('dsh-superagent/draft/master/source:github')).toBeNull()
+})
+
+it('reuses Source rows for additional GitHub repositories and warns on a same-length replacement', async () => {
+  const before = [{ repository: 'acme/docs' }]
+  const settings = server.settings.sources.github!
+  server.settings.sources.github = { ...settings, config: { ...settings.config, additionalRepositories: before } }
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  const github = all('.dt-card')[1]!
+  expect(github.textContent).toContain('附加监听仓库')
+  expect(github.querySelector('.dt-rows-item .dt-row-label')?.textContent).toBe('acme/docs')
+  await click(github.querySelector<HTMLElement>('.dt-rows-item button')!)
+  await click([...github.querySelectorAll('button')].find(button => button.textContent === zh.addRow)!)
+  const repoInput = github.querySelector<HTMLInputElement>('.dt-rows-item input')!
+  await type(repoInput, 'not-a-repository')
+  expect(repoInput.checkValidity()).toBe(false)
+  await type(repoInput, 'acme/handbook')
+  expect(repoInput.checkValidity()).toBe(true)
+  expect(github.querySelector('.dt-savebar')?.textContent).toContain('保存会重启 dsh-superagent')
+  await click(zh.save)
+  expect(server.requests.find(request => request.path === 'settings/source:github')?.body).toMatchObject({ revision: 0,
+    value: { config: { repository: 'acme/widgets', additionalRepositories: [{ repository: 'acme/handbook' }] } } })
+  expect(github.querySelector('.dt-savebar')?.textContent).toContain(zh.savedRestarting)
+})
+
+it('shows each unavailable GitHub repository and reuses the setup recheck without blocking other Sources', async () => {
+  server.unavailableRepositories = [
+    { repository: 'acme/docs', detail: '@agent-bot cannot push to acme/docs.' },
+    { repository: 'private/notes', detail: '@agent-bot cannot read private/notes.\nHTTP 404 incomplete CLI output' },
+  ]
+  at({ page: 'settings', query: { group: 'source' } })
+  await mount()
+  const github = () => all('.dt-card')[1]!
+  const heading = zh.githubRepositoriesUnavailable
+  expect(github().querySelector('[role="status"]')?.textContent).toContain(heading)
+  expect(github().querySelector('[role="status"]')?.textContent).toContain('cannot push')
+  expect(github().querySelector('[role="status"]')?.textContent).toContain('cannot read')
+  expect(github().querySelector('[role="status"]')?.textContent).not.toContain('HTTP 404')
+  expect(all('.dt-card')[0]!.textContent).not.toContain(heading)
+  expect(github().querySelector<HTMLInputElement>('input')?.disabled).toBe(false)
+  await click([...github().querySelectorAll('button')].find(button => button.textContent === zh.setupCheck)!)
+  expect(server.requests.filter(request => request.path === 'setup/check')).toHaveLength(0)
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(zh.setupCheckInterrupts.replace('{count}', '2'))
+  await click(zh.confirm)
+  expect(server.requests.filter(request => request.path === 'setup/check')).toEqual([{ path: 'setup/check', method: 'POST' }])
+  expect(text()).toContain(zh.setupChecking)
+  server.unavailableRepositories = []
+  await remount()
+  expect(github().textContent).not.toContain(heading)
+  expect(github().textContent).not.toContain(zh.setupCheck)
 })
 
 it('points a setup problem at the settings that fix it', async () => {

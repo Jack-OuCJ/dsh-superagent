@@ -1,8 +1,9 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
-import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
-import { readGithub } from '../sources/github-read.ts'
+import { batchOf, inputMessage, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { githubReadRequest } from '../sources/github-read.ts'
+import { githubExecutionScope } from '../sources/github-pull.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
@@ -51,7 +52,7 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'models', holds: 'model providers, the DSH default and each role\'s model' },
   { name: 'models/<provider>', holds: 'one provider\'s models' },
   { name: 'feishu/<trigger-id>/…', holds: 'a Feishu original, as the dsh-superagent-feishu skill describes', executor: true },
-  { name: 'github/…', holds: 'a GitHub original, as the dsh-superagent-github skill describes', executor: true },
+  { name: 'github/…', holds: 'a GitHub original, as the dsh-superagent-github skill describes. Bare paths use the ticket’s execution repository or, for the main Session, the primary repository. github/repos/<owner>/<repo>/… names a configured repository; workers are limited to their ticket’s repository', executor: true },
 ]
 export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(resource => !executor || resource.executor)
   .map(resource => `${resource.name}: ${resource.holds}`).join('; ')
@@ -101,11 +102,12 @@ const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => 
   return found
 }
 /** Fetch and cache a source resource on offset 0, serving subsequent offsets from the session cache. */
-async function sourcePage(read: Read, source: string, fetch: () => Promise<unknown>) {
+async function sourcePage(read: Read, source: string, fetch: () => Promise<unknown>, repository?: string) {
   const { host, resource, offset, sessionId } = read
-  const body = offset === 0 ? JSON.stringify(await fetch()) : host.pages.get(`${sessionId}:${resource}`)
+  const cacheKey = repository ? `${sessionId}:${repository}:${resource}` : `${sessionId}:${resource}`
+  const body = offset === 0 ? JSON.stringify(await fetch()) : host.pages.get(cacheKey)
   if (body === undefined) throw new Error(`Read this ${source === 'feishu' ? 'Feishu' : 'GitHub'} resource from offset 0 first`)
-  if (offset === 0) host.pages.set(`${sessionId}:${resource}`, body)
+  if (offset === 0) host.pages.set(cacheKey, body)
   return text(read, body)
 }
 const THREAD_DECISIONS = 5
@@ -206,7 +208,20 @@ const ROUTES: readonly Route[] = [
     const commands = read.host.commands.withSignal(read.signal)
     return sourcePage(read, 'feishu', () => feishuRead(commands, ref, read.resource, read.host.feishuPageSize()))
   }],
-  ['github/', read => sourcePage(read, 'github', () => readGithub(read.host.commands.withSignal(read.signal), read.resource))],
+  ['github/', read => {
+    const { host, ticketId } = read
+    let commands = host.commands.withSignal(read.signal)
+    if (ticketId) {
+      const ticket = host.store.tickets.get(ticketId)
+      if (!ticket) throw new UserError('unknownTicket')
+      const origin = sourceTrigger(host, ticket), ref = origin?.threads[0]
+      const scope = githubExecutionScope(commands.deployment, origin, ref && host.store.threads.get(threadKey(ref)))
+      if (!scope) throw new Error('The ticket origin does not name an unambiguous configured GitHub repository')
+      commands = commands.forRepository(scope.repository)
+    }
+    const target = githubReadRequest(commands, read.resource, !!ticketId)
+    return sourcePage(read, 'github', target.fetch, target.repository)
+  }],
   ['trigger/', async read => {
     const { host, rest, ticketId, offset, signal } = read
     if (!rest || rest.includes('/')) throw new Error('Unknown context resource')

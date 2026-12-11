@@ -8,7 +8,7 @@ Use this guide to install, configure and operate dsh-superagent. It covers accou
 - **An agent GitHub account.** The agent comments, pushes branches and opens pull requests as this account, through a GitHub CLI signed in only as that account.
 - **Optional:** a Feishu bot for chat requests.
 
-Plugin configuration holds the state directory and machine limits. Use the panel for everything else: Sources for the repository and accounts, Policy for allowed lists, and Execution for worker directories and commands.
+Plugin configuration holds the state directory and machine limits. Use the panel for everything else: Sources for repositories and accounts, Policy for allowed lists, and Execution for worker directories and commands.
 
 ### Permissions and isolation
 
@@ -22,7 +22,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 - Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ and tmux
 - GitHub CLI (`gh`) 2.48 or later. Source CLI fields must point to `gh` or `lark-cli` wrappers; the host relies on their subcommands and output formats.
-- A repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone from which the prepare command can add worktrees. Install `git-lfs` if that repository uses Git LFS.
+- A primary repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone of each watched repository. Install `git-lfs` if any uses Git LFS.
 - A model provider configured for DeepSeek Harness. dsh-superagent uses the profile's default model unless the Eval or Execution settings name another.
 - For Feishu: `lark-cli` (tested with 1.0.90) and a Feishu or Lark app with a bot
 
@@ -30,7 +30,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 ### Agent GitHub account
 
-1. Create a GitHub user account for the agent and give it write access to the repository. A GitHub App cannot be the agent, because dsh-superagent reads the account's notifications.
+1. Create a GitHub user account for the agent and give it push access to every repository you want it to watch. A GitHub App cannot be the agent, because dsh-superagent reads the account's notifications.
 2. Give it a GitHub CLI that uses only its own credentials:
 
    ```sh
@@ -142,16 +142,48 @@ Check dsh-superagent: run `scripts/dsh-superagent --profile superagent status` i
 
 ## Settings
 
-Setup must succeed before polling or work starts. Overview lists missing requirements and links to their settings. A settings change runs setup again. If you fix something outside the application, such as CLI authentication, choose **Check again**.
+Overview lists setup requirements and links to their settings. Changing a repository or account runs setup again. After an external fix, such as signing in to the CLI, choose **Check again**.
 
-1. **Sources.** Set the GitHub repository (`owner/name`) and agent CLI, for example `/home/me/.local/bin/gh-agent`. Requests normally arrive through the agent account's notifications. A new Issue or comment mentioning the account arrives on the next poll; adding a mention by editing an existing Issue body does not. Post a new comment instead. For Feishu, set the bot CLI, chats, each chat's receive-all or mentions-only mode, and whether to receive direct messages.
+1. **Sources.** Set the **Primary repository** (`owner/name`) and agent CLI, for example `/home/me/.local/bin/gh-agent`.
+
+   If you use a prepare command for checkouts, update it as in step 3 before adding repositories. Add one `owner/name` per row under **Additional repositories**. All watched repositories share the agent account, observation switches and GitHub Policy.
+
+   An Issue or comment mentioning the agent comes through its notifications on the next poll. To mention the agent on an existing Issue, post a comment instead of editing the Issue body.
+
+   For Feishu, set the bot CLI, chats, each chat's receive-all or mentions-only mode, and whether to receive direct messages.
 2. **Policy.** The two example rules can be edited or removed. Under **On each Source**, add the GitHub accounts and Feishu users who may ask for work; until a list has someone, no request can become a Ticket. With Feishu, a chat can be chosen to sync the list from, at startup and on **Sync now**.
-3. **Execution.** The directory root and a prepare command. To give each Ticket a checkout of the repository:
+3. **Execution.** Set the directory root and the prepare command. Before adding repositories, update any prepare command that always uses one clone.
+
+   Select the clone by `DSH_SUPERAGENT_GITHUB_REPOSITORY`. Fetching the right commits into the wrong clone still leaves its worktrees with the wrong `origin` for pushes.
+
+   Replace the repository names and absolute paths in this example, then paste the block into the prepare field. It uses existing clones and checks their `origin` URLs before fetching.
 
    ```sh
-   git -C /home/me/src/widgets fetch --no-tags "https://github.com/$DSH_SUPERAGENT_GITHUB_REPOSITORY.git" "${DSH_SUPERAGENT_GITHUB_PR_HEAD:-HEAD}:refs/dsh-superagent/$DSH_SUPERAGENT_TICKET" &&
-   git -C /home/me/src/widgets worktree add -b "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" "refs/dsh-superagent/$DSH_SUPERAGENT_TICKET"
+   set -e
+   repo=$(printf '%s' "$DSH_SUPERAGENT_GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+   case "$repo" in
+     acme/widgets) clone='/home/me/src/widgets' ;;
+     acme/gadgets) clone='/home/me/src/gadgets' ;;
+     *) printf 'No local clone configured for %s\n' "$repo" >&2; exit 1 ;;
+   esac
+
+   fetch_url=$(git -C "$clone" remote get-url --all origin)
+   push_url=$(git -C "$clone" remote get-url --push --all origin)
+   for url in "$fetch_url" "$push_url"; do
+     case $(printf '%s' "$url" | tr '[:upper:]' '[:lower:]') in
+       "https://github.com/$repo"|"https://github.com/$repo.git") ;;
+       *) printf 'origin in %s must point to %s for fetch and push\n' "$clone" "$repo" >&2; exit 1 ;;
+     esac
+   done
+
+   ref="refs/dsh-superagent/$DSH_SUPERAGENT_TICKET"
+   git -C "$clone" fetch --no-tags origin "${DSH_SUPERAGENT_GITHUB_PR_HEAD:-HEAD}:$ref"
+   git -C "$clone" worktree add -b "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" "$ref"
    ```
+
+   The command does not clone repositories or change remotes. GitHub SSH URLs also work: the worker environment rewrites them to HTTPS.
+
+   If GitHub renames a repository, update the clone mapping and its `origin` to match the new `owner/name` that setup reports to the worker.
 
    List personal CLIs, such as one signed in to your own account, as blocked commands.
 4. **Prompts.** Set the team sections: the GitHub disclosure line, review bots, the commit author and the auto-merge condition.
@@ -199,25 +231,46 @@ A refusal has a status and `error`, its English text:
 
 The blocks:
 
-- `source:github`, `source:feishu`: `{"enabled": true, "config": {…}}`. GitHub's config has `repository` and `cli`, and the switches `observeIssues`, `observePulls`, `observeComments` and `observeCi`, off by default, which receive every new Issue, new pull request and comment in the repository and the default branch's CI; Feishu's has `cli`, `chats` as `[{"chatId": "oc_…", "name": "…", "listen": "mentions"}]` (or `"all"`), `directMessages`, and `otherChats` as `"none"` or `"mentions"`.
+- `source:github`: `{"enabled": true, "config": {…}}`. The config has `repository` for the primary repository, `cli` for the agent account, and `additionalRepositories` as `[{"repository": "owner/name"}]`, defaulting to `[]`. The switches `observeIssues`, `observePulls`, `observeComments` and `observeCi` apply to all watched repositories and are off by default.
+- `source:feishu`: `{"enabled": true, "config": {…}}`. The config has `cli`, `chats` as `[{"chatId": "oc_…", "name": "…", "listen": "mentions"}]` (or `"all"`), `directMessages`, and `otherChats` as `"none"` or `"mentions"`.
 - `policy`: `{"rules": […], "sources": {"github": {"allowed": [{"id": "<login>"}], "bots": [{"id": "dependabot[bot]"}]}, "feishu": {"allowed": [{"id": "ou_…", "name": "…"}], "syncChat": "oc_…", "admission": {"oc_…": {"unlistedAddressed": "explicit"}}}}}`. `bots` lists the bots whose messages may become inferred candidates. An `admission` row is keyed by chat id, `other` or `direct` for Feishu, and by `issues`, `pulls`, `comments` or `ci` for GitHub; an unset cell takes its default (see [002 Authorization](002-authorization.md)).
 - `eval`: `mode`, `timeoutSeconds` and `model`.
 - `executor`: `model`, `maxWorkers`, `directory`, `prepare` and `blockedCommands`. The processing pause is a setting of its own, `paused`, which `POST executor/pause` sets.
 
-Changing a repository or CLI runs the corresponding setup check first. A failed check returns 400 with details in `setup`. A successful account change, or any save while setup is pending, returns `restarting: true`. The API is temporarily unavailable while the application restarts.
+Only the panel or its Management API can change the repository list or account settings.
+
+Before saving these GitHub fields, the API checks push access to each configured repository. If a check fails, it rejects the save with HTTP 400 and includes the details in `setup`.
+
+A saved change to these fields restarts the application, as does a save while setup is pending. The API returns `restarting: true` before the restart.
+
+After updating the prepare command, append an additional repository to an existing GitHub Source without replacing its other settings. Replace the port and repository name as needed:
 
 ```sh
 api=http://127.0.0.1:3082/orchestrator/api
-rev=$(curl -s -H 'x-orchestrator-request: 1' $api/settings | jq '.sources[] | select(.id == "github") | .revision')
-curl -s -X PUT -H 'x-orchestrator-request: 1' -H 'content-type: application/json' $api/settings/source:github \
-  -d "{\"value\": {\"enabled\": true, \"config\": {\"repository\": \"acme/widgets\", \"cli\": \"$HOME/.local/bin/gh-agent\"}}, \"revision\": $rev}"
+body=$(curl -fsS -H 'x-orchestrator-request: 1' "$api/settings" |
+  jq -ce --arg repository 'acme/gadgets' '
+    .sources[] | select(.id == "github") | {value, revision}
+    | .value.config.additionalRepositories |= (
+        (. // []) | if any(.[]; (.repository | ascii_downcase) == ($repository | ascii_downcase))
+        then . else . + [{repository: $repository}] end
+      )') &&
+curl --fail-with-body -sS -X PUT -H 'x-orchestrator-request: 1' \
+  -H 'content-type: application/json' "$api/settings/source:github" --data "$body"
 ```
 
 ## Setup checks
 
 Setup uses the DeepSeek Harness subprocess service, as worker shells do. It removes environment variables whose names contain KEY, PASSWORD, SECRET or TOKEN.
 
-Setup verifies the GitHub repository and the agent's push access, writes the worker environment, and checks that git uses only the agent credentials for github.com. A Feishu setup failure disables only the Feishu Source.
+Setup checks the shared GitHub CLI identity and push access to each configured repository. Polling and work require a valid identity and at least one repository that passes. If you configure only the primary repository, it must pass.
+
+If an additional repository's name now identifies a different GitHub repository ID, setup marks it unavailable. Existing Tickets do not attach to the replacement repository.
+
+GitHub health lists repositories that failed setup. Repositories that passed keep polling and retry API failures on their next poll.
+
+A repository skipped at startup is not polled. Restore access or connectivity, then choose **Check again** on the GitHub Source card to restart and recheck.
+
+Setup writes the worker environment and checks that git uses only the agent credentials for github.com. A Feishu setup failure disables only the Feishu Source.
 
 The process environment that setup writes:
 
@@ -228,7 +281,7 @@ A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write s
 
 ## Try it
 
-From an allowed GitHub account, open an Issue or post a comment containing `@<agent login> <request>`. Within a polling interval (one minute by default), Overview should show a Ticket. The agent acknowledges the request, works in its own Session and directory, and delivers in the original conversation. For Feishu, mention the bot in a configured chat.
+From an allowed GitHub account, open an Issue or post a comment containing `@<agent login> <request>`. Within a polling interval (one minute by default), Overview should show a Ticket. The agent acknowledges the request, works in its own Session and directory, and delivers in the original conversation. With additional repositories configured, try a mention in each and check that the Ticket links back to the right repository. For Feishu, mention the bot in a configured chat.
 
 ## Upgrade
 

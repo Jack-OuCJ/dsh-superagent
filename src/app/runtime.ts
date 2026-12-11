@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -34,7 +34,9 @@ import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
-import { isPrimaryGithubThread, recordedRepository } from '../sources/github-trigger.ts'
+import { githubChannelRepository, githubThreadTarget } from '../sources/github-channel.ts'
+import { githubContextRepository } from '../sources/github-read.ts'
+import { recordedRepository } from '../sources/github-trigger.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -99,9 +101,32 @@ export class Runtime extends Service implements SourceHost {
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart,
         githubNames: () => [...store.settingsHistory(8).map(version => version?.settings?.sources?.github?.config?.repository),
+          ...Object.keys(store.get(KV.githubNamespaces) ?? {}),
           ...store.read.subscribedThreads('github').flatMap(({ meta }) => [meta.repository,
             ...(Array.isArray(meta.repositoryCandidates) ? meta.repositoryCandidates as unknown[] : [])])]
-          .filter((name): name is string => typeof name === 'string') })
+          .filter((name): name is string => typeof name === 'string'),
+        githubNamespaces: deployment => {
+          if (!deployment.repositories?.length) return deployment
+          const previous = store.get(KV.githubNamespaces) ?? {}, next = { ...previous }
+          const unavailableRepositories = [...deployment.unavailableRepositories ?? []]
+          const repositories = deployment.repositories.flatMap(target => {
+            const canonical = target.repository.toLowerCase()
+            const names = new Set([canonical, ...target.repositoryAliases?.map(alias => alias.toLowerCase()) ?? []])
+            if (previous[canonical]?.repositoryId !== undefined && previous[canonical].repositoryId !== target.repositoryId) {
+              unavailableRepositories.push({ repository: target.repository, detail: 'The repository name was previously used by a different GitHub repository' })
+              return []
+            }
+            const retained = [...new Set([...names].flatMap(name => {
+              const prior = previous[name]
+              return prior && names.has(prior.key) && prior.repositoryId === target.repositoryId ? [prior.key] : []
+            }))]
+            const key = retained.length === 1 ? retained[0]! : canonical
+            next[canonical] = { key, ...(target.repositoryId === undefined ? {} : { repositoryId: target.repositoryId }) }
+            return [key === canonical ? target : { ...target, keyRepository: key }]
+          })
+          store.set(KV.githubNamespaces, next)
+          return { ...deployment, repositories, unavailableRepositories }
+        } })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
@@ -120,6 +145,10 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime,
         githubNames: () => setup.configured() ? setup.deployment : undefined }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
+      const triggerThread = (trigger: Trigger) => trigger.threads[0] && store.threads.get(threadKey(trigger.threads[0]))
+      const githubOrigin = (trigger: Trigger) => trigger.source === 'github' || trigger.source === 'github-issue'
+      const githubReady = (trigger: Trigger) => !githubOrigin(trigger) || setup.configured()
+        && !!githubContextRepository(trigger, setup.deployment, triggerThread(trigger))
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
@@ -133,17 +162,29 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+        target: ticket => {
+          const origin = store.triggers.get(ticket.origin.triggerId)
+          if (!origin || !githubOrigin(origin)) return undefined
+          if (!githubReady(origin)) throw new Error('The ticket’s GitHub repository is no longer available for execution')
+          const repository = githubContextRepository(origin, setup.deployment, triggerThread(origin))!
+          return setup.deployment.repositories?.find(target => target.repository === repository)
+        }, repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
-        settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
+        settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => {
+          const ref = trigger.threads[0]
+          if (ref?.source === 'github' && setup.configured()
+            && !githubContextRepository(trigger, setup.deployment, store.threads.get(threadKey(ref)))) return undefined
+          return sources.threadContext(trigger)
+        }, githubThread: key => store.threads.get(key),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
         targetAvailable: channel => channel.source !== 'github' || !setup.configured()
-          || isPrimaryGithubThread(store.threads.get(channel.thread)?.meta ?? {}, setup.deployment) })
+          || !!githubChannelRepository(channel, setup.deployment, store.threads.get(channel.thread)) })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
-        outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+        outbox, acceptUnavailable: trigger => githubReady(trigger) ? undefined : { code: 'githubRepositoryUnavailable' },
+        prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -156,15 +197,24 @@ export class Runtime extends Service implements SourceHost {
           const ended = event.type === 'ticket.ended' ? store.tickets.get(event.data.ticketId) : undefined
           if (ended && setup.configured()) {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
-            const repositoryOf = (key: string) => recordedRepository(store.threads.get(key)?.meta ?? {})
+            const repositoryOf = (key: string) => {
+              const thread = store.threads.get(key)
+              return githubThreadTarget(key, setup.deployment, thread)?.repository ?? recordedRepository(thread?.meta ?? {})
+            }
             for (const message of pullEndNotices(ended, request, setup.deployment.repository, repositoryOf)) outbox.send(message)
           }
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
-      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
-        health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
+      const passes = this.passes = new Passes({ engine: { receive: trigger => {
+        if (trigger.source === 'github' && setup.configured()) {
+          const first = trigger.threads[0], thread = first && store.threads.get(threadKey(first))
+          if (!githubContextRepository(trigger, setup.deployment, thread)) return 'filtered'
+        }
+        return engine.receive(trigger)
+      }, evaluateDue }, effects, health: this.runtimeHealth, lifetime: this.lifetime,
+        configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
@@ -197,7 +247,10 @@ export class Runtime extends Service implements SourceHost {
   ticketEnvironment(ticket: Ticket): Variable[] {
     const trigger = sourceTrigger(this, ticket)
     const { setup: { deployment }, sources } = this
-    return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
+    const ref = trigger?.threads[0]
+    const originThread = ref && this.store.threads.get(threadKey(ref))
+    return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {},
+      ...originThread ? { originThread } : {} })
   }
   checkSetup(): void { this.setup.check() }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
