@@ -79,6 +79,10 @@ export function agentPull(pr: { user: { login: string }; head?: { repo?: { full_
  */
 export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, ref: string): boolean =>
   !!ticket.execution?.name && (ref === ticket.execution.branch || ref.split('/').at(-1) === ticket.execution.name)
+/** Like `ticketBranch`, except that a branch another open ticket records as its own belongs to that ticket alone. */
+const ownsBranch = (ctx: Pick<SourceContext, 'tickets'>, ticket: Pick<Ticket, 'id' | 'execution'>, ref: string): boolean =>
+  ticketBranch(ticket, ref) && (ref === ticket.execution?.branch
+    || !ctx.tickets.open().some(other => other.id !== ticket.id && other.execution?.branch === ref))
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 
 /**
@@ -98,7 +102,7 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
   const ref = githubThread(pr.number, scope), thread = threadKey(ref)
   const started = origin?.meta.isPr === true && origin.threads[0] && threadKey(origin.threads[0]) === thread
     && githubNumber(origin.meta.number) === pr.number && (origin.source === SOURCE || origin.source === 'github-issue')
-  const opened = agentPull(pr, ctx.deployment, scope) && ticketBranch(ticket, pr.head.ref)
+  const opened = agentPull(pr, ctx.deployment, scope) && ownsBranch(ctx, ticket, pr.head.ref)
   if (!started && !opened) {
     const { login } = ctx.deployment.github
     return `PR does not belong to this ticket: use the source PR or a PR by ${login} from the branch DSH_SUPERAGENT_BRANCH names; omit pr_number when no PR exists`
@@ -130,7 +134,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   if (ended) closePull(ctx, pr, scope)
   else {
     const candidates = agentPull(pr, ctx.deployment, scope) ? ctx.tickets.open().filter(ticket =>
-      ticketBranch(ticket, pr.head.ref) && sameScope(executionScopeOf(ctx, ctx.triggers.get(ticket.origin.triggerId)), scope)) : []
+      ownsBranch(ctx, ticket, pr.head.ref) && sameScope(executionScopeOf(ctx, ctx.triggers.get(ticket.origin.triggerId)), scope)) : []
     const ticket = candidates.length === 1 ? candidates[0]! : undefined
     // A PR the ticket followed until it closed, and that is open again, is followed again.
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)

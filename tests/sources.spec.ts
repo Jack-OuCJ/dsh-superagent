@@ -537,6 +537,17 @@ describe('github source', () => {
     expect(h.store.tickets.get('t3')).toMatchObject({ ended: { outcome: 'merged' } })
     h.store.close()
   })
+  it('gives a branch one ticket records to that ticket, not to another whose name is its last segment', async () => {
+    const h = host()
+    // t2's name happens to equal the short name t1's branch carries.
+    h.store.tickets.save({ ...openTicket('t1'), execution: { ...execution('fix-a1b2c3d4e5f6-0011aabbccdd'), branch: 'agent/fix-a1b2c3d4e5f6' } })
+    h.store.tickets.save({ ...openTicket('t2'), execution: { ...execution('fix-a1b2c3d4e5f6'), branch: 'agent/fix' } })
+    expect(claimPull(h, 't2', agentsPull(60, 'agent/fix-a1b2c3d4e5f6'))).toContain('PR does not belong to this ticket')
+    await observePull(h, agentsPull(60, 'agent/fix-a1b2c3d4e5f6'))
+    expect(pullOf(h.store.tickets.get('t1')!)).toBe(60)
+    expect(pullOf(h.store.tickets.get('t2')!)).toBeUndefined()
+    h.store.close()
+  })
   it('follows a PR it opened again when it reopens, while another PR it opened is open', async () => {
     const h = host()
     h.store.tickets.save({ ...openTicket('t5'), execution: execution('fix-5'),
