@@ -74,15 +74,18 @@ export function configuredRepositories(deployment: GithubRepositories): string[]
 }
 /**
  * Resolves `requested`, an `owner/name` or a bare name that only one configured repository has, to the configured repository a
- * ticket not from GitHub works in: `repository` is its canonical name, or undefined for the primary repository, which such a
- * ticket uses without one. A ticket from GitHub works only in its origin's repository, so it takes `requested` only when that
- * names the same one, and then records nothing. `refused` explains why `requested` cannot be the ticket's repository.
+ * ticket not from GitHub works in: `repository` is its canonical name, the primary repository's too, so a later change of the
+ * primary does not move the ticket. A ticket from GitHub works only in its origin's repository, so it takes `requested` only
+ * when that names the same one, and then records nothing. `refused` explains why `requested` cannot be the ticket's repository.
  */
 export function chooseExecutionRepository(deployment: Deployment, origin: Trigger | undefined, thread: Thread | undefined, requested: string):
   { repository?: string } | { refused: string } {
   const configured = configuredRepositories(deployment)
   const name = requested.trim()
-  const named = name.includes('/') ? name : configured.filter(item => sameName(item.split('/')[1] ?? '', name))
+  // A bare name matches a configured repository by its current name or a verified earlier one, and must name only one.
+  const entries = [...deployment.primaryUnavailable ? [] : [deployment], ...deployment.repositories ?? []]
+  const named = name.includes('/') ? name : entries.filter(entry => [entry.repository, ...entry.repositoryAliases ?? []]
+    .some(item => sameName(item.split('/')[1] ?? '', name))).map(entry => entry.repository)
   const scope = typeof named === 'string' ? githubRepositoryScope(deployment, named) : named.length === 1 ? githubRepositoryScope(deployment, named[0]!) : undefined
   if (!scope) {
     const list = configured.length ? configured.join(', ') : 'none'
@@ -93,7 +96,7 @@ export function chooseExecutionRepository(deployment: Deployment, origin: Trigge
     return own && sameName(own.repository, scope.repository) ? {}
       : { refused: `A ticket from GitHub works in its origin's repository${own ? `, ${own.repository}` : ''}` }
   }
-  return scope.legacyKeys ? {} : { repository: scope.repository }
+  return { repository: scope.repository }
 }
 /** Validate both the PR response's base repository and the stored identity of its thread. */
 function pullInScope(ctx: SourceContext, pr: Pull, scope: GithubScope): boolean {

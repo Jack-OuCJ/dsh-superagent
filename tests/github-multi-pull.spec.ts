@@ -241,11 +241,18 @@ it('resolves a named repository among the verified ones, by owner/name or by a n
   expect(named('acme/gadgets')).toEqual({ repository: 'acme/gadgets' })
   expect(named('ACME/Gadgets')).toEqual({ repository: 'acme/gadgets' })
   expect(named('gadgets')).toEqual({ repository: 'acme/gadgets' })
-  // The primary repository, by its name or a verified alias, is the default, which needs no record.
-  expect(named('acme/widgets')).toEqual({})
-  expect(named('acme/old-widgets')).toEqual({})
+  // The primary repository is recorded by its canonical name too, also when named by a verified alias.
+  expect(named('acme/widgets')).toEqual({ repository: 'acme/widgets' })
+  expect(named('acme/old-widgets')).toEqual({ repository: 'acme/widgets' })
   expect(named('widgets')).toEqual({ refused: 'widgets is not a configured GitHub repository with a unique name; configured: acme/widgets, acme/gadgets, other/widgets' })
   expect(named('acme/unknown')).toEqual({ refused: 'acme/unknown is not a configured GitHub repository; configured: acme/widgets, acme/gadgets, other/widgets' })
+  // A verified earlier name counts as the repository's name, also when another repository now has it.
+  const renamed = testDeployment({ repository: primary.repository, repositories: [{ repository: 'acme/new-docs', repositoryAliases: ['acme/old-docs'] }] })
+  expect(chooseExecutionRepository(renamed, local('d'), undefined, 'old-docs')).toEqual({ repository: 'acme/new-docs' })
+  const clash = testDeployment({ repository: primary.repository, repositories: [{ repository: 'acme/new-docs', repositoryAliases: ['acme/old-docs'] },
+    { repository: 'other/old-docs' }] })
+  expect(chooseExecutionRepository(clash, local('d'), undefined, 'old-docs')).toEqual({ refused: expect.stringContaining('with a unique name') })
+  expect(chooseExecutionRepository(clash, local('d'), undefined, 'other/old-docs')).toEqual({ repository: 'other/old-docs' })
   expect(chooseExecutionRepository({ ...deployment, primaryUnavailable: true }, local('d'), undefined, 'acme/widgets'))
     .toEqual({ refused: 'acme/widgets is not a configured GitHub repository; configured: acme/gadgets, other/widgets' })
 })

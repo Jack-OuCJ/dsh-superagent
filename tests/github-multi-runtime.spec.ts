@@ -585,10 +585,16 @@ describe('GitHub multi-repository Runtime', () => {
     expect(await move(SECONDARY)).toMatchObject({ reported: true, repository: SECONDARY })
     expect(ticket().execution?.repository).toBe(SECONDARY)
     expect(repositoryOf(h, id)).toBe(SECONDARY)
+    // Moving back records the primary by name, so a later change of the primary does not move the ticket.
     expect(await move(PRIMARY)).toMatchObject({ reported: true, repository: PRIMARY })
-    expect(ticket().execution?.repository).toBeUndefined()
+    expect(ticket().execution?.repository).toBe(PRIMARY)
     expect(repositoryOf(h, id)).toBe(PRIMARY)
 
+    // A refused PR in the same report rolls the move back too.
+    gh.details.set(`${SECONDARY}/pulls/86`, pull(SECONDARY, 86))
+    await expect(move(SECONDARY, { pr_number: 86 })).rejects.toThrow(/does not belong to this ticket/)
+    expect(ticket().execution?.repository).toBe(PRIMARY)
+    expect(ticket().follows).toBeUndefined()
     // The move and the PR in the same report: the PR number is read in the new repository.
     gh.details.set(`${SECONDARY}/pulls/85`, pull(SECONDARY, 85, 'agent-bot', ticket().execution!.branch))
     expect(await move(SECONDARY, { pr_number: 85 })).toMatchObject({ reported: true, repository: SECONDARY })
@@ -596,6 +602,34 @@ describe('GitHub multi-repository Runtime', () => {
     // Once it follows a PR, it stays.
     await expect(move(PRIMARY)).rejects.toThrow(`already follows github:${SECONDARY}:85`)
     expect(repositoryOf(h, id)).toBe(SECONDARY)
+    expect(gh.unexpected).toEqual([])
+  })
+
+  it('fails the launch of a local dispatch whose chosen repository was removed from the settings, rather than using the primary', async () => {
+    const gh = fakeGithub(), h = await start(gh), before = h.runtime
+    expect(await h.api('PUT', 'settings/executor', { revision: before.store.blockRevision('executor'),
+      value: { ...before.store.settings().executor, maxWorkers: 1 } })).toMatchObject({ status: 200 })
+    const blocker = await h.acceptedTicket(feishu('1', '@bot fix the title'))
+    const dispatch = await localDispatch(h)
+    const { ticket: card } = await h.route({ ...acceptArgs(await dispatch('Fix the docs title'), 'docs'), repository: SECONDARY }) as { ticket: { ticket_id: string } }
+    await before.idle()
+    const id = card.ticket_id, ticket = () => h.runtime.store.tickets.get(id)!
+    expect(ticket()).toMatchObject({ execution: { repository: SECONDARY }, assignments: [{ state: 'pending' }] })
+
+    expect(await h.api('POST', 'executor/pause', { paused: true })).toMatchObject({ status: 200 })
+    expect(await h.api('POST', `tickets/${blocker.ticket.id}/stop`)).toMatchObject({ status: 200 })
+    const github = before.store.settings().sources.github!
+    expect(await h.api('PUT', 'settings/source:github', { revision: before.store.blockRevision('source:github'),
+      value: { ...github, config: { ...github.config, additionalRepositories: [] } } })).toMatchObject({ status: 200 })
+    h.subprocess.spawn.mockClear()
+    await h.restart()
+    expect(h.runtime.configured()).toBe(true)
+    expect(repositoryOf(h, id)).toBe('')
+    expect(await h.api('POST', 'executor/pause', { paused: false })).toMatchObject({ status: 200 })
+    await h.runtime.idle()
+    expect(ticket().assignments.at(-1)).toMatchObject({ report: { state: 'failed',
+      summary: expect.stringContaining(`GitHub repository ${SECONDARY} is no longer available`) } })
+    expect(prepareEnvironment(h, id)).toBeUndefined()
     expect(gh.unexpected).toEqual([])
   })
 })
