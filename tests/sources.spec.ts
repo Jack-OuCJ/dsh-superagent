@@ -371,10 +371,16 @@ describe('github source', () => {
     expect(ciTrigger(pr, 3, 'failed', primary).id).toBe(ciTrigger(pr, 3, 'failed').id)
     expect(ciTrigger(pr, 3, 'failed', other).id).not.toBe(ciTrigger(pr, 3, 'failed', primary).id)
   })
-  it('matches a branch to a ticket by its short name as the last path segment', () => {
+  it('matches a branch to a ticket by its recorded branch, or by its name as the last path segment', () => {
     expect(ticketBranch({ execution: execution('fix-title-1a2b3c') }, 'agent/fix-title-1a2b3c')).toBe(true)
     expect(ticketBranch({ execution: execution('fix-title-1a2b3c') }, 'fix-title-1a2b3c')).toBe(true)
     expect(ticketBranch({ execution: execution('fix-title-1a2b3c') }, 'agent/fix-title-1a2b3c-2')).toBe(false)
+    expect(ticketBranch({ execution: execution('fix-title-1a2b3c') }, 'agent/fix-title')).toBe(false)
+    const recorded = { execution: { ...execution('fix-title-1a2b3c'), branch: 'agent/fix-title-2' } }
+    expect(ticketBranch(recorded, 'agent/fix-title-2')).toBe(true)
+    expect(ticketBranch(recorded, 'agent/fix-title-1a2b3c')).toBe(true)
+    // Only the whole recorded branch matches: neither its last segment alone nor a branch it is a prefix of.
+    for (const ref of ['agent/fix-title', 'fix-title-2', 'other/fix-title-2', 'agent/fix-title-2-3']) expect(ticketBranch(recorded, ref)).toBe(false)
     expect(ticketBranch({}, 'agent/x')).toBe(false)
   })
   it('describes CI as one fact: failed checks first, then unfinished ones, otherwise passed', () => {
@@ -508,6 +514,27 @@ describe('github source', () => {
     expect(h.store.tickets.get('t3')).toMatchObject({ ended: { outcome: 'merged', at: '2026-09-03T00:00:00.000Z' } })
     // A PR's end is kept on the tickets that follow it, so binding and closing write no key-value record.
     expect(h.store.keys('github-')).toEqual([])
+    h.store.close()
+  })
+  it('binds each same-named ticket only its own branch without the id, ends the one whose PR merges, and keeps legacy branches', async () => {
+    const h = host()
+    h.store.tickets.save({ ...openTicket('t1'), execution: { ...execution('fix-title-aaaaaaaaaaaa'), branch: 'agent/fix-title' } })
+    h.store.tickets.save({ ...openTicket('t2'), execution: { ...execution('fix-title-bbbbbbbbbbbb'), branch: 'agent/fix-title-2' } })
+    h.store.tickets.save({ ...openTicket('t3'), execution: execution('old-cccccccccccc') })
+    expect(await observePull(h, agentsPull(50, 'agent/fix-title-2'))).toBe(false)
+    expect(await observePull(h, agentsPull(51, 'agent/fix-title'))).toBe(false)
+    expect(await observePull(h, agentsPull(52, 'agent/old-cccccccccccc'))).toBe(false)
+    expect(pullOf(h.store.tickets.get('t1')!)).toBe(51)
+    expect(pullOf(h.store.tickets.get('t2')!)).toBe(50)
+    expect(pullOf(h.store.tickets.get('t3')!)).toBe(52)
+    // A report cannot claim another same-named ticket's PR, nor one from its own name without the id.
+    expect(claimPull(h, 't1', agentsPull(53, 'agent/fix-title-2'))).toContain('PR does not belong to this ticket')
+    expect(claimPull(h, 't1', agentsPull(54, 'agent/fix-title-aaaaaaaaaaaa'))).toBeUndefined()
+    expect(await observePull(h, endedPull(50, '2026-09-02T00:00:00Z'))).toBe(true)
+    expect(h.store.tickets.get('t2')).toMatchObject({ ended: { outcome: 'merged' } })
+    expect(h.store.tickets.get('t1')).not.toHaveProperty('ended')
+    expect(await observePull(h, endedPull(52, '2026-09-02T00:00:00Z'))).toBe(true)
+    expect(h.store.tickets.get('t3')).toMatchObject({ ended: { outcome: 'merged' } })
     h.store.close()
   })
   it('follows a PR it opened again when it reopens, while another PR it opened is open', async () => {

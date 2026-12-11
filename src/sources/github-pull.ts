@@ -72,9 +72,13 @@ export function agentPull(pr: { user: { login: string }; head?: { repo?: { full_
   const head = pr.head?.repo?.full_name
   return !!scope && !!head && sameName(pr.user.login, deployment.github.login) && sameScope(githubRepositoryScope(deployment, head), scope)
 }
-/** True when a branch belongs to the ticket: its last path segment is the ticket's short name, such as `agent/<name>`. */
+/**
+ * True when a branch belongs to the ticket: it is the branch recorded for the ticket, such as `agent/<short name>`, or its last
+ * path segment is the ticket's full name (short name and id prefix), as branches of tickets created before branches were
+ * recorded, or made by prepare commands from `DSH_SUPERAGENT_NAME`, are named.
+ */
 export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, ref: string): boolean =>
-  !!ticket.execution?.name && ref.split('/').at(-1) === ticket.execution.name
+  !!ticket.execution?.name && (ref === ticket.execution.branch || ref.split('/').at(-1) === ticket.execution.name)
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 
 /**
@@ -97,7 +101,7 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
   const opened = agentPull(pr, ctx.deployment, scope) && ticketBranch(ticket, pr.head.ref)
   if (!started && !opened) {
     const { login } = ctx.deployment.github
-    return `PR does not belong to this ticket: use the source PR or a PR by ${login} from a branch whose last path segment is DSH_SUPERAGENT_NAME; omit pr_number when no PR exists`
+    return `PR does not belong to this ticket: use the source PR or a PR by ${login} from the branch DSH_SUPERAGENT_BRANCH names; omit pr_number when no PR exists`
   }
   if (ctx.tickets.open().some(ticket => ticket.id !== ticketId && ticket.follows?.some(follow => follow.thread === thread && !follow.closed))) {
     return 'PR already belongs to another active ticket'

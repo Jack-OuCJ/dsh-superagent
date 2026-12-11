@@ -312,7 +312,14 @@ export interface Ticket {
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
-export interface Execution { name: string; directory: string; assignment: string }
+/**
+ * What a ticket's Executor chose: its `name`, the short English name followed by the id prefix, which names its `directory`;
+ * its assignment text; and `branch`, the git branch its work goes on, `agent/<short name>` made unique among tickets.
+ * Tickets created before branches were recorded have no `branch` and use `agent/<name>` (see `executionBranch`).
+ */
+export interface Execution { name: string; directory: string; assignment: string; branch?: string }
+/** The git branch a ticket's work goes on: the recorded one, else `agent/<name>` as before branches were recorded. */
+export const executionBranch = (execution: Pick<Execution, 'name' | 'branch'>): string => execution.branch ?? `agent/${execution.name}`
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended

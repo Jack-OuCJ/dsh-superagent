@@ -180,7 +180,7 @@ Overview lists setup requirements and links to their settings. Changing a reposi
 
    ref="refs/dsh-superagent/$DSH_SUPERAGENT_TICKET"
    git -C "$clone" fetch --no-tags origin "${DSH_SUPERAGENT_GITHUB_PR_HEAD:-HEAD}:$ref"
-   git -C "$clone" worktree add -b "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" "$ref"
+   git -C "$clone" worktree add -b "$DSH_SUPERAGENT_BRANCH" "$DSH_SUPERAGENT_DIR" "$ref"
    ```
 
    The command does not clone repositories or change remotes. GitHub SSH URLs also work: the worker environment rewrites them to HTTPS.

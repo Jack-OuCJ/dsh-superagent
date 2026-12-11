@@ -70,7 +70,8 @@ The prepare command and Executor instructions receive the same execution variabl
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
-| `DSH_SUPERAGENT_DIR`, `DSH_SUPERAGENT_NAME`, `DSH_SUPERAGENT_TICKET` | Executor | The Ticket's directory, short name and id |
+| `DSH_SUPERAGENT_DIR`, `DSH_SUPERAGENT_NAME`, `DSH_SUPERAGENT_TICKET` | Executor | The Ticket's directory, name and id. The name is the short English name followed by the first 12 characters of the id, and also names the directory |
+| `DSH_SUPERAGENT_BRANCH` | Executor | The Ticket's branch, `agent/<short name>` without the id. A short name another Ticket's branch already uses gets `-2`, `-3` and so on. Tickets created before branches were recorded use `agent/<name>` |
 | `DSH_SUPERAGENT_BLOCKED_COMMANDS` | Executor | Commands the Executor may not run |
 | `DSH_SUPERAGENT_GITHUB_REPOSITORY` | GitHub | The Ticket's execution repository, `owner/name` |
 | `DSH_SUPERAGENT_GITHUB_ACCOUNT`, `DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL` | GitHub | The agent account and its commit email |
@@ -107,7 +108,7 @@ Reviews without a body, such as approvals, also arrive as Triggers and can wake 
 - **Nothing to do:** an Executor that finds no work for a person to act on, such as a request that does not reproduce or is superseded, reports `dropped`. The Ticket ends without a message, unless a matched rule asks for one, and a person's later message on its Threads resumes it.
 ### Pull requests
 
-The `pr_number` in an Executor Report refers to the execution repository. Report the source PR, or a PR the agent opened from the Ticket's branch in that repository. The branch's last path segment must match the Ticket's short name.
+The `pr_number` in an Executor Report refers to the execution repository. Report the source PR, or a PR the agent opened from the Ticket's branch in that repository. The branch is the one `DSH_SUPERAGENT_BRANCH` names. A branch whose last path segment is the Ticket's name, as in `agent/$DSH_SUPERAGENT_NAME`, also belongs to the Ticket, so Tickets created before branches were recorded and prepare commands that still use the name keep working.
 
 A Ticket follows the PR once the Executor reports it, or when the GitHub Source finds a PR opened for the Ticket. Reopened PRs are followed again.
 

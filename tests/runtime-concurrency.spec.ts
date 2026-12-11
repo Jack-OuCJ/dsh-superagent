@@ -1,9 +1,9 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+import { latestAssignment, waitsForPerson, type Execution, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
-import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+import { WorkerSlots, inputMessage, mandateInstructions, ticketBranchName, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
@@ -888,7 +888,9 @@ describe('the Executor\'s parts', () => {
         scope: '' } } as unknown as Ticket
     const execution = ticketExecution(ticket, { kind: 'accept', title: 'Fix', scope: 'the typo', reason: 'r', name: 'fix-typo' } as never,
       settings, '/state')
-    expect(execution).toEqual(expect.objectContaining({ name: 'fix-typo-ticket-01234' }))
+    // The directory keeps the id to tell Sessions apart; the branch carries only the short name.
+    expect(execution).toEqual(expect.objectContaining({ name: 'fix-typo-ticket-01234', directory: '/state/work/fix-typo-ticket-01234',
+      branch: 'agent/fix-typo' }))
     expect(execution).not.toHaveProperty('session')
     // The source Trigger goes with the assignment, so the text does not point at it.
     expect(execution.assignment).toContain('Scope: the typo.')
@@ -900,6 +902,21 @@ describe('the Executor\'s parts', () => {
     expect(execution.assignment).not.toContain(mandateInstructions(ticket.mandate))
     expect(execution.assignment).toContain('- Copy fixes (copy): Fix typos only.')
     expect(mandateInstructions({ strength: 'explicit' })).toBe('')
+  })
+  it('gives a ticket the branch of its short name, made unique against every earlier ticket\'s branch', () => {
+    const settings = SettingsSchema.parse({})
+    const ticket = { id: 'feedbeef00112233', origin: { triggerId: 'tr1', triggerIds: [] }, mandate: { strength: 'explicit', basis: {} } } as unknown as Ticket
+    const accept = (name: string) => ({ kind: 'accept', title: 'Fix', scope: 'Fix', reason: 'r', name }) as never
+    const others = (...executions: Partial<Execution>[]) => executions.map(execution => ({ execution: { directory: '', assignment: '', name: '', ...execution } }))
+    expect(ticketExecution(ticket, accept('fix-typo'), settings, '/state', others({ name: 'other-1', branch: 'agent/other' }))).toMatchObject({
+      name: 'fix-typo-feedbeef0011', branch: 'agent/fix-typo' })
+    // Ended tickets count too, as do tickets recorded before branches were, by `agent/<name>`; gaps are not filled.
+    expect(ticketExecution(ticket, accept('fix-typo'), settings, '/state', [...others({ name: 'fix-typo-aaaaaaaaaaaa', branch: 'agent/fix-typo' },
+      { name: 'fix-typo-bbbbbbbbbbbb', branch: 'agent/fix-typo-2' }), { execution: undefined }]).branch).toBe('agent/fix-typo-3')
+    expect(ticketExecution(ticket, accept('fix-typo'), settings, '/state', others({ name: 'fix-typo-2' })).branch).toBe('agent/fix-typo')
+    expect(ticketBranchName('fix-typo', new Set(['agent/fix-typo', 'agent/fix-typo-3']))).toBe('agent/fix-typo-2')
+    // A short name that already ends in a number gets its own suffix.
+    expect(ticketBranchName('fix-2', new Set(['agent/fix-2']))).toBe('agent/fix-2-2')
   })
   it('renders each kind of Input as its worker reads it, inline, and no reopen Input', () => {
     const asked = { id: 'tr1', source: 'feishu', threads: [{ source: 'feishu', id: 'oc:om_1' }], actor: { source: 'feishu', id: 'ou_a' }, human: true,
