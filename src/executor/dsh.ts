@@ -2,8 +2,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { mkdir, rmdir, stat } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { mkdir, readdir, rmdir, stat } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { executionBranch, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
@@ -278,8 +278,8 @@ export class DshExecutor implements Executor {
    * Runs the configured `executor.prepare` command for a new ticket workspace in the ticket's execution root (falling back
    * to the workspace's parent directory for legacy tickets without `execution.root`) with the ticket's execution environment
    * variables, ensuring the dated parent directory exists first, then verifies the directory as the worker sees it.
-   * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty directory (and newly created
-   * empty date directory) it left is removed, a non-empty one kept.
+   * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty workspace directory it left
+   * is removed, while the shared dated parent directory is kept so concurrent launches on the same date cannot race on it.
    * @throws PrepareFailed with the command's output when the prepare command fails.
    */
   private async prepareDirectory(ticket: Ticket): Promise<void> {
@@ -296,11 +296,35 @@ export class DshExecutor implements Executor {
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
         await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
-        if (parent !== root) await rmdir(parent).catch(() => { /* Keep the dated parent when other workspaces exist in it. */ })
         throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
       })
     await mkdir(directory, { recursive: true })
     await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
+  }
+  /**
+   * When a legacy flat workspace (`<root>/<name>`) is missing because it was archived into `<root>/<YYYYMMDD>/<name>`,
+   * locates the unique matching dated directory, updates `ticket.execution` in Store, and returns the relocated path.
+   */
+  private async relocateArchivedDirectory(ticket: Ticket): Promise<string | undefined> {
+    const execution = ticket.execution
+    if (!execution?.directory) return undefined
+    const parent = dirname(execution.directory)
+    if (/^\d{8}$/.test(basename(parent))) return undefined
+    const entries = await readdir(parent, { withFileTypes: true }).catch(() => [])
+    const name = basename(execution.directory)
+    const matches: string[] = []
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^\d{8}$/.test(entry.name)) continue
+      const candidate = join(parent, entry.name, name)
+      const info = await stat(candidate).catch(() => undefined)
+      if (info?.isDirectory()) matches.push(candidate)
+    }
+    if (matches.length !== 1) return undefined
+    const relocated = matches[0]!
+    const stored = this.host.store.tickets.get(ticket.id)
+    if (!stored?.execution || stored.execution.directory !== execution.directory) return undefined
+    this.host.store.tickets.save({ ...stored, execution: { ...stored.execution, directory: relocated, root: stored.execution.root ?? parent } })
+    return relocated
   }
   /** Enqueues a `launch` effect for an accepted or resumed assignment; launches start in queue order as worker slots free up. */
   start(ticket: Ticket, assignment: Assignment): void {
@@ -504,13 +528,20 @@ export class DshExecutor implements Executor {
       return !!stored && liveTicket(stored) && latestAssignment(stored)?.id === assignment.id
     }
     const source = sourceTrigger(this.host, ticket)
-    const workspace = ticket.execution?.directory ?? ''
+    let workspace = ticket.execution?.directory ?? ''
     if (!current()) return
     const target = this.executionTarget(ticket)
-    // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
+    // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed
+    // and legacy flat workspaces archived under a `<YYYYMMDD>` subdirectory.
     if (!await stat(workspace).then(() => true, () => false)) {
-      await this.prepareDirectory(ticket)
+      const archived = await this.relocateArchivedDirectory(ticket)
       if (!current()) return
+      if (archived) {
+        workspace = archived
+      } else {
+        await this.prepareDirectory(ticket)
+        if (!current()) return
+      }
     }
     if (!current()) return
     if (target) await this.verifyRepository(workspace, target)

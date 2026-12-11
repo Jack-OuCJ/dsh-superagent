@@ -22,7 +22,7 @@ An `idle` Ticket has finished its turn without an outstanding question. A Trigge
 
 ## The Executor
 
-Each Ticket gets an Executor Session with the ID `worker-<ticket id>` and a directory named after the Ticket's short name. New Ticket directories are created under `<execution root>/<YYYYMMDD>/<name>` using the host's local date when the Ticket was accepted; the execution root defaults to `<stateDir>/work`. Earlier Tickets keep their recorded absolute paths.
+Each Ticket gets an Executor Session with the ID `worker-<ticket id>` and a directory named after the Ticket's short name. New Ticket directories are created under `<execution root>/<YYYYMMDD>/<name>` using the host's local date when the Ticket was accepted; the execution root defaults to `<stateDir>/work`. Earlier Tickets keep their recorded absolute paths; if a legacy flat directory is archived into a unique `<execution root>/<YYYYMMDD>/<name>` subdirectory, resuming or retrying the Ticket relocates its recorded directory there instead of re-preparing at the old flat path.
 
 The DSH sidebar names a new Worker workspace `[Agent] <directory name>`. Its Executor Session uses the start of the Ticket title, up to 12 Chinese or 24 ASCII characters.
 
