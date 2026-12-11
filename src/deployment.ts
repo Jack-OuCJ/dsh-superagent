@@ -42,9 +42,12 @@ export function machineOf(config: DeploymentConfig): Machine {
   return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
+const RepositoryName = z.string().trim().regex(/^[\w.-]+\/[\w.-]+$/, 'owner/name')
+  .refine(name => name.split('/').every(part => part !== '.' && part !== '..'), 'owner/name')
 export const GithubAccountsSchema = z.object({
-  repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
+  repository: z.union([RepositoryName, z.literal('')]).default(''),
   cli: z.string().trim().default(''),
+  additionalRepositories: z.array(z.object({ repository: RepositoryName }).strict()).default([]),
 })
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
@@ -54,6 +57,11 @@ export interface Deployment extends Machine {
   repository: string
   /** Configured or historical names that GitHub resolved to this canonical repository. */
   repositoryAliases?: readonly string[]
+  /** In multi-repository mode another configured repository can continue if the primary loses access. */
+  primaryUnavailable?: true
+  /** Independently verified additional repositories. The primary repository remains outside this list. */
+  repositories?: readonly { repository: string; repositoryAliases?: readonly string[]; keyRepository?: string; repositoryId?: number }[]
+  unavailableRepositories?: readonly { repository: string; detail: string }[]
   github: { cli: string; login: string; noreply: string }
   feishu?: FeishuBot
 }
@@ -78,7 +86,9 @@ export function workerProbe(subprocess: SubprocessRuntime, stateDir: string, cwd
 }
 
 const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+$/), id: z.number().int().positive() })
-const RepositoryAccess = z.object({ name: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/), push: z.boolean().nullable() })
+const RepositoryAccess = z.object({ name: RepositoryName, push: z.boolean().nullable(), id: z.number().int().positive().optional() })
+const REPOSITORY_ACCESS = '{name: .full_name, push: .permissions.push}'
+const REPOSITORY_IDENTITY = '{name: .full_name, push: .permissions.push, id: .id}'
 function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
   let value: unknown
   try { value = JSON.parse(text) } catch { return undefined /* Non-JSON output; the caller surfaces the setup failure. */ }
@@ -86,7 +96,8 @@ function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
   return result.success ? result.data : undefined
 }
 /** Verify the agent's GitHub CLI identity and push access to the configured repository. */
-export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
+export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? '',
+  partial = false): Promise<Deployment> {
   const { stateDir } = machine
   const accounts = GithubAccountsSchema.parse(github ?? {})
   const remote = accounts.repository
@@ -98,27 +109,78 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   const agent = parsed(GithubUser, text)
   if (!agent) throw new SetupError('agentCliNoAccount')
   // Use the canonical repository name returned by GitHub so renamed repositories match incoming notifications.
-  const access = parsed(RepositoryAccess, await probe([cli, 'api', `repos/${remote}`, '--jq', '{name: .full_name, push: .permissions.push}']).catch((error: unknown) => {
-    throw new SetupError('repositoryUnreadable', { account: agent.login, repository: remote, output: reason(error) })
+  const identity = { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` }
+  let primary: Awaited<ReturnType<typeof checkGithubRepository>>
+  try { primary = await checkGithubRepository(cli, agent.login, remote, probe) }
+  catch (error) {
+    if (!partial || !accounts.additionalRepositories.length || !(error instanceof SetupError)) throw error
+    const repository = error.problem.values.repository ?? remote
+    const available = await resolveAdditionalRepositories({ ...machine, github: identity, repository, primaryUnavailable: true,
+      repositoryAliases: repository.toLowerCase() !== remote.toLowerCase() ? [remote] : undefined }, accounts, probe)
+    if (!available.repositories?.length) throw error
+    return { ...available, unavailableRepositories: [{ repository, detail: reason(error) }, ...available.unavailableRepositories ?? []] }
+  }
+  const deployment = { ...machine, ...primary, github: identity }
+  return partial ? resolveAdditionalRepositories(deployment, accounts, probe) : deployment
+}
+
+async function checkGithubRepository(cli: string, login: string, remote: string, probe: Probe, identity = false) {
+  const access = parsed(RepositoryAccess, await probe([cli, 'api', `repos/${remote}`, '--jq', identity ? REPOSITORY_IDENTITY : REPOSITORY_ACCESS]).catch((error: unknown) => {
+    throw new SetupError('repositoryUnreadable', { account: login, repository: remote, output: reason(error) })
   }))
   if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
   const repository = access.name
-  if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
-  return { ...machine, repository, ...repository.toLowerCase() !== remote.toLowerCase() ? { repositoryAliases: [remote] } : {},
-    github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+  if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: login, repository })
+  return { repository, repositoryAliases: repository.toLowerCase() !== remote.toLowerCase() ? [remote] : undefined,
+    ...(access.id === undefined ? {} : { repositoryId: access.id }) }
+}
+
+/** A failed extra repository does not take the primary or other extra repositories offline. */
+export async function resolveAdditionalRepositories(deployment: Deployment, github: unknown, probe: Probe, strict = false): Promise<Deployment> {
+  const { additionalRepositories } = GithubAccountsSchema.parse(github ?? {})
+  const { cli, login } = deployment.github
+  const configured = [...new Set(additionalRepositories.map(row => row.repository.toLowerCase()))]
+    .filter(name => name !== deployment.repository.toLowerCase() && !deployment.repositoryAliases?.some(alias => alias.toLowerCase() === name))
+  if (!configured.length) return deployment
+  const settled = await Promise.allSettled(configured.map(name => checkGithubRepository(cli, login, name, probe, true)))
+  const repositories = new Map<string, { repository: string; repositoryAliases: string[]; repositoryId?: number }>()
+  const unavailableRepositories: NonNullable<Deployment['unavailableRepositories']>[number][] = []
+  const primaryAliases = new Set(deployment.repositoryAliases)
+  settled.forEach((result, index) => {
+    if (result.status === 'rejected') {
+      if (strict) throw result.reason
+      unavailableRepositories.push({ repository: configured[index]!, detail: reason(result.reason) })
+      return
+    }
+    const { repository, repositoryAliases = [], repositoryId } = result.value
+    const key = repository.toLowerCase()
+    if (key === deployment.repository.toLowerCase()) {
+      for (const alias of repositoryAliases) primaryAliases.add(alias)
+    } else {
+      const entry = repositories.get(key) ?? { repository, repositoryAliases: [], ...(repositoryId === undefined ? {} : { repositoryId }) }
+      entry.repositoryAliases.push(...repositoryAliases)
+      repositories.set(key, entry)
+    }
+  })
+  return { ...deployment, repositoryAliases: [...primaryAliases], repositories: [...repositories.values()], unavailableRepositories }
 }
 /** Recheck a bounded set of retained names after the operator changes the configured slug. A failed or foreign lookup grants nothing. */
 export async function verifyGithubAliases(deployment: Deployment, candidates: readonly string[], probe: Probe): Promise<Deployment> {
-  const known = new Set([deployment.repository, ...deployment.repositoryAliases ?? []].map(name => name.toLowerCase()))
+  const targets = [deployment, ...deployment.repositories ?? []]
+  const known = new Set(targets.flatMap(target => [target.repository, ...target.repositoryAliases ?? []]).map(name => name.toLowerCase()))
   const pending = [...new Set(candidates.map(name => name.toLowerCase()))]
     .filter(name => !known.has(name) && /^[\w.-]+\/[\w.-]+$/.test(name) && name.split('/').every(part => part !== '.' && part !== '..')).slice(0, 8)
   const aliases = await Promise.all(pending.map(async name => {
     const result = await probe([deployment.github.cli, 'api', `repos/${name}`, '--jq', '{name: .full_name, push: .permissions.push}'])
       .then(value => parsed(RepositoryAccess, value), () => undefined)
-    return result?.name.toLowerCase() === deployment.repository.toLowerCase() ? [name] : []
+    return result?.name ? { alias: name, repository: result.name.toLowerCase() } : undefined
   }))
-  const verified = [...deployment.repositoryAliases ?? [], ...aliases.flat()]
-  return verified.length ? { ...deployment, repositoryAliases: verified } : deployment
+  const addAliases = <T extends { repository: string; repositoryAliases?: readonly string[] }>(target: T): T => {
+    const found = aliases.flatMap(item => item?.repository === target.repository.toLowerCase() ? [item.alias] : [])
+    return found.length ? { ...target, repositoryAliases: [...target.repositoryAliases ?? [], ...found] } : target
+  }
+  const primary = addAliases(deployment)
+  return deployment.repositories ? { ...primary, repositories: deployment.repositories.map(addAliases) } : primary
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })

@@ -4,7 +4,7 @@ import { key, threadKey, type ChannelRef, type ThreadRef, type Trigger } from '.
 import { escapeRegExp, sameName } from '../infra/text.ts'
 
 export const SOURCE = 'github'
-export interface GithubRepositoryNames { repository: string; repositoryAliases?: readonly string[] }
+export interface GithubRepositoryNames { repository: string; repositoryAliases?: readonly string[]; keyRepository?: string }
 /** An alias is trusted only when setup has resolved it to this repository through GitHub. */
 export const matchesGithubRepository = (name: string, names: GithubRepositoryNames): boolean =>
   sameName(name, names.repository) || !!names.repositoryAliases?.some(alias => sameName(name, alias))
@@ -17,9 +17,26 @@ export function isPrimaryGithubThread(meta: Record<string, unknown>, names: Gith
   return repository === undefined || (typeof repository === 'string' && matchesGithubRepository(repository, names))
 }
 /** The original repository keeps its existing Thread and Trigger IDs. Other repositories use qualified IDs. */
-export interface GithubScope { repository: string; legacyKeys?: true }
+export interface GithubScope { repository: string; legacyKeys?: true; keyRepository?: string }
 export const primaryGithubScope = (repository: string): GithubScope => ({ repository, legacyKeys: true })
-const qualified = (id: string, scope?: GithubScope): string => scope && !scope.legacyKeys ? `${scope.repository.toLowerCase()}:${id}` : id
+export type GithubRepositories = GithubRepositoryNames & { repositories?: readonly GithubRepositoryNames[]; primaryUnavailable?: true }
+/** A GitHub URL is evidence of identity, never permission to act on an unconfigured repository. */
+export function githubRepositoryScope(names: GithubRepositories, repository?: string): GithubScope | undefined {
+  if (repository === undefined) return names.primaryUnavailable ? undefined : primaryGithubScope(names.repository)
+  const matches = [names, ...names.repositories ?? []].filter(entry => matchesGithubRepository(repository, entry))
+  const target = matches[0]
+  if (!target || matches.some(entry => !sameName(entry.repository, target.repository))) return undefined
+  return sameName(target.repository, names.repository) ? githubRepositoryScope(names)
+    : { repository: target.repository, ...(target.keyRepository ? { keyRepository: target.keyRepository } : {}) }
+}
+export function githubTriggerRepository(trigger: Trigger): string | undefined {
+  if (trigger.source !== SOURCE) return undefined
+  const ref = trigger.threads[0]
+  return ref?.source === SOURCE ? githubThreadAddress(threadKey(ref))?.repository ?? recordedRepository(trigger.meta, trigger.url)
+    : recordedRepository(trigger.meta, trigger.url)
+}
+const qualified = (id: string, scope?: GithubScope): string => scope && !scope.legacyKeys
+  ? `${(scope.keyRepository ?? scope.repository).toLowerCase()}:${id}` : id
 export const githubThread = (number: number, scope?: GithubScope): ThreadRef => ({ source: SOURCE, id: qualified(String(number), scope) })
 export function githubThreadAddress(key: string): { repository?: string; number: number } | undefined {
   const match = /^github:(?:([\w.-]+\/[\w.-]+):)?(\d+)$/.exec(key)
@@ -104,8 +121,9 @@ export function commentTrigger(comment: GithubComment, ref: PullRef, kind: 'conv
   const at = comment.updated_at ?? comment.submitted_at ?? comment.created_at ?? new Date().toISOString()
   const version = comment.updated_at ?? comment.submitted_at ?? ''
   const thread = githubThread(ref.number, scope)
-  const location = comment.html_url ?? threadKey(thread)
-  const id = key('github-comment', ...(scope && !scope.legacyKeys ? [scope.repository.toLowerCase()] : []), location, String(comment.id), version)
+  // A renamed repository changes comment URLs, not the comment. Keep the older primary ID formula intact.
+  const id = key('github-comment', ...(scope && !scope.legacyKeys ? [threadKey(thread), kind] : [comment.html_url ?? threadKey(thread)]),
+    String(comment.id), version)
   return { id, source: SOURCE, threads: [thread], ...author(comment.user, agent), at,
     text: commentText(comment, kind),
     ...(mentions(comment.body ?? '', agent) ? { addressed: 'mention' as const } : {}),

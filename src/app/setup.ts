@@ -1,7 +1,7 @@
 /** Probes repository and account CLIs, configures the worker execution environment and command shims, and tracks setup readiness. */
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
-import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, verifyGithubAliases, workerProbe, type Deployment, type Machine } from '../deployment.ts'
+import { SETUP_FIELDS, resolveAdditionalRepositories, resolveDeployment, resolveFeishuBot, verifyGithubAliases, workerProbe, type Deployment, type Machine } from '../deployment.ts'
 import { agentVariables, applyEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
@@ -12,10 +12,12 @@ export interface SetupHost {
   readonly lifetime: AbortSignal
   restart(): void
   githubNames?(): string[]
+  githubNamespaces?(deployment: Deployment): Deployment
 }
 
 const setupFields = (settings: Settings) =>
-  JSON.stringify(Object.entries(SETUP_FIELDS).map(([id, keys]) => keys.map(key => settings.sources[id]?.config[key] ?? '')))
+  JSON.stringify(Object.entries(SETUP_FIELDS).map(([id, keys]) => keys.map(key => settings.sources[id]?.config[key]
+    ?? (id === 'github' && key === 'additionalRepositories' ? [] : ''))))
 export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after)
 
 /**
@@ -53,7 +55,7 @@ export class Setup {
   }
   /** Trigger a restart to re-run setup, refusing if setup and Feishu are already healthy so running assignments are not interrupted. */
   check(): void {
-    if (this.configured() && !this.feishuProblem) throw new UserError('setupComplete')
+    if (this.configured() && !this.feishuProblem && !this.resolved?.unavailableRepositories?.length) throw new UserError('setupComplete')
     this.restart()
   }
   /** Defer the restart to the next macrotask so the current HTTP or tool caller receives its response first. */
@@ -62,7 +64,8 @@ export class Setup {
   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
     const { machine } = this.host
     const check = block === 'source:feishu' ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
-      : resolveDeployment(machine, settings.sources.github?.config, this.probe())
+      : resolveDeployment(machine, settings.sources.github?.config, this.probe()).then(primary =>
+        resolveAdditionalRepositories(primary, settings.sources.github?.config, this.probe(), true))
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
   }
   async blockCommands(blocked: readonly string[]): Promise<void> {
@@ -77,8 +80,13 @@ export class Setup {
   private async resolve(settings: Settings): Promise<Deployment> {
     const { context, machine, lifetime } = this.host
     const probe = this.probe()
-    const canonical = await resolveDeployment(machine, settings.sources.github?.config, probe)
-    const deployment = await verifyGithubAliases(canonical, this.host.githubNames?.() ?? [], probe)
+    const configured = await resolveDeployment(machine, settings.sources.github?.config, probe, undefined, true)
+    const verified = await verifyGithubAliases(configured, this.host.githubNames?.() ?? [], probe)
+    const deployment = this.host.githubNamespaces?.(verified) ?? verified
+    if (deployment.primaryUnavailable && !deployment.repositories?.length) throw new SetupError('repositoryUnreadable', {
+      repository: deployment.repository, account: deployment.github.login,
+      output: deployment.unavailableRepositories?.map(({ repository, detail }) => `${repository}: ${detail}`).join('\n') ?? '',
+    })
     const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
       if (!(error instanceof SetupError)) throw error
       this.feishuProblem = error.problem

@@ -5,7 +5,7 @@ import type { Health } from '../../sources/host.ts'
 import type { SourceInstance } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
 import type { SetupProblem } from '../../setup.ts'
-import { dayAgo, snapshot, type ViewHost } from './records.ts'
+import { dayAgo, snapshot, triggerOrigin, type ViewHost } from './records.ts'
 import { preview } from './text.ts'
 
 export type HealthMap = Record<string, Health>
@@ -45,7 +45,7 @@ export function sourcesStatus(host: ViewHost, health: HealthMap, setup: SetupSta
   const stats = store.read.triggerStats(since)
   const filtered = (source: string) => store.read.triggers({ source, filtered: true }, 0, 5).items.filter(trigger => trigger.at >= since)
     .map(trigger => ({ id: trigger.id, at: trigger.at, actor: view.actor(trigger.actor, trigger.human), preview: preview(trigger.text, 120),
-      reason: store.triggers.disposition(trigger.id)?.filtered }))
+      ...triggerOrigin(trigger), reason: store.triggers.disposition(trigger.id)?.filtered }))
   const dropped = droppedReplies(host)
   return sources.instances().map(instance => {
     const { health: parts, ...named } = sourceHealth(sources, instance, health)

@@ -99,6 +99,7 @@ export interface PanelServer {
   queued: Set<string>
   searching?: (query: string) => Promise<void>
   setup: SetupView
+  unavailableRepositories?: SourceView['unavailableRepositories']
   health: Record<string, Health>
   /** When true, all API requests return an empty 404 to simulate the host plugin being stopped. */
   down: boolean
@@ -134,12 +135,13 @@ function sourceSettings(): SourceView[] {
       health: server.health[`sync:${kind.kind}`] }
     const policy = kind.policy && { fields: kind.policy.fields, explicit: kind.policy.explicit, ...kind.policy.rows
       ? { rows: kind.policy.rows(config) } : {}, ...sync ? { sync } : {} }
+    const unavailableRepositories = kind.kind === 'github' ? server.unavailableRepositories : undefined
     return { id: kind.kind, kind: kind.kind, title: kind.title, description: kind.description, installed: true,
       value: { enabled: server.settings.sources[kind.kind]?.enabled ?? true, config },
         revision: server.revisions[`source:${kind.kind}`] ?? 0,
       restarts: SETUP_FIELDS[kind.kind] ?? [], fields: kind.fields, facts: kind.facts?.(resolved()) ?? {},
       labels: kind.kind === 'feishu' ? { oc_team: '团队群', oc_other: '另一个群', ...server.joined } : {}, ...problem ? { problem } : {},
-      ...policy ? { policy } : {} }
+      ...unavailableRepositories?.length ? { unavailableRepositories } : {}, ...policy ? { policy } : {} }
   })
 }
 function sourceStatuses(): SourceStatusRow[] {
@@ -354,13 +356,18 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     else if (block === 'eval') server.settings = { ...server.settings, eval: EvalConfigSchema.parse(body.value) }
     else if (source) {
       const { enabled, config: value } = SourceSave.parse(body.value)
-      const config = source.schema.parse(value)
+      const parsed = source.schema.safeParse(value)
+      if (!parsed.success) return refuse(400, 'Invalid settings', { issues: parsed.error.issues.map(issue => ({
+        path: issue.path.join('.'), message: issue.message,
+      })) })
+      const config = parsed.data
       // As on the server, a changed CLI that fails its check refuses the save with the setup problem.
       if (config.cli === 'lark-broken') {
         const refused = new SetupError('feishuCliFailed', { output: 'lark-cli: app secret missing' })
         return refuse(400, refused.message, { setup: refused.problem })
       }
-      restarting = (config.cli ?? '') !== (server.settings.sources[source.kind]?.config.cli ?? '')
+      const previous = source.schema.parse(server.settings.sources[source.kind]?.config ?? {})
+      restarting = (SETUP_FIELDS[source.kind] ?? []).some(key => JSON.stringify(config[key]) !== JSON.stringify(previous[key]))
       server.settings = { ...server.settings, sources: { ...server.settings.sources, [source.kind]: { enabled, config } } }
     }
     server.revisions[block] = (server.revisions[block] ?? 0) + 1

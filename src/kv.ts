@@ -18,6 +18,16 @@ export function family<V, A extends unknown[] = [string]>(prefix: string, format
   return Object.assign((...name: A) => `${prefix}${format(...name)}` as Key<V>, { prefix })
 }
 
+/** Primary keys keep their original spelling for existing deployments and migrations. */
+function githubKeys(repository?: string) {
+  const prefix = repository ? `github-repo:${repository.toLowerCase()}:` : 'github-'
+  return { since: record<string>(`${prefix}since`), retries: record<Record<string, Retry>>(`${prefix}retry`),
+    cursor: family<string, [number: number]>(`${prefix}cursor:`),
+    stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>(`${prefix}stream:`),
+    branchCi: record<{ branch?: string; failures?: string[]; revision: number }>(`${prefix}branch-ci`),
+    ci: family<{ fingerprint: string; revision: number }, [number: number]>(`${prefix}ci:`) }
+}
+
 export const KV = {
   /** Store: current database schema version. */
   store: { schema: record<number>('schema') },
@@ -29,8 +39,8 @@ export const KV = {
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
-  /** Runtime: the main Session's ID. */
-  runtime: { masterId: record<string>('master-id') },
+  /** Runtime: main Session identity and the qualified namespace of each verified additional GitHub repository. */
+  runtime: { masterId: record<string>('master-id'), githubNamespaces: record<Record<string, { key: string; repositoryId?: number }>>('github-namespaces') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
@@ -43,11 +53,8 @@ export const KV = {
    * per-stream cursor, start times by kind, and ETag; default-branch CI state; and per-PR CI fingerprint and revision (`revision`
    * counts reported CI changes so each produces a distinct Trigger ID).
    */
-  github: { since: record<string>('github-since'), retries: record<Record<string, Retry>>('github-retry'),
-    cursor: family<string, [number: number]>('github-cursor:'),
-    stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
-    branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('github-branch-ci'),
-    ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:') },
+  github: githubKeys(),
+  githubRepository: (repository: string) => githubKeys(repository),
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.

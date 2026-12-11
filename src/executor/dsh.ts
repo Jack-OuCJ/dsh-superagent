@@ -16,6 +16,7 @@ import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
+import { matchesGithubRepository, type GithubRepositoryNames } from '../sources/github-trigger.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
@@ -69,6 +70,8 @@ export interface ExecutorHost {
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
+  /** Revalidate a ticket's origin before execution; an added repository also needs a matching checkout, if prepared. */
+  target?(ticket: Ticket): GithubRepositoryNames | undefined
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
   closing(): boolean
@@ -293,6 +296,8 @@ export class DshExecutor implements Executor {
     const first = this.host.store.tickets.get(ticketId)
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target || !first.undelivered.length) return
+    try { this.executionTarget(first) }
+    catch (error) { this.failed(first.id, String(error)); return }
     let woken = false
     try {
       for (;;) {
@@ -421,6 +426,26 @@ export class DshExecutor implements Executor {
     })
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
+  private executionTarget(ticket: Ticket): GithubRepositoryNames | undefined {
+    try { return this.host.target?.(ticket) }
+    catch (error) { throw new PrepareFailed(error instanceof Error ? error.message : String(error)) }
+  }
+  /** A prepare script written for the old single-repository setup must not silently launch a worker in the wrong checkout. */
+  private async verifyRepository(directory: string, target: GithubRepositoryNames): Promise<void> {
+    const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(30_000)])
+    const git = (...args: string[]) => runAsWorker(this.host.context.subprocess, ['git', ...args], directory, signal)
+    const root = await git('rev-parse', '--show-toplevel').catch((error: unknown) => {
+      if (String(error).includes('not a git repository')) return ''
+      throw error
+    })
+    if (!root.trim()) return
+    const repository = (url: string) => /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(url.trim())?.[1]
+    const remotes = await Promise.all([git('remote', 'get-url', 'origin'), git('remote', 'get-url', '--push', '--all', 'origin')]).catch(() => [])
+    if (remotes.length < 2 || remotes.some(value => !value.trim() || value.trim().split('\n').some(url => {
+      const name = repository(url)
+      return !name || !matchesGithubRepository(name, target)
+    }))) throw new PrepareFailed(`The checkout’s origin does not match ${target.repository}. Update the prepare command to use DSH_SUPERAGENT_GITHUB_REPOSITORY.`)
+  }
   private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
     const current = () => {
       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
@@ -431,12 +456,16 @@ export class DshExecutor implements Executor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
+    const target = this.executionTarget(ticket)
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
     if (!await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)
       if (!current()) return
     }
     if (!current()) return
+    if (target) await this.verifyRepository(workspace, target)
+    if (!current()) return
+    this.executionTarget(ticket)
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
     if (!current()) return

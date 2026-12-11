@@ -4,7 +4,7 @@ import { act } from 'react'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, find, click, text, at } from './fixtures/panel.tsx'
-import { server, trigger, threadSummary, ticketSummary } from './fixtures/panel-server.ts'
+import { actor, server, trigger, threadSummary, ticketSummary } from './fixtures/panel-server.ts'
 
 usePanel()
 it('walks a Thread timeline newest first with dispositions as tags and its Decisions, requeues a filtered Trigger, pages backwards and returns', async () => {
@@ -25,6 +25,34 @@ it('walks a Thread timeline newest first with dispositions as tags and its Decis
   expect(all('.dt-event .dt-event-text').map(element => element.textContent)).toEqual(['message e4', 'message e3', 'message e1'])
   await click(document.querySelector<HTMLElement>('.dt-page-head .dt-btn')!)
   expect(find(zh['threadFilter.subscribed'], '.dt-pill').getAttribute('aria-pressed')).toBe('true')
+})
+
+it('distinguishes same-number GitHub Threads and opens the stored comment or review, including folded messages', async () => {
+  const main = 'acme/widgets', extra = 'docs/handbook', threadUrl = `https://github.com/${extra}/pull/42`
+  const thread = (key: string, repository?: string, url?: string) => threadSummary({ key, source: 'github', title: '#42 Login',
+    ...repository ? { repository } : {}, url, facts: { number: { value: `#${key.split(':').at(-1)}` } } })
+  const mainThread = thread('github:42', main, `https://github.com/${main}/issues/42`)
+  const extraThread = thread('github:docs/handbook:42', extra, threadUrl)
+  const historic = thread('github:43')
+  server.threads = [mainThread, extraThread, { ...historic, title: '#43 Older record' }]
+  const message = (id: string, minute: string, human: boolean, fragment: string) => trigger(id, `2026-09-23T00:${minute}:00Z`,
+    { source: 'github', repository: extra, actor: actor('github', human ? 'alice' : 'review-bot'), human,
+      threads: [extraThread.key], url: `${threadUrl}#${fragment}` })
+  server.threadPages = key => key !== extraThread.key ? undefined : { ...extraThread, tickets: [], context: [], correlated: [],
+    decisions: [], earlier: null, timeline: [message('ci1', '00', false, 'issuecomment-4'), message('ci2', '01', false, 'issuecomment-5'),
+      message('review', '02', true, 'discussion_r314159')] }
+  at({ page: 'trigger', query: { filter: 'all' } })
+  await mount()
+  expect(all('.dt-ticket .dt-chip').map(chip => [chip.textContent, chip.getAttribute('href')])).toEqual([
+    [`GitHub${main}#42`, mainThread.url], [`GitHub${extra}#42`, threadUrl], ['GitHub#43', null],
+  ])
+  await click(all('.dt-ticket .dt-open')[1]!)
+  expect(document.querySelector('.dt-page-head a')?.getAttribute('href')).toBe(threadUrl)
+  expect(document.querySelector('.dt-status-line')?.textContent).toContain(`${zh.repositoryLabel} ${extra}`)
+  expect(all('.dt-event a').map(link => link.getAttribute('href'))).toEqual([`${threadUrl}#discussion_r314159`, `${threadUrl}#issuecomment-5`])
+  await click(zh.automatedEarlier.replace('{count}', '1'))
+  expect(all('.dt-event a').map(link => link.getAttribute('href'))).toContain(`${threadUrl}#issuecomment-4`)
+  expect(server.requests).toEqual(expect.arrayContaining([expect.objectContaining({ path: 'threads/github:docs/handbook:42?limit=50' })]))
 })
 
 it('offers to send a person\'s message that reached a ticket to Eval, for one its worker neither did nor handed back', async () => {

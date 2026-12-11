@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { canRetry, followupOwners, latestReport, liveTicket, settled, threadKey, ticketStage, type ActorRef, type ChannelRef, type Decision,
   type DecisionKind, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
 import { allowedSender, listedBot } from '../../policy.ts'
+import { githubLocation, githubThreadAddress, recordedRepository, SOURCE as GITHUB } from '../../sources/github-trigger.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
@@ -76,6 +77,23 @@ export const awaitingEval = ({ store, owners }: { store: Pick<Store, 'triggers'>
     const trigger = store.triggers.get(id)
     return !trigger || !owners(trigger).length
   })
+const repositoryField = (repository: string | undefined) => repository ? { repository } : {}
+/** For display, use actual record identity only, without guessing from the current deployment. */
+function githubRepository(meta: Record<string, unknown>, key: string | undefined, url: unknown): string | undefined {
+  if (meta.repository === null) return undefined
+  const location = githubLocation(url)
+  const number = key ? githubThreadAddress(key)?.number : undefined
+  const original = location && (number === undefined || location.number === number)
+    && (typeof meta.isPr !== 'boolean' || location.pr === meta.isPr) ? location.repository : undefined
+  // Qualified number and branch CI keys both include the repository, even when the original URL is absent.
+  return recordedRepository(meta, null) ?? /^github:([\w.-]+\/[\w.-]+):/.exec(key ?? '')?.[1] ?? original
+}
+export function triggerOrigin(trigger: Trigger): { url?: string; repository?: string } {
+  const url = trigger.url ?? (trigger.source === GITHUB && trigger.channel?.source === GITHUB ? trigger.channel.address.url : undefined)
+  const ref = trigger.threads[0]
+  const repository = trigger.source === GITHUB ? githubRepository(trigger.meta, ref && threadKey(ref), url) : undefined
+  return { ...url ? { url } : {}, ...repositoryField(repository) }
+}
 /**
  * A trigger with where it went: queued for Eval, the Decision that consumed it, the Tickets it fanned out to, `delivered`
  * when it is a person's follow-up that a ticket's worker decides without an Eval, and the Tickets that handed it back for
@@ -98,7 +116,7 @@ export function triggerView(view: Snapshot, trigger: Trigger, threadDecisions?: 
   const requeue = trigger.human && !queued && !evaluating && unjudged
   return { id: trigger.id, source: trigger.source, actor: view.actor(trigger.actor, trigger.human), human: trigger.human, at: trigger.at,
     text: plain(readable(trigger.text), true),
-    preview: preview(trigger.text), url: trigger.url, threads: trigger.threads.map(threadKey), actions: { requeue },
+    preview: preview(trigger.text), ...triggerOrigin(trigger), threads: trigger.threads.map(threadKey), actions: { requeue },
     disposition: { queued, evaluating, delivered, filtered: disposition?.filtered, fanout: disposition?.fanout ?? [],
       handbacks: (disposition?.handbacks ?? []).map(item => ({ ...item,
         title: store.tickets.get(item.ticketId)?.title ?? item.ticketId })),
@@ -130,15 +148,30 @@ export function ticketSummary(ticket: Ticket) {
     updatedAt: ticket.updatedAt }
 }
 export type TicketSummaryView = ReturnType<typeof ticketSummary>
-function threadUrl(store: Store, thread: Thread): string | undefined {
-  return attribute(thread.meta.url) ?? store.read.firstTrigger(thread.key)?.url
+function threadOrigin(store: Store, thread: Thread): { url: string | undefined; repository?: string } {
+  const storedUrl = attribute(thread.meta.url)
+  const first = storedUrl ? undefined : store.read.firstTrigger(thread.key)
+  const github = thread.ref.source === GITHUB
+  // A correlated event's original belongs to its own home Thread, even when the two numbers match.
+  const home = first?.threads[0]
+  const origin = first && (!github || (home && threadKey(home) === thread.key)) ? triggerOrigin(first) : undefined
+  const url = storedUrl ?? origin?.url
+  const repository = github ? githubRepository(thread.meta, thread.key, url)
+    ?? (thread.meta.repository === null ? undefined : origin?.repository) : undefined
+  return { url, ...repositoryField(repository) }
 }
 export function threadFacts(store: Store, thread: Thread) {
-  const url = threadUrl(store, thread)
-  return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {}, facts: (thread.meta.facts ?? {}) as ThreadFacts }
+  const { url, ...origin } = threadOrigin(store, thread)
+  return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {}, ...origin,
+    facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
-export const ticketLine = (view: Snapshot, ticket: Ticket) => ({ ...ticketSummary(ticket),
+/** A Ticket's repository is that of its origin, not of a related Thread it began following later. */
+export function ticketRepository(store: Store, ticket: Ticket): { repository?: string } {
+  const origin = store.triggers.get(ticket.origin.triggerId)
+  return repositoryField(origin && triggerOrigin(origin).repository)
+}
+export const ticketLine = (view: Snapshot, ticket: Ticket) => ({ ...ticketSummary(ticket), ...ticketRepository(view.store, ticket),
   threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) })
 export function threadTitle(store: Pick<Store, 'read'>, thread: Thread): string {
   const label = attribute(thread.meta.label)
@@ -172,7 +205,7 @@ export function threadSummary(view: Snapshot, thread: Thread) {
     latest: latestOnThread(view, thread), lastAt: thread.lastAt ?? thread.createdAt, createdAt: thread.createdAt,
     subscriptions: thread.subscriptions.length, tickets,
     evaluating: thread.evaluating ? { id: thread.evaluating.id, strength: thread.evaluating.strength, triggers: thread.evaluating.triggerIds.length, startedAt: thread.evaluating.startedAt, deadline: thread.evaluating.deadline } : undefined,
-    pending, pollError: attribute(thread.meta.pollError), url: threadUrl(store, thread),
+    pending, pollError: attribute(thread.meta.pollError), ...threadOrigin(store, thread),
     facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadSummaryView = ReturnType<typeof threadSummary>

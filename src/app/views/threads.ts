@@ -3,10 +3,9 @@ import { threadKey, type Thread, type Ticket, type Trigger } from '../../core/in
 import type { ThreadFilter } from '../api.ts'
 import type { TextCache } from '../cache.ts'
 import { findReferences } from '../links.ts'
-import type { GithubRepositoryNames } from '../../sources/github-trigger.ts'
+import type { GithubRepositories } from '../../sources/github-trigger.ts'
 import { awaitingEval, channelLink, dayAgo, decisionView, newestFirst, page, snapshot, threadSummary, threadTitle, ticketLine,
-  ticketSummary, triggerView, type ViewHost } from './records.ts'
-import { attribute } from './text.ts'
+  ticketRepository, ticketSummary, triggerView, type ViewHost } from './records.ts'
 
 export function threadList(host: ViewHost, filter: ThreadFilter, offset: number, limit: number) {
   const { store } = host
@@ -41,10 +40,13 @@ export function threadDetail(host: ViewHost, key: string, before: string | undef
   const decisions = store.decisions.byThread(key)
   const more = triggers.length > limit
   const shown = more ? triggers.slice(1) : triggers
+  const summary = threadSummary(view, thread)
   const first = store.read.firstTrigger(key)
-  const url = attribute(thread.meta.url) ?? first?.url ?? (first?.channel ? channelLink(view, first.channel).url : undefined)
+  const home = first?.threads[0] && threadKey(first.threads[0]) === key
+  const url = summary.url ?? (thread.ref.source !== 'github' || home
+    ? first?.url ?? (first?.channel ? channelLink(view, first.channel).url : undefined) : undefined)
   // `context` lists tickets whose Executor follows this thread for context only (messages reach them without granting authority).
-  return { ...threadSummary(view, thread), url, context: thread.context ?? [],
+  return { ...summary, url, context: thread.context ?? [],
     correlated: thread.correlated.map(other => {
       const value = store.threads.get(other)
       return { key: other, title: value ? threadTitle(store, value) : other }
@@ -58,7 +60,7 @@ export type ThreadDetailView = NonNullable<ReturnType<typeof threadDetail>>
  * Searches triggers, threads, and tickets by text, ID, source-extracted references (e.g., `#N`, URLs), or cached Feishu AppLinks.
  * @param links - Feishu message AppLinks cached since startup, keyed by chat and message ID.
  */
-export function search(host: ViewHost, query: string, links: Pick<TextCache, 'entries'>, github?: GithubRepositoryNames) {
+export function search(host: ViewHost, query: string, links: Pick<TextCache, 'entries'>, github?: GithubRepositories) {
   const { store, sources } = host
   const value = query.trim()
   if (!value) return { tickets: [], items: [], threads: [] }
@@ -75,7 +77,8 @@ export function search(host: ViewHost, query: string, links: Pick<TextCache, 'en
   const reaches = (ticket: Ticket) => [...(ticket.follows ?? []).map(follow => follow.thread),
     ...view.threadsOf(ticket.id).map(thread => thread.key)]
   const matches = (ticket: Ticket) => reaches(ticket).some(key => named.threads.includes(key)) || ticket.title.toLowerCase().includes(lower)
-  const tickets = store.tickets.list().filter(matches).sort(newestFirst).slice(0, 10).map(ticketSummary)
+  const tickets = store.tickets.list().filter(matches).sort(newestFirst).slice(0, 10)
+    .map(ticket => ({ ...ticketSummary(ticket), ...ticketRepository(store, ticket) }))
   // Omit automated triggers from threads already included in `threads`.
   const shownThreads = new Set(threads.map(thread => thread.key))
   const item = (trigger: Trigger) => {

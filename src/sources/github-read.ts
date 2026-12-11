@@ -1,9 +1,10 @@
 /** Read-only GitHub repository, conversation, and CI check inspection for assessments and workers. */
 import { z } from 'zod'
-import type { ThreadFact } from '../core/index.ts'
+import { threadKey, type Thread, type ThreadFact, type Trigger } from '../core/index.ts'
 import { validItems, type Commands, type Tally } from '../infra/commands.ts'
-import { CommentSchema, githubThreadAddress, IssueSchema, isHumanLogin, matchesGithubRepository, recordedRepository, reviewPlace,
-  type GithubComment } from './github-trigger.ts'
+import { githubChannelRepository, githubNumber, githubRecordMatches, githubThreadTarget, githubUrlMatches } from './github-channel.ts'
+import { CommentSchema, githubLocation, githubRepositoryScope, githubThreadAddress, IssueSchema, isHumanLogin, reviewPlace,
+  SOURCE, type GithubComment } from './github-trigger.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 
 const CheckSchema = z.looseObject({ name: z.string(), status: z.string(), conclusion: z.string().nullable() })
@@ -100,7 +101,24 @@ function threadMessages(thread: GithubComment[], id: (comment: GithubComment) =>
  * Reads an Issue or PR, a page of its comments or reviews, a review thread, or a CI snapshot as model-facing
  * `{ id, from, at, text, reply_to?, path?, line?, url }` messages rather than raw GitHub API records.
  */
-export async function readGithub(commands: Commands, resource: string): Promise<unknown> {
+export async function readGithub(commands: Commands, resource: string, ticketRepositoryOnly = false): Promise<unknown> {
+  return githubReadRequest(commands, resource, ticketRepositoryOnly).fetch()
+}
+
+/** Resolve the repository before fetching or reusing a paginated snapshot. A worker cannot override its ticket's repository. */
+export function githubReadRequest(commands: Commands, resource: string, ticketRepositoryOnly = false) {
+  const named = /^github\/repos\/([\w.-]+\/[\w.-]+)\/(.+)$/.exec(resource)
+  if (!named) return { repository: commands.repository, fetch: () => readScopedGithub(commands, resource, 'github') }
+  const scope = githubRepositoryScope(commands.deployment, named[1]!)
+  if (!scope) throw new Error('GitHub resource does not name a configured repository')
+  if (ticketRepositoryOnly && scope.repository !== commands.repository) {
+    throw new Error('GitHub resource belongs to a different repository than this ticket')
+  }
+  const scoped = commands.forRepository(scope.repository)
+  return { repository: scope.repository, fetch: () => readScopedGithub(scoped, `github/${named[2]}`, `github/repos/${named[1]}`) }
+}
+
+async function readScopedGithub(commands: Commands, resource: string, prefix: string): Promise<unknown> {
   // A commit's CI, such as the default branch's, which no PR names.
   const commit = /^github\/commits\/([0-9a-f]{7,40})\/checks$/.exec(resource)
   if (commit) return pullChecks(commands, commit[1]!)
@@ -138,7 +156,7 @@ export async function readGithub(commands: Commands, resource: string): Promise<
     ? githubMessage({ ...item, created_at: item.submitted_at ?? item.created_at }, reviewText(item), String(item.id))
     : { ...githubMessage(item, item.body ?? '', String(item.id)), ...item.in_reply_to_id ? { reply_to: String(item.in_reply_to_id) } : {} })
   return { messages, ...tally.skipped ? { skipped: tally.skipped } : {},
-    ...listed.length === 20 ? { next_resource: `github/${kind}/${number}/${section}/${Number(page) + 1}` } : {} }
+    ...listed.length === 20 ? { next_resource: `${prefix}/${kind}/${number}/${section}/${Number(page) + 1}` } : {} }
 }
 /** Reads one page of an Issue or PR conversation (with the Issue/PR description first on page 1), using comment URLs as message IDs. */
 async function conversationPage(commands: Commands, number: number, page: number) {
@@ -153,6 +171,27 @@ async function conversationPage(commands: Commands, number: number, page: number
   messages.push(...comments.map(comment => githubMessage(comment, comment.body ?? '', comment.html_url ?? String(comment.id))))
   return { messages, next_resource: listed.length === 100 ? String(page + 1) : null, ...tally.skipped ? { skipped: tally.skipped } : {} }
 }
+/** A Trigger, its original URLs and Channel, and any stored Thread must all name the same configured target. */
+export function githubContextRepository(trigger: Trigger, names: Parameters<typeof githubThreadTarget>[1], thread?: Thread): string | undefined {
+  const ref = trigger.threads[0]
+  if (!ref || (trigger.source !== SOURCE && trigger.source !== 'github-issue')) return undefined
+  const key = threadKey(ref), target = githubThreadTarget(key, names, thread)
+  if (!target || !githubRecordMatches(names, target, trigger.meta)) return undefined
+  const { isPr, kind, commentId } = trigger.meta
+  if (typeof isPr === 'boolean' && typeof thread?.meta.isPr === 'boolean' && isPr !== thread.meta.isPr) return undefined
+  const { channel } = trigger
+  if (channel && (channel.thread !== key || githubChannelRepository(channel, names, thread) !== target.repository)) return undefined
+  let reviewId = kind === 'inline' ? githubNumber(commentId) : undefined
+  for (const url of [trigger.url, channel?.address.url, trigger.meta.url]) {
+    if (!githubUrlMatches(names, target, url, isPr)) return undefined
+    const discussion = githubLocation(url)?.discussion
+    if (discussion === undefined) continue
+    if (reviewId !== undefined && reviewId !== discussion) return undefined
+    reviewId = discussion
+  }
+  return target.repository
+}
+
 /**
  * Context reader for a GitHub Trigger: reads the review thread for an inline review comment (whose first comment is its
  * root and parent), or the Issue/PR conversation by page otherwise (whose first page is its root and parent).
@@ -160,24 +199,25 @@ async function conversationPage(commands: Commands, number: number, page: number
 export const githubThreadContext: ThreadContext<unknown> = {
   messageId: trigger => trigger.url ?? '',
   read: async (commands, trigger, part, cursor) => {
+    const repository = githubContextRepository(trigger, commands.deployment)
+    if (!repository) throw new Error('GitHub context belongs to a different repository or has an invalid thread address')
     // The default branch's CI has no conversation; its Trigger is its context.
-    if (typeof trigger.meta.branch === 'string') {
+    const number = githubThreadAddress(threadKey(trigger.threads[0]!))?.number
+    if (number === undefined) {
       const message = { id: trigger.url ?? trigger.id, from: 'CI', at: trigger.at, text: trigger.text, bot: true as const }
       return { messages: [message], body: { status: 'branch_ci', messages: [message] }, status: 'branch_ci' }
     }
-    const number = Number(trigger.meta.number)
-    const declared = recordedRepository(trigger.meta, trigger.url ?? trigger.channel?.address.url)
-    const qualified = githubThreadAddress(`github:${trigger.threads[0]?.id ?? ''}`)?.repository
-    if ([declared, qualified].some(repository => repository && !matchesGithubRepository(repository, commands.deployment))) {
-      throw new Error('GitHub context belongs to a different repository')
-    }
-    if (trigger.meta.kind === 'inline' && typeof trigger.meta.commentId === 'number') {
-      const thread = await reviewThread(commands, number, trigger.meta.commentId)
+    const scoped = repository === commands.repository ? commands : commands.forRepository(repository)
+    const discussion = githubLocation(trigger.url)?.discussion ?? githubLocation(trigger.channel?.address.url)?.discussion
+      ?? githubLocation(trigger.meta.url)?.discussion
+    const commentId = discussion ?? (trigger.meta.kind === 'inline' ? githubNumber(trigger.meta.commentId) : undefined)
+    if (commentId !== undefined) {
+      const thread = await reviewThread(scoped, number, commentId)
       const messages = threadMessages(thread, item => item.html_url ?? String(item.id))
       const read = part === 'thread' ? messages : messages.slice(0, 1)
       return { messages: read, body: { status: 'review_thread', messages: read }, status: 'review_thread' }
     }
-    const body = await conversationPage(commands, number, Number(cursor ?? '1'))
+    const body = await conversationPage(scoped, number, Number(cursor ?? '1'))
     return { messages: body.messages, next: body.next_resource ?? undefined, body }
   },
 }

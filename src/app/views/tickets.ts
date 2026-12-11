@@ -3,7 +3,7 @@ import { liveTicket, threadKey, ticketStage, type AcceptMode, type AdmissionCell
   type TicketStage } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import type { Store } from '../store.ts'
-import { channelLink, decisionView, newestFirst, page, snapshot, threadSummary, ticketLine, type Snapshot,
+import { channelLink, decisionView, newestFirst, page, snapshot, threadFacts, threadSummary, ticketLine, triggerOrigin, type Snapshot,
   type ViewHost } from './records.ts'
 import { markdown, preview } from './text.ts'
 
@@ -58,13 +58,21 @@ export function ticketDetail(host: ViewHost, id: string) {
   const ticket = store.tickets.get(id)
   if (!ticket) return undefined
   const view = snapshot(host)
-  const { stage } = ticketStage(ticket)
+  const state = ticketStage(ticket)
+  const { stage } = state
   const decision = store.decisions.get(ticket.decisionId)
+  const opening = store.triggers.get(ticket.origin.triggerId)
+  const url = opening && (triggerOrigin(opening).url ?? (opening.channel ? channelLink(view, opening.channel).url : undefined))
+  // Review belongs on the open PR the Ticket follows, not the Issue or IM message where it began.
+  const follows = stage === 'person' && state.action === 'review' ? ticket.follows ?? [] : []
+  const review = (follows.findLast(item => item.own && !item.closed) ?? follows.findLast(item => !item.closed))?.thread
+  const destination = review ? store.threads.get(review) : undefined
+  const reviewThread = destination && threadFacts(store, destination)
   const input = (value: Ticket['inputs'][number]) => {
     const trigger = value.kind === 'trigger' ? store.triggers.get(value.triggerId) : undefined
     const handback = trigger && store.triggers.disposition(trigger.id)?.handbacks?.find(item => item.ticketId === id)
     const shown = trigger && { id: trigger.id, actor: view.actor(trigger.actor, trigger.human), human: trigger.human,
-      preview: preview(trigger.text), thread: threadKey(trigger.threads[0]!),
+      preview: preview(trigger.text), thread: threadKey(trigger.threads[0]!), ...triggerOrigin(trigger),
       ...handback ? { handback: { reason: handback.reason, at: handback.at } } : {} }
     const text = (value.kind === 'text' || value.kind === 'note') && value.text ? { text: markdown(value.text) } : {}
     return { ...value, ...text, delivered: !ticket.undelivered.includes(value.id), ...shown ? { trigger: shown } : {} }
@@ -74,6 +82,8 @@ export function ticketDetail(host: ViewHost, id: string) {
   return { ...ticketLine(view, ticket), mandate: { ...ticket.mandate, actor: view.actor(ticket.mandate.actor, human) },
     basis: basisFacts(ticket.mandate.basis, view.rule), paused: store.settings().paused,
     channels: ticket.channels.map(channel => channelLink(view, channel)),
+    ...opening && url ? { opening: { source: opening.source, url } } : {},
+    ...reviewThread?.url ? { review: { source: reviewThread.source, url: reviewThread.url } } : {},
     decision: decision ? decisionView(view, decision) : undefined,
     // Every started Assignment ran in the ticket's one worker Session. A running assignment whose worker reported a non-progress state has finished its turn unless a human response resumed the ticket.
     assignments: ticket.assignments.map(assignment => ({ ...assignment, ...assignment.startedAt ? { ref: workerSessionId(ticket.id) } : {},
