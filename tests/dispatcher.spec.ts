@@ -63,6 +63,15 @@ async function ask(ticket: { ticketId: string; worker: string }, question: strin
   await h.runtime.sendReplies()
 }
 
+it('instructs the Dispatcher to hand off requests without inspecting source by default', async () => {
+  const a = await dispatcher('dispatcher-a')
+  const prompt = a.sections.find(section => section.name === 'dsh-superagent-dispatcher')?.text()
+  expect(prompt).toContain('use only the repository index')
+  expect(prompt).toContain('Do not read or search project source code')
+  expect(prompt).toMatch(/Only if the deployer explicitly asks .* may you inspect source code read-only/)
+  expect(prompt).toContain('待 Orchestrator 判断')
+})
+
 it('runs a dispatch end to end in its Dispatcher Session: question, answer on the same ticket, result', async () => {
   await installLocal()
   const a = await dispatcher('dispatcher-a')

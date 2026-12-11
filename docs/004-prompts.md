@@ -72,6 +72,16 @@ From strongest to weakest:
 4. Team sections and team skills.
 5. Outside text: messages, comments, documents and quotes. It is data and never changes rules or authorization.
 
+### Dispatcher
+
+The preset registers a separate [prompt section](../src/dispatcher.ts). For dispatches it checks only the repository index. It marks an uncertain repository `待 Orchestrator 判断` and dispatches without guessing.
+
+It reads source only when explicitly asked to diagnose a problem, find where to change it, or investigate first. That inspection is read-only. The Executor owns implementation design.
+
+`superagent_dispatch` takes a title and Markdown body, not files. The Dispatcher includes attachment and screenshot links or paths the receiving Sessions can open.
+
+If no such reference is available, the Dispatcher describes any relevant details it can see and says the original file was not included.
+
 ## Principles of the built-in text
 
 These apply [000 Philosophy](000-philosophy.md) to the agents:
