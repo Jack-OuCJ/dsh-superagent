@@ -5,6 +5,7 @@ import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { basename, dirname } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
@@ -90,20 +91,24 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
 }
 
 const WORKER_TITLE_BUDGET = 24
+const WORKER_TITLE_BYTES = 80 // DSH's default cap; stay below it without splitting a grapheme.
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
 /** Derive a short Session label without changing the Ticket title. Prefer a nearby word or clause boundary when shortening. */
 function workerSessionTitle(title: string): string {
-  const text = title.trim().replace(/\s+/g, ' ')
-  let width = 0, end = 0, boundary = 0
+  // Ignore controls before budgeting, but keep joiners and other parts of visible graphemes.
+  const text = stripVTControlCharacters(title).replace(/\s+/gu, ' ')
+    .replace(/[\p{Cc}\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F]/gu, '').trim()
+  let width = 0, bytes = 0, end = 0, boundary = 0
   for (const { segment, index } of graphemes.segment(text)) {
     if (width >= WORKER_TITLE_BUDGET / 2 && /^[ ,;:!?，。；：！？]$/.test(segment)) boundary = index
     // Approximate sidebar width: ASCII costs one unit, other graphemes (including CJK) two.
     width += /^\p{ASCII}$/u.test(segment) ? 1 : 2
-    if (width > WORKER_TITLE_BUDGET) return text.slice(0, boundary || end).trimEnd()
+    bytes += Buffer.byteLength(segment, 'utf8')
+    if (width > WORKER_TITLE_BUDGET || bytes > WORKER_TITLE_BYTES) break
     end = index + segment.length
   }
-  return text
+  return (end === text.length ? text : text.slice(0, boundary || end).trimEnd()) || 'Worker'
 }
 
 /**

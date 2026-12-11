@@ -282,7 +282,9 @@ it('names a new Worker workspace after its directory and shortens the Session, n
 it.each([
   ['修复回归', '修复回归'],
   ['  Refresh  workspace naming details for every release  ', 'Refresh workspace naming'],
-  ['👩🏽‍💻'.repeat(13), '👩🏽‍💻'.repeat(12)],
+  ['👩🏽‍💻'.repeat(13), '👩🏽‍💻'.repeat(5)],
+  ['\u200b'.repeat(13) + '修复回归', '修复回归'],
+  ['\u200b'.repeat(13), 'Worker'],
 ])('derives a compact initial Worker Session title from %s', async (title, short) => {
   const sessionId = 'worker-compact-title'
   await runtime.sessions.ensure(sessionId, join(directory, sessionId), title, 'worker')
