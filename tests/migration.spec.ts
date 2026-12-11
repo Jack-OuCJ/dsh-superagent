@@ -8,6 +8,7 @@ import { KV } from '../src/kv.ts'
 import { basisOf, reasonsOf, withoutCopies } from '../src/app/migration.ts'
 import { Prompts, composePrompt, defaultPrompts } from '../src/app/prompts.ts'
 import { masterPrompt } from '../src/app/context.ts'
+import type { Thread, Ticket, Trigger } from '../src/core/index.ts'
 
 let directory: string
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'orchestrator-migration-')) })
@@ -36,6 +37,96 @@ function schema10(path: string, records: Record<string, unknown>, rows: { ticket
 }
 const actor = { source: 'feishu', id: 'ou_alice' }
 const mandate = (basis: object) => ({ strength: 'explicit', policyVersion: 'v1', basis, actor, scope: 'small' })
+const githubRef = (number: number) => ({ source: 'github', id: String(number) })
+const githubRecord = (id: string, number: number, fields: Partial<Trigger> = {}): Trigger => ({
+  id, source: 'github', threads: [githubRef(number)], actor: { source: 'github', id: 'alice' }, human: true, at: '2026-09-01T00:00:00.000Z',
+  text: id, meta: { number }, ...fields,
+})
+
+it('backfills only repository metadata supported by the legacy GitHub thread and event URLs', () => {
+  const path = join(directory, 'db.sqlite')
+  const old = new Store(path)
+  const thread = (number: number, meta: Thread['meta'] = {}) => old.threads.save({ key: `github:${number}`, ref: githubRef(number),
+    createdAt: '2026-09-01T00:00:00.000Z', subscriptions: ['ticket'], correlated: [], pending: [], meta })
+  const channel = { source: 'github', thread: 'github:7', address: { number: '7', url: 'https://github.com/acme/previous/pull/7#issuecomment-1' } }
+  thread(7, { isPr: true, url: 'https://github.com/Acme/Previous/pull/7', title: 'Legacy PR' })
+  thread(8)
+  thread(9, { url: 'https://github.com.evil.example/acme/previous/issues/9' })
+  thread(10, { url: 'https://github.com/acme/a/issues/10' })
+  thread(11, { url: 'https://github.com/acme/a/issues/12' })
+  thread(12, { isPr: true, url: 'https://github.com/acme/a/issues/12' })
+  thread(13, { url: 'https://github.com/acme/a/issues/13' })
+  const comment = githubRecord('old-comment', 7, { channel, meta: { number: 7, isPr: true, commentId: 1 } })
+  const issue = githubRecord('old-issue', 8, { url: 'https://api.github.com/repos/other/project/issues/8' })
+  const wrongSource = githubRecord('wrong-source', 9, { source: 'feishu', url: 'https://github.com/acme/a/issues/9' })
+  const typedLink = githubRecord('typed-link', 9, { text: 'A mention of https://github.com/acme/a/issues/9' })
+  const conflict = githubRecord('conflict', 10, { url: 'https://github.com/acme/b/issues/10' })
+  const wrongNumber = githubRecord('wrong-number', 11, { url: 'https://github.com/acme/a/issues/11', meta: { number: 12 } })
+  const wrongUrlNumber = githubRecord('wrong-url-number', 11, { url: 'https://github.com/acme/a/issues/12' })
+  const ambiguous = githubRecord('ambiguous', 14, { url: 'https://github.com/acme/a/issues/14',
+    channel: { source: 'github', thread: 'github:14', address: { number: '14', url: 'https://github.com/acme/b/issues/14' } } })
+  thread(14)
+  for (const trigger of [comment, issue, wrongSource, typedLink, conflict, wrongNumber, wrongUrlNumber, ambiguous]) old.triggers.save(trigger)
+  old.triggers.saveDisposition(comment.id, { at: comment.at, fanout: ['ticket'] })
+  const ticket: Ticket = { id: 'ticket', title: 'Old ticket', decisionId: 'd', createdAt: comment.at, updatedAt: comment.at,
+    mandate: { strength: 'explicit', policyVersion: 'v1', actor, basis: { via: 'listed' }, scope: 'small' }, channels: [channel],
+    follows: [{ thread: channel.thread, own: true }], inputs: [], undelivered: [], assignments: [], origin: { triggerId: comment.id, triggerIds: [comment.id] } }
+  old.tickets.save(ticket)
+  old.receipts.add({ id: 'pending-reply', channel, text: 'Keep waiting', kind: 'reply', ticketId: ticket.id })
+  old.db.prepare("INSERT INTO effect (kind, key, value, seq, due, since) VALUES ('reply', 'pending-reply', '{}', 1, 0, ?)").run(comment.at)
+  old.set(KV.github.cursor(7), comment.at)
+  old.set(KV.github.since, comment.at)
+  old.set(KV.github.retries, { 7: { since: comment.at, pr: true } })
+  old.set(KV.github.stream('issues'), { since: comment.at, started: { issues: comment.at }, etag: 'etag' })
+  old.set(KV.store.schema, 11)
+  const unchanged = (store: Store) => ["SELECT * FROM kv WHERE key <> 'schema' ORDER BY key", 'SELECT * FROM outbox ORDER BY id',
+    'SELECT * FROM effect ORDER BY kind, key', 'SELECT * FROM ticket ORDER BY id', 'SELECT * FROM disposition ORDER BY id',
+    'SELECT * FROM trigger_thread ORDER BY thread, id', "SELECT name, sql FROM sqlite_master WHERE type = 'index' ORDER BY name"]
+    .map(sql => store.db.prepare(sql).all())
+  const before = unchanged(old)
+  old.close()
+
+  const migrated = new Store(path)
+  expect(migrated.get(KV.store.schema)).toBe(12)
+  expect(migrated.threads.list().map(({ key, meta }) => [key, meta.repository])).toEqual([
+    ['github:7', 'Acme/Previous'], ['github:8', 'other/project'], ['github:9', undefined], ['github:10', null],
+    ['github:11', undefined], ['github:12', undefined], ['github:13', 'acme/a'], ['github:14', null],
+  ])
+  expect(migrated.threads.get('github:10')?.meta.repositoryCandidates).toEqual(['acme/a', 'acme/b'])
+  expect(migrated.threads.get('github:14')?.meta.repositoryCandidates).toEqual(['acme/a', 'acme/b'])
+  expect(migrated.read.threadTriggers('github:7')).toEqual([{ ...comment, meta: { ...comment.meta, repository: 'acme/previous' } }])
+  for (const [trigger, repository] of [[issue, 'other/project'], [conflict, 'acme/b']] as const) {
+    expect(migrated.triggers.get(trigger.id)).toEqual({ ...trigger, meta: { ...trigger.meta, repository } })
+  }
+  for (const trigger of [wrongSource, typedLink, wrongNumber, wrongUrlNumber, ambiguous]) expect(migrated.triggers.get(trigger.id)).toEqual(trigger)
+  expect(unchanged(migrated)).toEqual(before)
+  const snapshot = migrated.threads.list()
+  migrated.close()
+  const reopened = new Store(path)
+  expect(reopened.threads.list()).toEqual(snapshot)
+  expect(unchanged(reopened)).toEqual(before)
+  expect(reopened.db.prepare('SELECT total_changes() AS changes').get()).toEqual({ changes: 0 })
+  reopened.close()
+})
+
+it('rolls back both migrations when adding a repository identity fails after the schema 11 rewrite', () => {
+  const path = join(directory, 'db.sqlite')
+  const trigger = githubRecord('issue', 7, { source: 'github-issue', url: 'https://github.com/acme/previous/issues/7' })
+  schema10(path, { settings: {} }, { trigger: [trigger] })
+  const db = new DatabaseSync(path)
+  db.exec(`CREATE TRIGGER fail_repository BEFORE UPDATE OF value ON trigger WHEN json_type(NEW.value, '$.meta.repository') = 'text'
+    BEGIN SELECT RAISE(ABORT, 'cannot add repository'); END;`)
+  expect(() => new Store(path)).toThrow(/unchanged at schema 10: its migration to schema 12 failed: the GitHub repository identities: cannot add repository/)
+  expect(db.prepare('SELECT key FROM kv ORDER BY key').all()).toEqual([{ key: 'schema' }, { key: 'settings' }])
+  expect(db.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '10' })
+  expect(JSON.parse(String(db.prepare('SELECT value FROM trigger').get()!.value))).toEqual(trigger)
+  db.exec('DROP TRIGGER fail_repository')
+  db.close()
+  const migrated = new Store(path)
+  expect(migrated.get(KV.store.schema)).toBe(12)
+  expect(migrated.triggers.get('issue')).toMatchObject({ source: 'github', meta: { repository: 'acme/previous' } })
+  migrated.close()
+})
 
 it('refuses a database older than schema 10 and asks for a new state directory', () => {
   const path = join(directory, 'db.sqlite')
@@ -202,7 +293,7 @@ it('changes nothing when one step fails: the database stays at schema 10 as it w
     updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1', workspace: '/w/fix-1' } }
   // The current settings must validate; an invalid value aborts the migration transaction.
   schema10(path, { settings: { executor: { maxWorkers: 'many' } } }, { ticket: [ticket] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 11 failed: the settings: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: the settings: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t1'").get()!.value))).toMatchObject({ meta: { workspace: '/w/fix-1' } })
@@ -387,7 +478,7 @@ it('writes the Sources\' records in their current shape once, so no Source conve
       at: '2026-09-01T00:00:00Z',
       text: 'fix', channel: dm, meta: {} },
     { id: 'issue', source: 'github-issue', threads: [{ source: 'github', id: '12' }], actor: { source: 'github', id: 'alice' }, human: true,
-      at: '2026-09-01T00:00:00Z', text: 'Login fails', meta: { number: 12 } }],
+      at: '2026-09-01T00:00:00Z', text: 'Login fails', url: 'https://github.com/previous/project/issues/12', meta: { number: 12 } }],
     thread: [{ key: 'feishu:oc_team:om_9', ref: { source: 'feishu', id: 'oc_team:om_9' }, createdAt: '', subscriptions: [], correlated: [],
       pending: [], meta: {} },
     { key: 'github:5', ref: { source: 'github', id: '5' }, createdAt: '', subscriptions: [], correlated: [], pending: [], evaluating,
@@ -407,7 +498,8 @@ it('writes the Sources\' records in their current shape once, so no Source conve
   expect(store.triggers.get('dm')!.channel!.address).toEqual({ chatId: 'oc_dm', messageId: 'om_1', direct: 'true' })
   expect(store.receipts.waiting()[0]!.channel.address).toEqual({ chatId: 'oc_dm', messageId: 'om_1', direct: 'true' })
   expect(store.threads.get('feishu:oc_team:om_9')!.meta.url).toBe('https://applink.feishu.cn/client/chat/open?openChatId=oc_team')
-  expect(store.triggers.get('issue')!.source).toBe('github')
+  // The schema 11 source rewrite must run before schema 12 reads the old GitHub event's URL.
+  expect(store.triggers.get('issue')).toMatchObject({ source: 'github', meta: { repository: 'previous/project' } })
   // The waiting mention within the polling horizon is read again; the older one is no fresh request.
   expect(store.get(KV.github.retries)).toEqual({ 12: { since: recent, pr: false } })
   expect(store.get(KV.github.cursor(7))).toBe('2026-09-03T00:00:00.000Z')
@@ -475,7 +567,7 @@ it('names the ticket it stopped at when a ticket does not read, and leaves the d
   const path = join(directory, 'db.sqlite')
   const { inputs: _inputs, ...broken } = ticket10('t9')
   schema10(path, {}, { ticket: [broken] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 11 failed: ticket t9: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: ticket t9: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t9'").get()!.value))).toEqual(broken)

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { OutboundMessage } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
+import { githubChannel } from '../src/sources/github-trigger.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
@@ -25,6 +26,17 @@ it('holds every message while processing is paused, and sends it once processing
   await h.runtime.pump(); await h.runtime.sendReplies()
   expect(h.runtime.outbox.status('held')).toBe('sent')
   expect(JSON.stringify(lark.mock.calls)).toContain('已合并。')
+})
+
+it('does not send an old numeric-only reply to the primary when the Thread belongs to another repository', async () => {
+  const gh = vi.mocked(Commands.prototype.gh).mockClear()
+  const channel = githubChannel(42)
+  h.runtime.store.threads.save({ key: channel.thread, ref: { source: 'github', id: '42' }, createdAt: new Date().toISOString(),
+    subscriptions: [], correlated: [], pending: [], meta: { repository: 'acme/other' } })
+  h.runtime.outbox.send({ id: 'foreign', channel, text: 'Do not send this to the primary', kind: 'reply' })
+  await h.runtime.sendReplies()
+  expect(h.runtime.outbox.status('foreign')).toBe('dropped')
+  expect(gh).not.toHaveBeenCalled()
 })
 
 it('keeps a message for a Source that is not installed waiting, and sends it once the Source\'s kind registers', async () => {

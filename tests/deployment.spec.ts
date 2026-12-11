@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Config, executable, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
+import { Config, executable, machineOf, resolveDeployment, resolveFeishuBot, verifyGithubAliases, type Machine, type Probe } from '../src/deployment.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const exec = promisify(execFile)
@@ -63,7 +63,22 @@ describe('setup', () => {
     expect(deployment.github).toEqual({ cli: join(dir, 'bin', 'gh'), login: 'Agent-Bot', noreply: '7+Agent-Bot@users.noreply.github.com' })
     expect(deployment).not.toHaveProperty('feishu')
     // A renamed repository is still resolved by its old name; notifications carry GitHub's current full_name.
-    expect((await resolveDeployment(machine(), { repository: 'acme/gadgets', cli: 'gh' }, probe, path)).repository).toBe('acme/widgets')
+    expect(await resolveDeployment(machine(), { repository: 'acme/gadgets', cli: 'gh' }, probe, path))
+      .toMatchObject({ repository: 'acme/widgets', repositoryAliases: ['acme/gadgets'] })
+  })
+  it('verifies retained aliases after settings switch to the new canonical name, without accepting a reused or inaccessible slug', async () => {
+    const current = await resolveDeployment(machine(), { repository: 'acme/widgets', cli: 'gh' }, probe, path)
+    expect(current.repositoryAliases).toBeUndefined()
+    const lookup = vi.fn<Probe>(async argv => {
+      switch (argv[2]) {
+        case 'repos/acme/gadgets': return JSON.stringify({ name: 'acme/widgets', push: true })
+        case 'repos/acme/reused': return JSON.stringify({ name: 'acme/reused', push: true })
+        default: throw new Error('not found')
+      }
+    })
+    const result = await verifyGithubAliases(current, ['Acme/Gadgets', 'acme/gadgets', 'acme/reused', 'acme/unreadable', '../wrong'], lookup)
+    expect(result.repositoryAliases).toEqual(['acme/gadgets'])
+    expect(lookup.mock.calls.map(([argv]) => argv[2])).toEqual(['repos/acme/gadgets', 'repos/acme/reused', 'repos/acme/unreadable'])
   })
   it('names what setup needs and where it is set', async () => {
     const needs = (place: string, code: string, values: Record<string, unknown>, github: unknown) =>

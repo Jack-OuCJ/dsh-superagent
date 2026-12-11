@@ -4,9 +4,6 @@ import type { Deployment } from '../../deployment.ts'
 import type { Health } from '../../sources/host.ts'
 import type { SourceInstance } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
-import { KV } from '../../kv.ts'
-import type { GithubConfig } from '../../sources/github.ts'
-import { mentionRepositories, newestMention } from '../../sources/github-mentions.ts'
 import type { SetupProblem } from '../../setup.ts'
 import { dayAgo, snapshot, type ViewHost } from './records.ts'
 import { preview } from './text.ts'
@@ -53,13 +50,8 @@ export function sourcesStatus(host: ViewHost, health: HealthMap, setup: SetupSta
   return sources.instances().map(instance => {
     const { health: parts, ...named } = sourceHealth(sources, instance, health)
     const problem = problemOf(instance.id, setup)
-    const repositories = instance.kind === 'github' && instance.installed
-      ? mentionRepositories(instance.config as GithubConfig, setup.deployment?.repository) : []
-    const mentions = repositories.flatMap(repository => store.get(KV.github.mentionInbox(repository))?.items ?? [])
-      .sort(newestMention).slice(0, 30).map(({ text, ...item }) => ({ ...item, preview: preview(text, 240) }))
     return { ...named, installed: instance.installed, enabled: instance.enabled, state: sourceState(instance, parts, setup), health: parts,
       ...problem ? { problem } : {}, stats: stats[instance.id] ?? { received: 0, filtered: 0, lastAt: '' }, filtered: filtered(instance.id),
-      ...repositories.length ? { mentionInbox: { repositories, items: mentions } } : {},
       dropped: dropped.filter(item => item.channel.source === instance.id) }
   })
 }

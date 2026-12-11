@@ -13,9 +13,6 @@ import type { Sessions } from './sessions.ts'
 import { setupChanged, type Setup } from './setup.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
-import type { GithubConfig } from '../sources/github.ts'
-import { mentionRepositories } from '../sources/github-mentions.ts'
-import { cursorAt } from '../sources/poll.ts'
 
 /**
  * Indicates an optimistic concurrency conflict when saving or syncing a settings block against a stale revision.
@@ -50,19 +47,14 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
   source: {
     parse: (value, sources, id) => sources.validate(id, z.object({ enabled: z.boolean(), config: z.unknown() }).parse(value)),
     merge: (settings, value, id) => ({ ...settings, sources: { ...settings.sources, [id]: value as SettingsValue['sources'][string] } }),
-    // Only the management panel may switch source accounts or expand the GitHub mention inbox's read scope.
-    guard: (current, candidate, origin) => {
-      if (origin === 'panel') return
-      if (setupChanged(current, candidate)) throw new UserError('panelOnlyAccounts')
-      const repositories = (value: SettingsValue) => value.sources.github?.config.mentionRepositories ?? []
-      if (JSON.stringify(repositories(current)) !== JSON.stringify(repositories(candidate))) throw new UserError('panelOnlyMentionRepositories')
-    },
+    // Only the management panel may switch source accounts.
+    guard: (current, candidate, origin) => { if (origin !== 'panel' && setupChanged(current, candidate)) throw new UserError('panelOnlyAccounts') },
   },
 }
 
 /** Host dependencies used by `Settings`. */
 export interface SettingsHost {
-  readonly store: Pick<Store, 'settings' | 'saveSettings' | 'blockRevision' | 'atomic' | 'tickets' | 'get' | 'set'>
+  readonly store: Pick<Store, 'settings' | 'saveSettings' | 'blockRevision' | 'atomic' | 'tickets' | 'get'>
   readonly sources: SourceRegistry
   /** Notified when a settings save changes the policy version. */
   readonly engine: EngineForSettings
@@ -188,7 +180,6 @@ export class Settings {
     const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope)
     const notified = [...effects.keys()]
     store.atomic(() => {
-      if (block === 'source:github') this.updateMentionCheckpoints(old, settings)
       store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
       if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
       if (before !== after) engine.policyChanged(before, after, effects)
@@ -202,24 +193,6 @@ export class Settings {
     if (restarting) this.host.setup.restart()
     else this.host.requestPass()
     return { saved: true, revision: store.blockRevision(block), policy_changed: before !== after, restarting, context_delivery: delivery }
-  }
-  /** Starts newly configured inboxes at save time and prevents workflow intake from replaying the read-only interval. */
-  private updateMentionCheckpoints(old: SettingsValue, settings: SettingsValue): void {
-    const { store, setup, sources, sourceHost } = this.host
-    const previous = sources.instance<GithubConfig>('github', old), next = sources.instance<GithubConfig>('github', settings)
-    if (!previous || !next || (!previous.config.mentionRepositories.length && !next.config.mentionRepositories.length)) return
-    const primary = setup.configured() ? sourceHost.context({ kind: 'github', health: [] }).deployment.repository : undefined
-    const before = previous.enabled ? mentionRepositories(previous.config, primary) : []
-    const after = next.enabled ? mentionRepositories(next.config, previous.config.repository === next.config.repository ? primary : undefined) : []
-    const at = now()
-    for (const repo of after.filter(repo => !before.includes(repo))) {
-      const name = KV.github.mentionInbox(repo), existing = store.get(name)
-      store.set(name, { since: cursorAt(at), interval: existing?.interval ?? 60, items: existing?.items ?? [] })
-    }
-    if (previous.config.mentionRepositories.length && !next.config.mentionRepositories.length) {
-      store.set(KV.github.workflowSince, at)
-      store.set(KV.github.since, at)
-    }
   }
   /**
    * Pauses or resumes processing (new evaluations, worker dispatch, and channel delivery, while Sources continue recording

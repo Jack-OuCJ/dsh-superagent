@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Commands } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
-import { readGithub, pullChecks } from '../src/sources/github-read.ts'
+import { githubThreadContext, readGithub, pullChecks } from '../src/sources/github-read.ts'
+import { commentTrigger } from '../src/sources/github-trigger.ts'
 
 const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
 afterEach(() => vi.restoreAllMocks())
@@ -51,6 +52,13 @@ it('reads a page of review comments as messages: id, author, time, text, the com
     { id: '2', from: 'review-bot[bot]', at: '2026-09-09T00:00:02Z', text: 'comment 2', bot: true, reply_to: '1',
       url: 'https://github.com/acme/widgets/pull/9#discussion_r2', path: 'src/render.ts', line: 43 }] })
 })
+it('does not read primary PR context for an explicit same-number trigger from another repository', async () => {
+  const foreign = commentTrigger(reviewComment(1), { number: 9, isPr: true }, 'inline', 'agent-bot', { repository: 'acme/elsewhere' })
+  const gh = vi.spyOn(commands, 'gh')
+  await expect(githubThreadContext.read(commands, foreign, 'thread', undefined, {})).rejects.toThrow('different repository')
+  expect(gh).not.toHaveBeenCalled()
+})
+
 it('reads a review thread from any of its comments, the first with its file, line and diff lines', async () => {
   vi.spyOn(commands, 'pages').mockResolvedValue([reviewComment(3), reviewComment(2, 1), reviewComment(1), reviewComment(4, 3)].map(item => ({
     ...item, user: { login: item.user.login, type: item.user.type } })))

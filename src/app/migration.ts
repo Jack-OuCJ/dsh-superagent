@@ -1,12 +1,14 @@
 /**
- * Migrates a schema 10 database to schema 11 in a single transaction so runtime readers never convert legacy shapes.
+ * Upgrades supported databases in place inside the Store's startup transaction.
  * Databases older than schema 10 are rejected: this version cannot migrate them.
  */
 import { basename } from 'node:path'
 import { z } from 'zod'
 import { isoTime, said, type AcceptMode, type AdmissionCell, type ChannelRef, type Decision, type Execution, type Follow, type MandateBasis,
-  type Reason, type Thread, type Ticket, type TicketInput, type TriggerDisposition } from '../core/index.ts'
+  type Reason, type Thread, type ThreadRef, type Ticket, type TicketInput, type Trigger, type TriggerDisposition } from '../core/index.ts'
+import { sameName } from '../infra/text.ts'
 import { feishuChatLink } from '../sources/feishu-channel.ts'
+import { githubLocation, SOURCE } from '../sources/github-trigger.ts'
 import { POLL_HORIZON_MS } from '../sources/poll.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../policy.ts'
 import { autoMergeThreshold, teamDefaults } from './context.ts'
@@ -17,7 +19,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -88,6 +90,79 @@ export function migrateTo11(store: Store): void {
   }
   step('the reasons', () => { reasonsAsCodes(store) })
   step('the Triggers\' times', () => { triggerTimes(store) })
+}
+
+type GithubLocation = NonNullable<ReturnType<typeof githubLocation>>
+/** Only legacy numeric refs can be migrated; branch CI has a different identity. */
+function legacyGithubNumber(ref: ThreadRef | undefined, meta: Stored): number | undefined {
+  if (ref?.source !== SOURCE || typeof ref.id !== 'string') return undefined
+  const number = Number(ref.id)
+  if (Number.isSafeInteger(number) && number > 0 && String(number) === ref.id
+    && (meta.number === undefined || meta.number === number || meta.number === ref.id)) return number
+  return undefined
+}
+function ownGithubLocation(url: unknown, number: number, isPr: unknown): GithubLocation | undefined {
+  const location = githubLocation(url)
+  return location?.number === number && (typeof isPr !== 'boolean' || isPr === location.pr) ? location : undefined
+}
+/** A conflict stays a conflict regardless of the order in which the records are read. */
+function mergeGithubLocation(current: GithubLocation | null | undefined, next: GithubLocation): GithubLocation | null {
+  if (current === null || (current && (!sameName(current.repository, next.repository) || current.pr !== next.pr))) return null
+  return current ?? next
+}
+/** Backfill repository metadata only, without changing any key, Trigger index, address, or Source state. */
+export function migrateTo12(store: Store): void {
+  step('the GitHub repository identities', () => {
+    const threads = new Map<string, { isPr: unknown; location: GithubLocation | null | undefined; names: Set<string>; types: Set<boolean> }>()
+    for (const row of store.db.prepare(`SELECT key, value FROM thread WHERE value ->> '$.ref.source' = ?
+      AND json_type(value, '$.meta') = 'object' AND json_type(value, '$.meta.repository') IS NULL`).iterate(SOURCE)) {
+      const thread = JSON.parse(String(row.value)) as Thread
+      const number = legacyGithubNumber(thread.ref, thread.meta)
+      if (number === undefined || row.key !== `${SOURCE}:${number}` || thread.key !== row.key) continue
+      const location = ownGithubLocation(thread.meta.url, number, thread.meta.isPr)
+      threads.set(thread.key, { isPr: thread.meta.isPr, location, names: new Set(location ? [location.repository.toLowerCase()] : []),
+        types: new Set(location ? [location.pr] : []) })
+    }
+    const updateTrigger = store.db.prepare("UPDATE trigger SET value = json_set(value, '$.meta.repository', ?) WHERE id = ?")
+    // Read bounded batches before updating the same table, without loading all Trigger bodies into memory.
+    const batch = store.db.prepare(`SELECT rowid, id, value FROM trigger WHERE rowid > ? AND value ->> '$.source' = ?
+      AND json_type(value, '$.meta') = 'object' ORDER BY rowid LIMIT 256`)
+    let after = 0
+    for (;;) {
+      const rows = batch.all(after, SOURCE)
+      if (!rows.length) break
+      after = Number(rows.at(-1)!.rowid)
+      for (const row of rows) {
+        const trigger = JSON.parse(String(row.value)) as Trigger
+        const number = legacyGithubNumber(trigger.threads?.[0], trigger.meta)
+        if (number === undefined || trigger.id !== row.id) continue
+        const key = `${SOURCE}:${number}`, channel = trigger.channel
+        const channelUrl = channel?.source === SOURCE && channel.thread === key && channel.address?.number === String(number) ? channel.address.url : undefined
+        const thread = threads.get(key)
+        let location: GithubLocation | null | undefined
+        // Only the Trigger's own URLs, never links from its text or from another source or Thread.
+        for (const url of [trigger.url, channelUrl]) {
+          const next = ownGithubLocation(url, number, trigger.meta.isPr)
+          if (!next) continue
+          location = mergeGithubLocation(location, next)
+          if (thread) {
+            thread.names.add(next.repository.toLowerCase())
+            thread.types.add(next.pr)
+            if (typeof thread.isPr === 'boolean') thread.types.add(thread.isPr)
+            thread.location = thread.types.size > 1 ? null : mergeGithubLocation(thread.location, next)
+          }
+        }
+        if (location && trigger.meta.repository === undefined) updateTrigger.run(location.repository, trigger.id)
+      }
+    }
+    const updateThread = store.db.prepare("UPDATE thread SET value = json_set(value, '$.meta.repository', ?) WHERE key = ?")
+    const recordConflict = store.db.prepare("UPDATE thread SET value = json_set(value, '$.meta.repository', NULL, '$.meta.repositoryCandidates', json(?)) WHERE key = ?")
+    for (const [key, { location, names, types }] of threads) {
+      if (location) updateThread.run(location.repository, key)
+      // Setup can verify old/new names after a rename, but cannot resolve conflicting Issue/PR types.
+      else if (location === null) recordConflict.run(JSON.stringify(types.size === 1 ? [...names].sort() : []), key)
+    }
+  })
 }
 /**
  * Normalize trigger and thread timestamps to fixed-width millisecond ISO strings so lexicographical text order matches

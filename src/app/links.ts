@@ -1,5 +1,7 @@
 /** Source message link resolution and candidate card assembly for the main Session. */
-import type { Candidate, Ticket, Trigger } from '../core/index.ts'
+import { threadKey, type Candidate, type Ticket, type Trigger } from '../core/index.ts'
+import { sameName } from '../infra/text.ts'
+import { githubLocation, githubThread, isPrimaryGithubThread, matchesGithubRepository, recordedRepository, type GithubRepositoryNames } from '../sources/github-trigger.ts'
 import type { Commands } from '../infra/commands.ts'
 import { readFeishuLink } from '../sources/feishu-read.ts'
 import { feishuRef, feishuSettings } from '../sources/feishu.ts'
@@ -15,6 +17,7 @@ export interface LinkHost {
   readonly commands: Commands
   readonly sources: SourceRegistry
   readonly lifetime: AbortSignal
+  githubNames?(): GithubRepositoryNames | undefined
 }
 
 /** Resolves and caches a trigger's external message URL, falling back to a readable resource path when lookup fails. */
@@ -44,9 +47,36 @@ export function repliedTo({ store, sources }: { store: Pick<Store, 'triggers'>; 
   const parent = sources.repliesTo(trigger)
   return parent === undefined ? undefined : store.triggers.get(parent)
 }
+/** Resolve explicit GitHub references without falling back to a same-number Thread in an unrelated repository. */
+export function findReferences({ store, sources }: Pick<LinkHost, 'store' | 'sources'>, value: string,
+  repository?: string, primary?: GithubRepositoryNames) {
+  const named = sources.find(value)
+  const slug = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(value)
+  // PR subpages and URLs at the end of a sentence still reference the conversation, not an API reply address.
+  const page = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/(\d+)(?=$|[/?#.,;!])/i.exec(value)
+  const match = slug ?? page
+  const location = githubLocation(value) ?? (match && { repository: match[1]!, number: Number(match[2]) })
+  const defaultRepo = repository ?? primary?.repository
+  if (!location && !defaultRepo) return named
+  const ref = location || (/^#?\d+$/.test(value) && { repository: defaultRepo!, number: Number(value.replace(/^#/, '')) })
+  if (!ref || !Number.isSafeInteger(ref.number) || ref.number < 1) return named
+  const exact = threadKey(githubThread(ref.number, ref))
+  const bare = threadKey(githubThread(ref.number))
+  const legacy = store.threads.get(bare)
+  const configured = store.settings().sources.github?.config.repository
+  const owner = (legacy && recordedRepository(legacy.meta)) ?? primary?.repository ?? (typeof configured === 'string' ? configured : undefined)
+  const matches = legacy?.meta.repository === null
+    ? primary && isPrimaryGithubThread(legacy.meta, primary) && matchesGithubRepository(ref.repository, primary)
+    : owner && (sameName(owner, ref.repository)
+      || (primary && matchesGithubRepository(owner, primary) && matchesGithubRepository(ref.repository, primary)))
+  return { terms: named.terms, threads: store.threads.get(exact) ? [exact] : matches ? [bare] : [] }
+}
 /** Finds tickets subscribed to threads referenced in `trigger.text` (such as `#12` or URLs) that are not already in `known`. */
 function referencedTickets(host: LinkHost, trigger: Trigger, known: readonly Ticket[]): Ticket[] {
-  const threads = (trigger.text.match(/#\d+|https?:\/\/[^\s)>\]]+/g) ?? []).flatMap(reference => host.sources.find(reference).threads)
+  const repository = trigger.source === 'github' ? recordedRepository(trigger.meta, trigger.url) : undefined
+  const primary = host.githubNames?.()
+  const threads = (trigger.text.match(/https?:\/\/[^\s)>\]]+|[\w.-]+\/[\w.-]+#\d+|#\d+/g) ?? [])
+    .flatMap(reference => findReferences(host, reference, repository, primary).threads)
   const ids = new Set(threads.flatMap(thread => host.store.threads.get(thread)?.subscriptions ?? []))
   for (const ticket of known) ids.delete(ticket.id)
   return [...ids].flatMap(id => host.store.tickets.get(id) ?? []).slice(0, 4)

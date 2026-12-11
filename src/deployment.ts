@@ -42,10 +42,8 @@ export function machineOf(config: DeploymentConfig): Machine {
   return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
 }
 
-export const GithubRepositorySchema = z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'owner/name')
-  .refine(value => !value.split('/').some(part => part === '.' || part === '..'), 'owner/name')
 export const GithubAccountsSchema = z.object({
-  repository: z.string().trim().pipe(z.union([GithubRepositorySchema, z.literal('')])).default(''),
+  repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
   cli: z.string().trim().default(''),
 })
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
@@ -54,6 +52,8 @@ export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { githu
 
 export interface Deployment extends Machine {
   repository: string
+  /** Configured or historical names that GitHub resolved to this canonical repository. */
+  repositoryAliases?: readonly string[]
   github: { cli: string; login: string; noreply: string }
   feishu?: FeishuBot
 }
@@ -104,7 +104,21 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
   const repository = access.name
   if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
-  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+  return { ...machine, repository, ...repository.toLowerCase() !== remote.toLowerCase() ? { repositoryAliases: [remote] } : {},
+    github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+}
+/** Recheck a bounded set of retained names after the operator changes the configured slug. A failed or foreign lookup grants nothing. */
+export async function verifyGithubAliases(deployment: Deployment, candidates: readonly string[], probe: Probe): Promise<Deployment> {
+  const known = new Set([deployment.repository, ...deployment.repositoryAliases ?? []].map(name => name.toLowerCase()))
+  const pending = [...new Set(candidates.map(name => name.toLowerCase()))]
+    .filter(name => !known.has(name) && /^[\w.-]+\/[\w.-]+$/.test(name) && name.split('/').every(part => part !== '.' && part !== '..')).slice(0, 8)
+  const aliases = await Promise.all(pending.map(async name => {
+    const result = await probe([deployment.github.cli, 'api', `repos/${name}`, '--jq', '{name: .full_name, push: .permissions.push}'])
+      .then(value => parsed(RepositoryAccess, value), () => undefined)
+    return result?.name.toLowerCase() === deployment.repository.toLowerCase() ? [name] : []
+  }))
+  const verified = [...deployment.repositoryAliases ?? [], ...aliases.flat()]
+  return verified.length ? { ...deployment, repositoryAliases: verified } : deployment
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })

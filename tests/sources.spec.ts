@@ -5,7 +5,7 @@ import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, fe
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
 import { runFeishu } from '../src/sources/feishu-loops.ts'
-import { commentTrigger, githubAddress, githubChannel, issueTrigger, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
+import { ciTrigger, commentTrigger, githubAddress, githubChannel, issueTrigger, primaryGithubScope, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
 import { apply as applyGithub, githubKind, pollFailure, pollRound } from '../src/sources/github.ts'
@@ -352,6 +352,25 @@ describe('github source', () => {
       expect(githubAddress(url, 'acme/widgets')).toBeUndefined()
     }
   })
+  it('keeps the primary keys stable and separates same-number issues, comments without URLs, and CI across repositories', () => {
+    const primary = primaryGithubScope('acme/widgets'), other = { repository: 'Acme/Gadgets' }
+    const original = issue(42, { body: '@agent-bot please look' })
+    const legacy = issueTrigger(original, 'agent-bot')
+    const first = issueTrigger(original, 'agent-bot', primary)
+    const second = issueTrigger({ ...original, html_url: 'https://github.com/acme/gadgets/issues/42' }, 'agent-bot', other)
+    expect(first).toEqual({ ...legacy, meta: { ...legacy.meta, repository: 'acme/widgets' } })
+    expect(second).toMatchObject({ threads: [{ source: 'github', id: 'acme/gadgets:42' }],
+      channel: { thread: 'github:acme/gadgets:42', address: { repository: 'Acme/Gadgets' } } })
+    expect(second.id).not.toBe(first.id)
+    expect(issueTrigger(original, 'agent-bot', { repository: 'acme/gadgets' }).id).toBe(second.id)
+    const comment = { id: 10, body: '@agent-bot', user: { login: 'alice' }, updated_at: '2026-09-01T00:00:00Z' }
+    const ref = { number: 42, isPr: true }
+    expect(commentTrigger(comment, ref, 'inline', 'agent-bot', primary).id).toBe(commentTrigger(comment, ref, 'inline', 'agent-bot').id)
+    expect(commentTrigger(comment, ref, 'inline', 'agent-bot', other).id).not.toBe(commentTrigger(comment, ref, 'inline', 'agent-bot', primary).id)
+    const pr = openPull(42)
+    expect(ciTrigger(pr, 3, 'failed', primary).id).toBe(ciTrigger(pr, 3, 'failed').id)
+    expect(ciTrigger(pr, 3, 'failed', other).id).not.toBe(ciTrigger(pr, 3, 'failed', primary).id)
+  })
   it('matches a branch to a ticket by its short name as the last path segment', () => {
     expect(ticketBranch({ execution: execution('fix-title-1a2b3c') }, 'agent/fix-title-1a2b3c')).toBe(true)
     expect(ticketBranch({ execution: execution('fix-title-1a2b3c') }, 'fix-title-1a2b3c')).toBe(true)
@@ -431,6 +450,47 @@ describe('github source', () => {
     expect(Date.parse(h.store.tickets.get('t1')!.ended!.at)).toBeGreaterThan(Date.parse('2026-09-03T00:00:00Z'))
     // Its notice has the id of the first one, so it goes out once.
     expect(pullEndNotices(h.store.tickets.get('t1')!, request.text, 'acme/widgets').map(notice => notice.id)).toEqual(notices.map(notice => notice.id))
+    h.store.close()
+  })
+  it('does not bind, close or poll a different repository’s same-number PR', async () => {
+    const h = host()
+    const foreign = 'acme/gadgets', foreignKey = 'github:acme/gadgets:42'
+    const other = { ...openTicket('other'), follows: [{ thread: foreignKey, own: true }] }
+    h.store.tickets.save(other)
+    h.store.threads.save({ key: foreignKey, ref: { source: 'github', id: 'acme/gadgets:42' }, subscriptions: [other.id],
+      createdAt: new Date().toISOString(), correlated: [], pending: [], meta: { repository: foreign, number: 42, isPr: true } })
+    const own = { ...openTicket('primary'), execution: execution('fix-primary') }
+    h.store.tickets.save(own)
+    const pr = agentsPull(42, 'agent/fix-primary')
+    const foreignPull = { ...pr, repository: foreign, html_url: `https://github.com/${foreign}/pull/42` }
+    expect(claimPull(h, own.id, foreignPull)).toMatch(/configured GitHub repository/)
+    expect(claimPull(h, own.id, pr)).toBeUndefined()
+    expect(h.store.threads.get('github:42')?.meta.repository).toBe('acme/widgets')
+    expect(pullOf(h.store.tickets.get(own.id)!)).toBe(42)
+    expect(pullOf(h.store.tickets.get(other.id)!)).toBeUndefined()
+    await observePull(h, { ...foreignPull, state: 'closed', merged: true, merged_at: '2026-09-02T00:00:00Z' })
+    expect(h.store.tickets.get(own.id)?.ended).toBeUndefined()
+    await observePull(h, endedPull(42, '2026-09-02T00:00:00Z'))
+    expect(h.store.tickets.get(own.id)?.ended?.outcome).toBe('merged')
+    expect(h.store.tickets.get(other.id)).toEqual(other)
+    const reads = github(h, { 'pulls/42': pr, 'issues/42': { ...issue(42), pull_request: { url: 'x' } }, 'issues/42/comments': [] })
+    await pollGithubThreads(h)
+    expect(h.store.threads.get(foreignKey)?.meta.pollError).toBeUndefined()
+    expect(reads.filter(path => path === 'pulls/42')).toHaveLength(1)
+    expect(h.store.get(KV.github.cursor(42))).toBeDefined()
+    h.store.close()
+  })
+  it.each([{ repository: 'acme/old-widgets' }, { repository: null, repositoryCandidates: ['acme/old-widgets', 'acme/widgets'] }])(
+    'keeps a primary PR binding on the same thread after a verified repository rename (%j)', async identity => {
+    const h = host({ deployment: testDeployment({ repositoryAliases: ['acme/old-widgets'] }) })
+    const oldKey = 'github:42'
+    h.store.threads.save({ key: oldKey, ref: { source: 'github', id: '42' }, subscriptions: ['tracked'], createdAt: '',
+      correlated: [], pending: [], meta: { ...identity, number: 42, isPr: true } })
+    h.store.tickets.save({ ...openTicket('tracked'), follows: [{ thread: oldKey, own: true }] })
+    const pr = endedPull(42, '2026-09-02T00:00:00Z')
+    await observePull(h, pr)
+    expect(h.store.tickets.get('tracked')?.ended?.outcome).toBe('merged')
+    expect(h.store.threads.get(oldKey)?.meta.repository).toBe('acme/widgets')
     h.store.close()
   })
   it('keeps a ticket working on its other open PR when one of its PRs merges', async () => {
@@ -843,10 +903,10 @@ describe('github source', () => {
     expect(h.receive.mock.calls[0]![0]).toEqual({ id, source: 'github', threads: [{ source: 'github', id: '12' }],
       actor: { source: 'github', id: 'alice' }, human: true, at: '2026-09-09T00:00:00Z',
       text: 'Login fails\n\n@agent-bot please fix the login', addressed: 'mention', channel: githubChannel(12, url), url,
-      meta: { number: 12, isPr: false, kind: 'issue' } })
+      meta: { number: 12, isPr: false, kind: 'issue', repository: 'acme/widgets' } })
     // An allowed sender's mention is an explicit request on that poll.
     expect(h.engine.candidate(id)?.strength).toBe('explicit')
-    expect(h.store.threads.get('github:12')!.meta).toMatchObject({ title: 'Login fails', label: '#12 Login fails' })
+    expect(h.store.threads.get('github:12')!.meta).toMatchObject({ repository: 'acme/widgets', title: 'Login fails', label: '#12 Login fails' })
     h.store.close()
   })
   it('takes in a comment on an earlier Issue from its notification, without the Issue body', async () => {
@@ -856,11 +916,23 @@ describe('github source', () => {
       html_url: `${url}#issuecomment-5`, created_at: '2026-09-09T00:00:00Z', updated_at: '2026-09-09T00:00:00Z' }
     const { reads } = notify(h, [issue(12, { created_at: '2026-08-01T00:00:00Z' })], { 12: [comment] })
     await pollRound(h)
-    const expected = commentTrigger(comment, { number: 12, isPr: false, url }, 'conversation', 'agent-bot')
+    const expected = commentTrigger(comment, { number: 12, isPr: false, url }, 'conversation', 'agent-bot', primaryGithubScope('acme/widgets'))
     expect(h.receive.mock.calls.map(([trigger]) => trigger)).toEqual([expected])
     // An Issue has only its conversation; the comments are read since the notification cursor.
     const since = encodeURIComponent('2026-09-08T00:00:00.000Z')
     expect(reads.filter(path => path.includes('/comments'))).toEqual([`issues/12/comments?per_page=100&since=${since}`])
+    h.store.close()
+  })
+  it('allows a historical subject URL but does not take a current notification from a reused repository name', async () => {
+    const h = host({ deployment: testDeployment({ repositoryAliases: ['acme/old-widgets'] }) })
+    h.store.set(KV.github.since, '2026-09-08T00:00:00.000Z')
+    const unrelated = { ...notification(42, 'pulls'), repository: { full_name: 'acme/old-widgets' },
+      subject: { url: 'https://api.github.com/repos/acme/old-widgets/pulls/42' } }
+    const current = { ...notification(42), subject: { url: 'https://api.github.com/repos/acme/old-widgets/issues/42' } }
+    const reads = github(h, { notifications: [current, unrelated], 'issues/42': issue(42, { body: '@agent-bot look' }) })
+    await pollRound(h)
+    expect(bare(reads)).not.toContain('pulls/42')
+    expect(h.receive.mock.calls[0]?.[0].meta).toMatchObject({ number: 42, repository: 'acme/widgets', isPr: false })
     h.store.close()
   })
   it('keeps one body Trigger for an Issue that a later poll reads again', async () => {
@@ -1023,7 +1095,7 @@ it('reports GitHub as failing only after the configured number of consecutive fa
   expect(pollFailure(1, 3, eof)).toBeUndefined()
   expect(pollFailure(2, 3, eof)).toBeUndefined()
   expect(pollFailure(3, 3, eof)).toEqual({ state: 'error', detail: '3 consecutive failed polls; last: Error: Get "https://api.github.com/x": EOF', code: 'pollFailures', values: { count: '3', error: 'Error: Get "https://api.github.com/x": EOF' } })
-  expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', mentionRepositories: [], pollSeconds: 60, failuresBeforeError: 3, observeIssues: false,
+  expect(githubKind.schema.parse({})).toEqual({ repository: '', cli: '', pollSeconds: 60, failuresBeforeError: 3, observeIssues: false,
     observePulls: false, observeComments: false, observeCi: false })
 })
 describe('feishu event consumer', () => {

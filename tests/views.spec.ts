@@ -9,7 +9,8 @@ import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
 import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
-import { threadDetail } from '../src/app/views/threads.ts'
+import { search, threadDetail } from '../src/app/views/threads.ts'
+import { findReferences } from '../src/app/links.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
 import { overview } from '../src/app/views/overview.ts'
 import { markdown, plain } from '../src/app/views/text.ts'
@@ -65,6 +66,26 @@ const live = (id: string) => store.tickets.save({ id, title: id, decisionId: 'd'
   origin: { triggerId: 'e0', triggerIds: ['e0'] }, assignments: [], inputs: [] })
 const message = (id: string, actor: { source: string; id: string }, human = true) => ({ id, source: actor.source,
   threads: [{ source: 'feishu', id: 'oc_1:om_root' }], actor, human, at, text: `message ${id}`, meta: {} })
+
+it('looks up two same-number GitHub threads without treating an unrelated URL as a primary reference', () => {
+  const host = views()
+  const primary = 'github:42', other = 'github:acme/gadgets:42'
+  for (const [key, repository] of [[primary, 'acme/widgets'], [other, 'acme/gadgets']] as const) {
+    store.threads.save({ key, ref: { source: 'github', id: key.slice('github:'.length) }, createdAt: at,
+      subscriptions: [], correlated: [], pending: [], meta: { repository, number: 42 } })
+  }
+  const lookup = (query: string) => search(host, query, new Map<string, string>()).threads.map(row => row.key)
+  expect(lookup('#42')).toEqual([primary])
+  expect(lookup('https://github.com/acme/widgets/issues/42?notification_referrer_id=7')).toEqual([primary])
+  expect(lookup('https://github.com/acme/widgets/pull/42/files')).toEqual([primary])
+  expect(lookup('https://github.com/acme/widgets/pull/42.')).toEqual([primary])
+  const renamed = { repository: 'acme/renamed', repositoryAliases: ['acme/widgets'] }
+  expect(findReferences(host, 'https://github.com/acme/renamed/pull/42', undefined, renamed).threads).toEqual([primary])
+  expect(lookup('https://github.com/acme/gadgets/pull/42#discussion_r7')).toEqual([other])
+  expect(lookup('acme/Gadgets#42')).toEqual([other])
+  expect(lookup('https://github.com/elsewhere/gadgets/pull/42')).toEqual([])
+  expect(findReferences(host, '#42', 'acme/gadgets').threads).toEqual([other])
+})
 
 it('names each sender as the Policy lists it, by its id where the id is readable, and as its kind names one it does not list', () => {
   const view = snapshot(views())

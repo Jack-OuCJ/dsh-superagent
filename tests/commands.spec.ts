@@ -113,6 +113,23 @@ describe('Channels', () => {
     const post = ['api', `repos/${REPOSITORY}/issues/8/comments`, '--method', 'POST', '-f', expect.stringContaining('Done')]
     expect(gh.mock.calls[1]![0]).toEqual(post)
   })
+  it('refuses a same-number reply addressed to a different repository instead of posting to the primary', async () => {
+    const value = commands(), run = vi.spyOn(value, 'run').mockResolvedValue('[]')
+    const external = 'someone/else'
+    for (const channel of [githubChannel(8, `https://github.com/${external}/pull/8#discussion_r7`),
+      githubChannel(8, undefined, { repository: external })]) {
+      expect(await send(value, { ...reply, channel })).toBe('gone')
+    }
+    expect(run).not.toHaveBeenCalled()
+  })
+  it('sends a queued reply to the original review thread after GitHub resolves a repository rename', async () => {
+    const value = new Commands(() => ({ ...deployment, repositoryAliases: ['acme/old-widgets'] }), {}, new AbortController().signal)
+    vi.spyOn(value, 'pages').mockResolvedValue([])
+    const gh = vi.spyOn(value, 'gh').mockResolvedValueOnce({ id: 7, in_reply_to_id: 3 }).mockResolvedValueOnce({})
+    const channel = githubChannel(8, 'https://github.com/acme/old-widgets/pull/8#discussion_r7')
+    expect(await send(value, { ...reply, channel })).toBe('sent')
+    expect(gh.mock.calls[1]![0]).toEqual(['api', `repos/${REPOSITORY}/pulls/8/comments/3/replies`, '--method', 'POST', '-f', expect.stringContaining('Done')])
+  })
   it('link each address to its page with its label', () => {
     const links = { repository: REPOSITORY, feishu: deployment.feishu! }
     expect(githubKind.channel!.link(githubChannel(8).address, links)).toEqual({ url: `https://github.com/${REPOSITORY}/issues/8`,
