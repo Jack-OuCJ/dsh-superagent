@@ -96,3 +96,16 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
 })
+
+it('validates both IDs and requires local management authorization before rebinding', async () => {
+  const seen: string[][] = []
+  const call = serve({ rebindMaster: (id: string, expected: string) => {
+    seen.push([id, expected]); return { masterId: id, previousMasterId: expected, changed: true }
+  } })
+  const body = { sessionId: 'target', expectedMasterId: 'old' }
+  expect(await call('PUT', 'main-session', body, { origin: 'http://other.invalid' })).toMatchObject({ status: 403 })
+  expect(await call('PUT', 'main-session', { ...body, sessionId: '../../other' })).toMatchObject({ status: 400 })
+  expect(await call('PUT', 'main-session', { sessionId: 'target' })).toMatchObject({ status: 400 })
+  expect(await call('PUT', 'main-session', body)).toEqual({ status: 200, body: { masterId: 'target', previousMasterId: 'old', changed: true } })
+  expect(seen).toEqual([['target', 'old']])
+})

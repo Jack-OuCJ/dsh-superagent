@@ -39,7 +39,7 @@ let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
 const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
 let directory: string
-let controller: { create: ReturnType<typeof vi.fn>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
+let controller: { create: ReturnType<typeof vi.fn<(request: { sessionId: string; agentPreset?: string }) => Promise<void>>>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
 type RegisteredTool = { name: string; output: { render: (args: unknown, result: unknown) => unknown }; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
 let tools: Map<string, Map<string, RegisteredTool>>
 type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
@@ -215,6 +215,24 @@ beforeEach(async () => {
   deliveries.mockClear()
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+
+it('restores an adopted main Session without applying the generated Session defaults', async () => {
+  const initial = runtime.masterId
+  await controller.create({ sessionId: 'personal', agentPreset: 'standard' })
+  await runtime.rebindMaster('personal', initial)
+  const createCount = controller.create.mock.calls.length
+  const renameCount = controller.rename.mock.calls.length
+  const modelCount = controller.selectModel.mock.calls.length
+  const restored = await restart()
+  await restored.ready
+  expect(restored.masterId).toBe('personal')
+  expect(agents.get('personal')).toBeDefined()
+  expect(tools.get('personal')!.has('orchestrator_route')).toBe(true)
+  expect(tools.get(initial)!.has('orchestrator_route')).toBe(false)
+  expect(controller.create).toHaveBeenCalledTimes(createCount)
+  expect(controller.rename).toHaveBeenCalledTimes(renameCount)
+  expect(controller.selectModel).toHaveBeenCalledTimes(modelCount)
+})
 
 it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
   const { trigger, ticket, sessionId } = await acceptedTicket()

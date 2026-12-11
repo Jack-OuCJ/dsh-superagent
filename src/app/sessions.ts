@@ -32,6 +32,7 @@ export interface SessionsHost {
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
   readonly health: HealthEntry
   readonly masterId: string
+  readonly masterAdopted: boolean
   readonly lifetime: AbortSignal
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
@@ -60,6 +61,7 @@ declare module '@deepseek-ai/cordis' {
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
+const ROUTER_TOOLS = ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
@@ -136,7 +138,8 @@ export class Sessions {
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const ticketId = ticketOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
-        const ours = sessionId === this.host.masterId ? ROUTER_PRESET : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
+        const ours = sessionId === this.host.masterId && !this.host.masterAdopted ? ROUTER_PRESET
+          : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET : undefined
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -172,6 +175,28 @@ export class Sessions {
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
+  /** Decorate a previously promoted Session on startup without changing its preset, model, permissions or title. */
+  async restoreMaster(): Promise<void> {
+    const result = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
+    if ('error' in result) {
+      this.ctx.logger.warn('Could not resume the adopted SuperAgent Session %s: %s', this.host.masterId, result.error.code)
+      return
+    }
+    await this.decorate(result.agent)
+  }
+  /** Prepare the new role before committing routing; dispose only the target on failure and only the former master on success. */
+  async adoptMaster(agent: Agent, previous: Agent | undefined, commit: () => void): Promise<void> {
+    if (this.bindings.has(agent)) throw new Error('Target already has a SuperAgent role')
+    try {
+      await this.decorate(agent, true)
+      if (!this.bindings.has(agent)) throw new Error('Target Session was disposed during setup')
+      commit()
+    } catch (error) {
+      this.release(agent)
+      throw error
+    }
+    if (previous) this.release(previous)
+  }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
@@ -195,10 +220,10 @@ export class Sessions {
     await this.host.effects.idle('notice')
     return this.host.effects.pending('notice', name) ? 'pending' : 'injected'
   }
-  /** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
+  /** Injects without waking the main Session; retain the durable notice on a missing target. */
   private async inject(name: string, value: Record<string, unknown>, summary: string): Promise<void> {
     const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
-    if ('error' in resolved) return
+    if ('error' in resolved) throw resolved.error
     // Deduplicate by notice name and payload hash so retries are idempotent while updated payloads still deliver.
     const text = JSON.stringify(value)
     await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime)
@@ -222,7 +247,7 @@ export class Sessions {
     return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
   }
   /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
-  private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
+  private registerTool(agent: Agent, binding: SessionBinding, master: boolean): RegisterTool {
     return (name, description, schema, execute) => {
       binding.disposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
@@ -230,7 +255,10 @@ export class Sessions {
           const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
           return image ? [text, { type: 'image' as const, attachment: image }] : [text]
         } },
-        execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
+        execute: (args, execution) => {
+          if (master && agent.id !== this.host.masterId) throw new Error('This Session is not the active SuperAgent main Session')
+          return execute(schema.parse(args), execution.signal)
+        } }))
     }
   }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
@@ -248,11 +276,10 @@ export class Sessions {
     const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
-  private async decorate(agent: Agent): Promise<void> {
+  private async decorate(agent: Agent, master = agent.id === this.host.masterId): Promise<void> {
     if (this.bindings.has(agent)) return
     if (delegationWorkerId(agent.id) !== undefined) return
     const host = this.host
-    const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
     if (!master && !ticket) { await this.limitSubagent(agent); return }
     const binding: SessionBinding = { disposers: [] }
@@ -277,11 +304,20 @@ export class Sessions {
     await skillScope
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
-    const register = this.registerTool(agent, binding)
-    for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+    const register = this.registerTool(agent, binding, master)
+    const tools = host.tools(agent, ticket)
+    for (const tool of tools) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+      // The operator may adopt a non-router preset. Limit inherited tools to known tools, and deny unrelated local tools too.
+      const parent = scopeParentOf(agent)
+      const allow = ROUTER_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+      const allowed = new Set([...allow, ...tools.map(tool => tool.name)])
+      binding.disposers.push(agent.ctx.tools.restrict({ allow }))
+      binding.disposers.push(agent.ctx.tools.guard(execution => {
+        if (agent.id !== host.masterId) return 'This Session is not the active SuperAgent main Session'
+        if (!allowed.has(execution.name)) return 'This tool is not available in the SuperAgent main Session'
+        return noWait(execution, () => this.routed(agent))
+      }))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
@@ -371,10 +407,12 @@ export class Sessions {
     const binding = this.bindings.get(agent)
     if (!binding) return
     this.bindings.delete(agent)
-    binding.skills?.dispose()
-    for (const dispose of binding.disposers.splice(0).reverse()) {
+    const disposers = binding.disposers.splice(0).reverse()
+    if (binding.skills) disposers.unshift(binding.skills.dispose)
+    for (const dispose of disposers) {
       try { dispose() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release what it registered for a Session: %s', String(error)) }
     }
+    if (!this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
   }
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
   dispose(): void { for (const agent of [...this.bindings.keys()]) this.release(agent) }
