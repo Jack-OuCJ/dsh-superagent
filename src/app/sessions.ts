@@ -4,7 +4,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { dirname } from 'node:path'
+import { basename, dirname } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
@@ -89,6 +90,27 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
   return undefined
 }
 
+const WORKER_TITLE_BUDGET = 24
+const WORKER_TITLE_BYTES = 80 // DSH's default cap; stay below it without splitting a grapheme.
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
+/** Derive a short Session label without changing the Ticket title. Prefer a nearby word or clause boundary when shortening. */
+function workerSessionTitle(title: string): string {
+  // Ignore controls before budgeting, but keep joiners and other parts of visible graphemes.
+  const text = stripVTControlCharacters(title).replace(/\s+/gu, ' ')
+    .replace(/[\p{Cc}\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F]/gu, '').trim()
+  let width = 0, bytes = 0, end = 0, boundary = 0
+  for (const { segment, index } of graphemes.segment(text)) {
+    if (width >= WORKER_TITLE_BUDGET / 2 && /^[ ,;:!?，。；：！？]$/.test(segment)) boundary = index
+    // Approximate sidebar width: ASCII costs one unit, other graphemes (including CJK) two.
+    width += /^\p{ASCII}$/u.test(segment) ? 1 : 2
+    bytes += Buffer.byteLength(segment, 'utf8')
+    if (width > WORKER_TITLE_BUDGET || bytes > WORKER_TITLE_BYTES) break
+    end = index + segment.length
+  }
+  return (end === text.length ? text : text.slice(0, boundary || end).trimEnd()) || 'Worker'
+}
+
 /**
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -156,26 +178,27 @@ export class Sessions {
       if (agent) await this.decorate(agent)
     }
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
+  /** Creates or resumes a role Session with its model, policy and permissions. Only a newly created Worker Session gets a generated title. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
-    const ctx = this.ctx
-    let result = await ctx.sessionController.resolveAgent(id as SessionId)
+    const ctx = this.ctx, sessionId = id as SessionId
+    let result = await ctx.sessionController.resolveAgent(sessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       // The registry applies the display title only when registering a new path.
       const workspace = role === 'worker'
-        ? await ctx.workspaceRegistry.create(cwd, `[Agent] ${title.trim().replace(/^(?:\[Agent\]\s*)+/, '')}`.trimEnd())
+        ? await ctx.workspaceRegistry.create(cwd, `[Agent] ${basename(cwd)}`)
         : await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+      await ctx.sessionController.create({ sessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
-      result = await ctx.sessionController.resolveAgent(id as SessionId)
+      if (role === 'worker') await ctx.sessionController.rename({ sessionId, title: workerSessionTitle(title) })
+      result = await ctx.sessionController.resolveAgent(sessionId)
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    if (role === 'orchestrator') await ctx.sessionController.rename({ sessionId, title })
     return result.agent
   }
   /** Decorate a previously promoted Session on startup without changing its preset, model, permissions or title. */

@@ -39,7 +39,7 @@ let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
 const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
 let directory: string
-let controller: { create: ReturnType<typeof vi.fn<(request: { sessionId: string; agentPreset?: string }) => Promise<void>>>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
+let controller: { create: ReturnType<typeof vi.fn<(request: { sessionId: string; agentPreset?: string }) => Promise<void>>>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn<(request: { sessionId: string; title: string }) => Promise<void>>>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
 type RegisteredTool = { name: string; output: { render: (args: unknown, result: unknown) => unknown }; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
 let tools: Map<string, Map<string, RegisteredTool>>
 type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
@@ -127,10 +127,10 @@ async function route(item: Record<string, unknown>): Promise<Record<string, unkn
   if (results[0]!.refused) throw new Error(String(results[0]!.refused))
   return results[0]!
 }
-async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
+async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), title = '修复回归') {
   await receive(trigger)
   expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
-  const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
+  const result = await route({ kind: 'accept', trigger_id: trigger.id, title,
     worktree_name: worktreeName, acknowledgement: '收到，修复回归。' })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
@@ -266,22 +266,39 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
 })
 
-it('uses the Ticket title only for a new Worker workspace and leaves the Session and Orchestrator titles alone', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  expect(createWorkspace).toHaveBeenCalledWith(ticket.execution!.directory, '[Agent] 修复回归')
-  expect(controller.rename).toHaveBeenCalledWith({ sessionId, title: '修复回归' })
+it('names a new Worker workspace after its directory and shortens the Session, not the Ticket', async () => {
+  const short = '工单分支名去掉末尾代号'
+  const title = `${short}，只保留原有英文标识`
+  const { ticket, sessionId } = await acceptedTicket(undefined, title)
+  const cwd = ticket.execution!.directory
+  expect(createWorkspace).toHaveBeenCalledWith(cwd, `[Agent] ${basename(cwd)}`)
+  expect(controller.rename).toHaveBeenCalledWith({ sessionId, title: short })
+  expect(ticketDetail(viewsOf(runtime), ticket.id)?.title).toBe(title)
+  expect(relays(sessionId)[0]?.title).toBe(title)
   expect(createWorkspace).toHaveBeenCalledWith(directory)
+  expect(controller.rename).toHaveBeenCalledWith({ sessionId: runtime.masterId, title: 'dsh-superagent orchestrator' })
 })
 
 it.each([
-  ['[Agent] [Agent] 修复回归', '[Agent] 修复回归'],
-  ['  [Agent]修复回归', '[Agent] 修复回归'],
-  ['[Agent]', '[Agent]'],
-])('uses a single prefix for the Ticket title %s', async (title, workspaceTitle) => {
-  const cwd = join(directory, 'prefixed-worker'), sessionId = 'prefixed-worker'
-  await runtime.sessions.ensure(sessionId, cwd, title, 'worker')
-  expect(createWorkspace).toHaveBeenCalledWith(cwd, workspaceTitle)
-  expect(controller.rename).toHaveBeenCalledWith({ sessionId, title })
+  ['修复回归', '修复回归'],
+  ['  Refresh  workspace naming details for every release  ', 'Refresh workspace naming'],
+  ['👩🏽‍💻'.repeat(13), '👩🏽‍💻'.repeat(5)],
+  ['\u200b'.repeat(13) + '修复回归', '修复回归'],
+  ['\u200b'.repeat(13), 'Worker'],
+])('derives a compact initial Worker Session title from %s', async (title, short) => {
+  const sessionId = 'worker-compact-title'
+  await runtime.sessions.ensure(sessionId, join(directory, sessionId), title, 'worker')
+  expect(controller.rename).toHaveBeenCalledWith({ sessionId, title: short })
+})
+
+it('does not rename a Workspace or an existing Worker Session on resume', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  await controller.rename({ sessionId, title: '手动命名的会话' })
+  const createCount = vi.mocked(createWorkspace).mock.calls.length
+  const renameCount = controller.rename.mock.calls.length
+  await runtime.sessions.ensure(sessionId, ticket.execution!.directory, ticket.title, 'worker')
+  expect(createWorkspace).toHaveBeenCalledTimes(createCount)
+  expect(controller.rename).toHaveBeenCalledTimes(renameCount)
 })
 
 it.each(['existing-worker', '手动改名的工作区'])('preserves an existing workspace title (%s) when creating a Worker Session', async title => {
