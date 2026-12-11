@@ -39,8 +39,8 @@ export const KV = {
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
-  /** Runtime: the main Session's ID. */
-  runtime: { masterId: record<string>('master-id') },
+  /** Runtime: main Session identity and the qualified namespace of each verified additional GitHub repository. */
+  runtime: { masterId: record<string>('master-id'), githubNamespaces: record<Record<string, { key: string; repositoryId?: number }>>('github-namespaces') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
@@ -54,8 +54,6 @@ export const KV = {
    * counts reported CI changes so each produces a distinct Trigger ID).
    */
   github: githubKeys(),
-  /** Qualified namespace originally used by each additional GitHub repository, retained across a verified rename. */
-  githubNamespaces: record<Record<string, { key: string; repositoryId?: number }>>('github-namespaces'),
   githubRepository: (repository: string) => githubKeys(repository),
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID

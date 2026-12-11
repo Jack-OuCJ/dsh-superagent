@@ -101,13 +101,13 @@ export class Runtime extends Service implements SourceHost {
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart,
         githubNames: () => [...store.settingsHistory(8).map(version => version?.settings?.sources?.github?.config?.repository),
-          ...Object.keys(store.get(KV.githubNamespaces) ?? {}),
+          ...Object.keys(store.get(KV.runtime.githubNamespaces) ?? {}),
           ...store.read.subscribedThreads('github').flatMap(({ meta }) => [meta.repository,
             ...(Array.isArray(meta.repositoryCandidates) ? meta.repositoryCandidates as unknown[] : [])])]
           .filter((name): name is string => typeof name === 'string'),
         githubNamespaces: deployment => {
           if (!deployment.repositories?.length) return deployment
-          const previous = store.get(KV.githubNamespaces) ?? {}, next = { ...previous }
+          const previous = store.get(KV.runtime.githubNamespaces) ?? {}, next = { ...previous }
           const unavailableRepositories = [...deployment.unavailableRepositories ?? []]
           const repositories = deployment.repositories.flatMap(target => {
             const canonical = target.repository.toLowerCase()
@@ -124,7 +124,7 @@ export class Runtime extends Service implements SourceHost {
             next[canonical] = { key, ...(target.repositoryId === undefined ? {} : { repositoryId: target.repositoryId }) }
             return [key === canonical ? target : { ...target, keyRepository: key }]
           })
-          store.set(KV.githubNamespaces, next)
+          store.set(KV.runtime.githubNamespaces, next)
           return { ...deployment, repositories, unavailableRepositories }
         } })
       const deployed = () => setup.configured()

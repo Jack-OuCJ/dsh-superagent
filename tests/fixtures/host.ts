@@ -258,13 +258,13 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
     jobs: jobs.service, subagents: subagents.service }
   let ctx: Context, runtime: Runtime
-  async function openRuntime() {
+  function openRuntime() {
     ctx = new Context()
     for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-    runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
-    await runtime.ready
-    runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
-    return runtime
+    return runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
+  }
+  function registerSources(current: Runtime) {
+    current.sources.register(feishuKind); current.sources.register(githubKind)
   }
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const seeded = new Store(join(directory, 'orchestrator.sqlite'))
@@ -272,7 +272,9 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
   seed?.(seeded)
   seeded.close()
-  const initial = await openRuntime()
+  const initial = openRuntime()
+  await initial.ready
+  registerSources(initial)
   const settings = initial.store.settings()
   initial.store.saveSettings({ ...settings, eval: { ...settings.eval, mode: 'auto' },
     policy: { ...settings.policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } },
@@ -314,7 +316,9 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
     await runtime.stop()
     agents.clear(); tools.clear(); steps.clear(); claims.clear()
     deliveries.mockClear()
-    await openRuntime()
+    const reopened = openRuntime()
+    await reopened.ready
+    registerSources(reopened)
   }
   async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
   /** The Session's model takes its next step, which takes the messages steered in since its last. */
