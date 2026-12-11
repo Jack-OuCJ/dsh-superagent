@@ -1,16 +1,16 @@
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
-import { mandateInstructions } from '../src/executor/dsh.ts'
+import { mandateInstructions, ticketDateSegment } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
@@ -249,8 +249,9 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   expect(ticket).toMatchObject({ title: '修复回归', mandate: { strength: 'explicit', basis: expect.objectContaining({ via: 'addressed', source: 'feishu', sender: 'Alice', addressed: 'mention', scope: expect.objectContaining({ chatId: CHAT }) }) },
     execution: expect.objectContaining({ name: expect.stringMatching(/^fix-regression-/), branch: 'agent/fix-regression' }), origin: expect.objectContaining({ triggerId: trigger.id }) })
   expect(ticket).not.toHaveProperty('ended')
-  // The ticket's execution environment is fixed at accept time: its directory under the execution root, and the Sources' values from its Trigger.
-  expect(ticket.execution!.directory).toBe(join(directory, 'work', ticket.execution!.name))
+  // The ticket's execution environment is fixed at accept time: its dated directory under the execution root, and the Sources' values from its Trigger.
+  expect(ticket.execution!.directory).toBe(join(directory, 'work', ticketDateSegment(ticket.createdAt), ticket.execution!.name))
+  expect(ticket.execution!.root).toBe(join(directory, 'work'))
   expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_TICKET: ticket.id, DSH_SUPERAGENT_BRANCH: 'agent/fix-regression', DSH_SUPERAGENT_FEISHU_CHAT: CHAT, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_GITHUB_ACCOUNT: 'agent-bot', DSH_SUPERAGENT_GITHUB_NUMBER: '' })
   expect(ticket.assignments).toEqual([expect.objectContaining({ state: 'running', startedAt: expect.any(String) })])
   expect(sessionId).toBe(`worker-${ticket.id}`)
@@ -1177,6 +1178,54 @@ it('runs the prepare command once for a new ticket, under the execution root wit
   await runtime.idle()
   expect(runtime.store.tickets.get(failed.ticket.id)!.assignments.at(-1)).toMatchObject({ report: expect.objectContaining({ state: 'failed', summary: expect.stringContaining('The prepare command failed: fatal: no such clone') }) })
   expect(waitsForPerson(runtime.store.tickets.get(failed.ticket.id)!)).toBe(true)
+  // The failed ticket's workspace was not left behind, while the shared dated parent stays because the first ticket lives there.
+  expect(existsSync(failed.ticket.execution!.directory)).toBe(false)
+  expect(existsSync(dirname(failed.ticket.execution!.directory))).toBe(true)
+})
+
+it('keeps a queued ticket\'s recorded execution root when settings change, and falls back to dirname(directory) for legacy flat tickets', async () => {
+  const runs = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> }).filter(spec => spec.argv[0] === 'sh')
+  const firstRoot = join(directory, 'work-a')
+  const secondRoot = join(directory, 'work-b')
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: firstRoot, prepare: 'echo ok' } })
+  const trigger = feishu('11', '@bot 排队测试')
+  await receive(trigger)
+  await runtime.settings.pause(true, 'panel')
+  subprocess.spawn.mockClear()
+  const accepted = await route({ kind: 'accept', trigger_id: trigger.id, title: '排队测试', worktree_name: 'queued-root', acknowledgement: '收到' }) as { ticket: { ticket_id: string } }
+  const queued = runtime.store.tickets.get(accepted.ticket.ticket_id)!
+  expect(queued.execution!.root).toBe(firstRoot)
+  expect(queued.execution!.directory).toBe(join(firstRoot, ticketDateSegment(queued.createdAt), queued.execution!.name))
+  expect(runs()).toHaveLength(0)
+  // Changing executor.directory while the ticket is queued does not move its prepare cwd or workspace directory.
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: secondRoot, prepare: 'echo ok' } })
+  await runtime.settings.pause(false, 'panel')
+  await runtime.idle()
+  expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'echo ok'], cwd: firstRoot,
+    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: queued.execution!.directory }) })])
+  expect(existsSync(dirname(queued.execution!.directory))).toBe(true)
+  // A legacy flat ticket without execution.root runs prepare in dirname(directory) without rewriting its path.
+  const legacyDir = join(directory, 'legacy-root', 'old-ticket-1234567890ab')
+  await runTool(`worker-${queued.id}`, 'orchestrator_report', { state: 'failed', summary: 'retry legacy' })
+  const stored = runtime.store.tickets.get(queued.id)!
+  const { root: _omitted, ...legacyExecution } = stored.execution!
+  runtime.store.tickets.save({ ...stored, execution: { ...legacyExecution, directory: legacyDir } })
+  subprocess.spawn.mockClear()
+  await runtime.engine.retryTicket(queued.id)
+  await runtime.idle()
+  expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'echo ok'], cwd: dirname(legacyDir),
+    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: legacyDir }) })])
+})
+
+it('removes an empty dated parent directory when the only ticket in that date fails prepare', async () => {
+  const isolatedRoot = join(directory, 'isolated-work')
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: isolatedRoot, prepare: 'exit 7' } })
+  answers['sh -c exit 7'] = new Error('prepare boom')
+  const { ticket } = await acceptedTicket(feishu('12', '@bot 清理空日期目录'))
+  await runtime.idle()
+  expect(existsSync(ticket.execution!.directory)).toBe(false)
+  expect(existsSync(dirname(ticket.execution!.directory))).toBe(false)
+  expect(existsSync(isolatedRoot)).toBe(true)
 })
 
 it('counts a ticket whose directory the host prepared before prepare commands existed as prepared', async () => {

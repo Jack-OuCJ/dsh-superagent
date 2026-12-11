@@ -57,6 +57,15 @@ export function transient(error: unknown): boolean {
 }
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (short: string, id: string): string => `${short}-${id.slice(0, 12)}`
+/** Formats a ticket creation timestamp as local `YYYYMMDD` for the dated workspace subdirectory; falls back to today when unparseable. */
+export function ticketDateSegment(timestamp: string): string {
+  const parsed = Date.parse(timestamp)
+  const date = Number.isFinite(parsed) ? new Date(parsed) : new Date()
+  const year = String(date.getFullYear()).padStart(4, '0')
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}${month}${day}`
+}
 /** Host dependencies used by `DshExecutor`. */
 export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
@@ -130,7 +139,9 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()
-  return { name, directory: join(executionRoot(settings, stateDir), name), assignment, branch,
+  const root = executionRoot(settings, stateDir)
+  const directory = join(root, ticketDateSegment(ticket.createdAt), name)
+  return { name, directory, root, assignment, branch,
     ...outcome.repository ? { repository: outcome.repository } : {} }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
@@ -264,22 +275,28 @@ export class DshExecutor implements Executor {
     return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir, others) }
   }
   /**
-   * Runs the configured `executor.prepare` command for a new ticket workspace in its parent directory with the ticket's
-   * execution environment variables, then verifies the directory as the worker sees it.
-   * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty directory it left is removed, a non-empty one kept.
+   * Runs the configured `executor.prepare` command for a new ticket workspace in the ticket's execution root (falling back
+   * to the workspace's parent directory for legacy tickets without `execution.root`) with the ticket's execution environment
+   * variables, ensuring the dated parent directory exists first, then verifies the directory as the worker sees it.
+   * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty directory (and newly created
+   * empty date directory) it left is removed, a non-empty one kept.
    * @throws PrepareFailed with the command's output when the prepare command fails.
    */
   private async prepareDirectory(ticket: Ticket): Promise<void> {
     const directory = ticket.execution?.directory ?? ''
-    await mkdir(dirname(directory), { recursive: true })
+    const parent = dirname(directory)
+    const root = ticket.execution?.root || parent
+    if (root !== parent) await mkdir(root, { recursive: true })
+    await mkdir(parent, { recursive: true })
     const command = this.host.store.settings().executor.prepare.trim()
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
+    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], root, signal, env)
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
         await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
+        if (parent !== root) await rmdir(parent).catch(() => { /* Keep the dated parent when other workspaces exist in it. */ })
         throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
       })
     await mkdir(directory, { recursive: true })
