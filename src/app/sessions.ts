@@ -141,7 +141,7 @@ export class Sessions {
     if ('error' in result && result.error.code === 'session/not-found') {
       // The registry applies the display title only when registering a new path.
       const workspace = role === 'worker'
-        ? await ctx.workspaceRegistry.create(cwd, `[Agent] ${title.replace(/^(?:\[Agent\](?:\s+|$))+/, '')}`.trimEnd())
+        ? await ctx.workspaceRegistry.create(cwd, `[Agent] ${title.trim().replace(/^(?:\[Agent\]\s*)+/, '')}`.trimEnd())
         : await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,

@@ -255,10 +255,15 @@ it('uses the Ticket title only for a new Worker workspace and leaves the Session
   expect(createWorkspace).toHaveBeenCalledWith(directory)
 })
 
-it('uses a single prefix when the Ticket title already starts with [Agent]', async () => {
-  const cwd = join(directory, 'prefixed-worker')
-  await runtime.sessions.ensure('prefixed-worker', cwd, '[Agent] [Agent] 修复回归', 'worker')
-  expect(createWorkspace).toHaveBeenCalledWith(cwd, '[Agent] 修复回归')
+it.each([
+  ['[Agent] [Agent] 修复回归', '[Agent] 修复回归'],
+  ['  [Agent]修复回归', '[Agent] 修复回归'],
+  ['[Agent]', '[Agent]'],
+])('uses a single prefix for the Ticket title %s', async (title, workspaceTitle) => {
+  const cwd = join(directory, 'prefixed-worker'), sessionId = 'prefixed-worker'
+  await runtime.sessions.ensure(sessionId, cwd, title, 'worker')
+  expect(createWorkspace).toHaveBeenCalledWith(cwd, workspaceTitle)
+  expect(controller.rename).toHaveBeenCalledWith({ sessionId, title })
 })
 
 it.each(['existing-worker', '手动改名的工作区'])('preserves an existing workspace title (%s) when creating a Worker Session', async title => {
