@@ -104,8 +104,9 @@ export class WorkerDelegation {
     if (errors.length) throw new AggregateError(errors, 'Stopping Worker delegation trees failed')
   }
 
-  private delegateTool(worker: Agent, native: ToolDefinition): ToolDefinition {
-    return { ...native, execute: async (args, execution) => {
+  private delegateTool(worker: Agent, native: ToolDefinition): ToolDefinition & { origin: ToolDefinition } {
+    // Preserve the native declaration's identity for host guidance, including role discovery.
+    return { ...native, origin: native, execute: async (args, execution) => {
       const run = await this.acquire(worker, execution.signal)
       const caller = AbortSignal.any([execution.signal, run.signal.signal, this.lifetime])
       const handle = await until(run.handle, caller)
@@ -114,6 +115,11 @@ export class WorkerDelegation {
       caller.throwIfAborted()
       if (native.name === 'subagent') await this.syncParent(worker, agent, caller)
       caller.throwIfAborted()
+      // A preset or provider can be withdrawn while the delegation root is starting. The
+      // pipeline rechecks our proxy; also require its original definition to remain available.
+      if (worker.ctx.tools.get(native.name, scopeParentOf(worker)) !== native) {
+        throw new Error(`Worker delegation tool ${native.name} changed; reload the Worker Session`)
+      }
       return native.execute(args, { ...execution, agent, signal: caller })
     } }
   }
@@ -148,7 +154,10 @@ export class WorkerDelegation {
     const persisted = await this.ctx.sessionPersistence.stat(id, { signal })
     signal.throwIfAborted()
     if (persisted && persisted.header.parentSession !== worker.id) throw new Error('Delegation Session belongs to a different Worker')
-    const agentOptions = { ...worker.options, ...modelOf(worker)?.current() }
+    // The Worker's creation options can still point at the profile default. Do not carry
+    // its reasoning effort into a role model that uses the adapter default.
+    const selection = modelOf(worker)?.current()
+    const agentOptions = selection ? { ...worker.options, ...selection, reasoningEffort: selection.reasoningEffort } : worker.options
     const options = { sessionId: id, agentOptions, signal,
       meta: { ...(worker.session.header.cwd ? { cwd: worker.session.header.cwd } : {}), origin: 'side', parentSession: worker.id } }
     const handle = persisted

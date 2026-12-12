@@ -50,6 +50,7 @@ import { isMasterCommand, MASTER_EFFECTS, MasterRebindError, type MasterRebindRe
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
+import { modelCatalog } from './host-reads.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 
@@ -320,7 +321,7 @@ export class Runtime extends Service implements SourceHost {
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       context: kind => runtime.context(kind),
       dispatchToken: () => dispatchToken(runtime.machine.stateDir),
-      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => modelCatalog(this.ctx) }
   }
   /** The exact owner-authored command is host control, not an instruction passed to a model. */
   private installMasterCommand(): void {

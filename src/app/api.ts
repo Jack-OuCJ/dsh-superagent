@@ -1,5 +1,4 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { MasterRebindResult } from './master-command.ts'
@@ -17,6 +16,18 @@ export type ThreadFilter = typeof THREAD_FILTERS[number]
 interface Paged { offset?: number; limit?: number }
 /** Whether a context update was already injected into the main Session or is still pending delivery. */
 type Delivery = 'injected' | 'pending'
+
+/** Stable subset shared by the legacy Session and current Settings controller packages. */
+interface CatalogItem { readonly id: string; readonly name: string; readonly description?: string }
+interface CatalogModel extends CatalogItem {
+  readonly reasoning?: { readonly efforts: readonly CatalogItem[]; readonly defaultEffort?: string }
+}
+export interface ModelCatalog {
+  readonly default: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }
+  readonly routableProviders: readonly string[]
+  readonly groups: readonly (CatalogItem & { readonly models: readonly CatalogModel[] })[]
+  readonly failures: readonly (CatalogItem & { readonly message: string })[]
+}
 
 export interface Api {
   'GET state': { response: StateView }

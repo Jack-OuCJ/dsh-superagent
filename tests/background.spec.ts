@@ -84,12 +84,16 @@ it('closes the delegation tree before reusing its Session and keeps the Worker j
   const workerId = 'worker-t1', rootId = delegationSessionId(workerId)
   const agents = new Map<string, Agent>()
   const native = { name: 'subagent', execute: vi.fn(async (_args: unknown, exec: { agent: Agent }) => exec.agent) }
-  let execute = native.execute
-  const worker = { id: workerId, status: 'idle', session: { header: { cwd: '/workspace' } }, options: {},
-    ctx: { get: () => undefined, tools: { get: (name: string) => name === 'subagent' ? native : undefined,
-      register: (tool: typeof native) => { execute = tool.execute; return () => {} } } } } as unknown as Agent
+  let visible = true
+  let proxy!: typeof native & { origin: typeof native }
+  const worker = { id: workerId, status: 'idle', session: { header: { cwd: '/workspace' } }, options: { reasoningEffort: 'high' },
+    model: { current: () => ({ provider: 'role', model: 'worker' }) },
+    ctx: { get: () => undefined, tools: { get: (name: string) => visible && name === 'subagent' ? native : undefined,
+      register: (tool: typeof proxy) => { proxy = tool; return () => {} } } } } as unknown as Agent
   agents.set(workerId, worker)
-  const create = async () => {
+  const create = async ({ agentOptions }: { agentOptions: { reasoningEffort?: string } }) => {
+    expect(agentOptions).toMatchObject({ provider: 'role', model: 'worker' })
+    expect(agentOptions.reasoningEffort).toBeUndefined()
     const agent = { id: rootId, ctx: { on: () => {}, get: () => undefined }, session: {}, runMaintenance: async () => {} } as unknown as Agent
     agents.set(rootId, agent)
     return { agent, dispose: async () => { agents.delete(rootId) } }
@@ -106,8 +110,12 @@ it('closes the delegation tree before reusing its Session and keeps the Worker j
   const delegation = new WorkerDelegation(ctx, lifetime, () => true)
   delegation.install(worker)
   const shell = jobs.run(workerId, 'review service')
-  const run = () => execute({}, { agent: worker, signal: lifetime } as never)
+  const args = { role: 'reviewer', cwd: '/workspace/project', prompt: 'review' }
+  const run = () => proxy.execute(args, { agent: worker, signal: lifetime } as never)
+  expect(proxy.origin).toBe(native)
   const original = await run()
+  expect(native.execute.mock.calls[0]![0]).toBe(args)
+  expect(original.id).toBe(rootId)
   const handoff = stopSubagents(ctx, worker, true, delegation)
   const next = run()
   await Promise.resolve()
@@ -118,6 +126,9 @@ it('closes the delegation tree before reusing its Session and keeps the Worker j
   expect(await next).not.toBe(original)
   expect(resume).toHaveBeenCalledWith(expect.objectContaining({ resumeSessionId: rootId }))
   expect(agents.get(workerId)).toBe(worker)
+  visible = false
+  await expect(run()).rejects.toThrow('delegation tool subagent changed')
+  expect(native.execute).toHaveBeenCalledTimes(2)
   await delegation.shutdown()
 })
 

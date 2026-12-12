@@ -10,7 +10,7 @@ function fixture(history: UserMessage[] = []) {
   const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[] }
   const steer = vi.fn((message: UserMessage) => { inbox.nextStep.push(message) })
   const followup = vi.fn((message: UserMessage) => { inbox.nextTurn.push(message) })
-  const injected = vi.fn((_message: UserMessage) => {})
+  const injected = vi.fn((message: UserMessage) => { inbox.nextStep.push(message) })
   // Only the delivery-facing Agent methods participate in this fixture.
   const agent = { id: SessionId('delivery-test'), session: {}, inbox, steer, followup, inject: injected } as unknown as Agent
   const event = (message: UserMessage): SessionEvent => ({ type: 'user/message', seq: SessionSeq(0), time: 0, surfaceOp: 'append', data: message })
@@ -30,7 +30,7 @@ function fixture(history: UserMessage[] = []) {
     inbox.nextStep.splice(0); inbox.nextTurn.splice(0)
     ctx.emit('session/event', agent.session, event(message))
   }
-  return { agent, agents, inbox, steer, followup, injected, open, read, close, flush, send, inject, holds, consume, signal }
+  return { ctx, agent, agents, inbox, steer, followup, injected, open, read, close, flush, send, inject, holds, consume, signal }
 }
 
 it.each(['queue', 'steer'] as const)('delivers %s as an orchestrator relay, deduplicating pending and consumed messages', async mode => {
@@ -132,6 +132,32 @@ it('injects a notice once, as dsh-superagent\'s notice with its summary, without
   expect(f.injected).toHaveBeenCalledOnce()
   expect(f.injected.mock.calls[0]![0]).toMatchObject({ role: 'user', source: { kind: 'dsh-superagent', form: 'notice', summary: 'Settings saved' } })
   expect([f.steer, f.followup].map(spy => spy.mock.calls.length)).toEqual([0, 0])
+})
+
+it('deduplicates a claimed notice but permits retry if rejected before user/message', async () => {
+  const f = fixture()
+  await f.inject('notice', 'Updated')
+  const message = f.inbox.nextStep.shift()!
+  f.ctx.emit('agent/inbox/claimed', { agent: f.agent, message, turn: 1 })
+  await f.inject('notice', 'Updated')
+  expect(f.injected).toHaveBeenCalledOnce()
+  f.ctx.emit('session/event', f.agent.session, { type: 'turn/end', seq: SessionSeq(1), time: 0, data: { turn: 1, reason: { kind: 'blocked' } } })
+  expect(await f.holds('notice')).toBe(false)
+  await f.inject('notice', 'Updated')
+  expect(f.injected).toHaveBeenCalledTimes(2)
+  f.consume(message)
+  await f.inject('notice', 'Updated')
+  expect(f.injected).toHaveBeenCalledTimes(2)
+})
+
+it('recognizes a pending passive notice on resume without waking the driver', async () => {
+  const f = fixture(), resumed = fixture()
+  await f.inject('notice', 'Updated')
+  resumed.inbox.nextStep.push(f.inbox.nextStep[0]!)
+  await resumed.inject('notice', 'Updated')
+  expect(resumed.injected).not.toHaveBeenCalled()
+  expect(resumed.steer).not.toHaveBeenCalled()
+  expect(resumed.followup).not.toHaveBeenCalled()
 })
 
 it('tells whether the Session holds a message: one waiting in its inbox, one it took, and one in its stored history', async () => {

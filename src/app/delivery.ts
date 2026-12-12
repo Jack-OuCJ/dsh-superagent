@@ -14,7 +14,7 @@ declare module '@deepseek-ai/dsh-llm' {
 /**
  * How a message reaches a Session: `queue` for its next turn and `steer` into the current one, both as relays; `wake`, a
  * notice labelled with it for the next turn, which starts one while the Session is idle; `inject`, a notice labelled with it
- * put into history without waking the Session.
+ * queued for its next step without waking the Session.
  */
 export type DeliveryMode = 'queue' | 'steer' | { wake: string } | { inject: string }
 type Seen = { ids: Set<string>; loaded?: Promise<void> }
@@ -36,8 +36,19 @@ function deliveryId(message: UserMessage): string | undefined {
  */
 export class AgentDelivery {
   private readonly seen = new WeakMap<Session, Seen>()
+  private readonly claimed = new WeakMap<Session, Set<string>>()
   constructor(private readonly ctx: Context) {
+    // A claim removes an item before asynchronous pre-step and request preparation. A rejected
+    // step may never log it; suppress retries only until the step/turn settles, not forever.
+    ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+      const id = deliveryId(message)
+      if (!id) return
+      const claims = this.claimed.get(agent.session) ?? new Set<string>()
+      claims.add(id)
+      this.claimed.set(agent.session, claims)
+    })
     ctx.on('session/event', (session, event) => {
+      if (event.type === 'step/end' || event.type === 'turn/end') this.claimed.delete(session)
       if (event.type !== 'user/message') return
       const id = deliveryId(event.data)
       if (id) this.seen.get(session)?.ids.add(id)
@@ -64,12 +75,15 @@ export class AgentDelivery {
     await state.loaded
     return state
   }
+  private pending(agent: Agent, id: string): boolean {
+    return this.claimed.get(agent.session)?.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
+  }
   async holds(agent: Agent, requestId: string): Promise<boolean> {
     const id = messageId(requestId)
-    return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
+    return (await this.history(agent)).ids.has(id) || this.pending(agent, id)
   }
   /**
-   * Delivers once to the selected inbox, as a notice labelled `wake` for the next turn, or injects into history without
+   * Delivers once to the selected inbox, as a notice labelled `wake` for the next turn, or queues for the next step without
    * waking the agent, and flushes Session persistence before acknowledging the producer.
    */
   async send(agent: Agent, requestId: string, text: string, mode: DeliveryMode, signal: AbortSignal, authorize?: () => void,
@@ -80,12 +94,11 @@ export class AgentDelivery {
     if (this.ctx.agents.get(agent.id) !== agent) throw new Error('Delivery target was disposed')
     authorize?.()
     const id = messageId(requestId)
-    const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
-    if (!seen.ids.has(id) && !pending) {
+    if (!seen.ids.has(id) && !this.pending(agent, id)) {
       const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: 'inject' in mode ? mode.inject : mode.wake }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
       const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }], source })
-      if (typeof mode === 'object' && 'inject' in mode) { agent.inject(message); seen.ids.add(id) }
+      if (typeof mode === 'object' && 'inject' in mode) agent.inject(message)
       else if (mode === 'steer') agent.steer(message)
       else agent.followup(message)
     }

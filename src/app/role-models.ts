@@ -14,9 +14,20 @@ export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<
 /** Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact. */
 export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null): Promise<void> {
   if (!model) return
-  if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
+  const initialized = () => agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')
+  if (initialized()) return
   const selected = await resolveRoleModel(ctx, model)
-  // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
+  // Discovery can race another initialization or a manual selection.
+  if (initialized()) return
+  const route = (agent as Agent & { model?: { select(selection: ModelSelection): void } }).model
+  if (route) {
+    // Only the Session's own selector records a choice without changing the profile default.
+    // The loop captures it before assembly; changing it in agent/request now rejects the step.
+    route.select(model.reasoningEffort ? selected : { provider: selected.provider, model: selected.model })
+    await ctx.sessionPersistence.flush()
+    return
+  }
+  // Legacy drivers have no Agent.model and need the initial request hook.
   agent.session.append('model/selection', selected)
   let initial = true
   let assembled: ModelSelection | undefined

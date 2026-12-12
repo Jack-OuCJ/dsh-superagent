@@ -21,6 +21,32 @@ async function fixture() {
   const record = (selection: ModelSelection) => { const event = session.append('request/header', { header: { config: selection }, reason: 'initial' }); ctx.emit('session/event', session, event) }
   return { ctx, agent, host, resolve, flush, request, record }
 }
+it.each([undefined, 'low'])('selects the role before preparation on current drivers, effort=%s', async reasoningEffort => {
+  const { ctx, agent, resolve, flush } = await fixture()
+  const select = vi.fn((value: ModelSelection) => { agent.session.append('model/selection', value) })
+  Object.assign(agent, { model: { select } })
+  const role = { provider: 'worker', model: 'one', ...reasoningEffort ? { reasoningEffort } : {} }
+  resolve.mockResolvedValueOnce({ ...role, reasoningEffort: reasoningEffort ?? 'adapter-default' })
+  const listen = vi.spyOn(ctx, 'on')
+  await initializeRoleModel(ctx, agent, role)
+  await initializeRoleModel(ctx, agent, { provider: 'other', model: 'another' })
+  expect(select).toHaveBeenCalledExactlyOnceWith(role)
+  expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(1)
+  expect(listen.mock.calls.map(([name]) => name)).not.toContain('agent/request')
+  expect(flush).toHaveBeenCalledOnce()
+})
+it('does not replace a selection made while the role provider resolves', async () => {
+  const { ctx, agent, resolve, flush } = await fixture()
+  const select = vi.fn()
+  Object.assign(agent, { model: { select } })
+  resolve.mockImplementationOnce(async value => {
+    agent.session.append('model/selection', { provider: 'manual', model: 'keep' })
+    return value
+  })
+  await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'one' })
+  expect(select).not.toHaveBeenCalled()
+  expect(flush).not.toHaveBeenCalled()
+})
 it('keeps prompt variables and initial routing on the role model without saving the host default', async () => {
   const { ctx, agent, request, record, flush } = await fixture()
   await initializeRoleModel(ctx, agent, { provider: 'worker-provider', model: 'worker-model' })
