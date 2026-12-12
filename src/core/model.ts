@@ -322,7 +322,11 @@ export interface Follow { thread: string; own: boolean; closed?: { at: string; o
  * chose it on accepting the ticket or its worker reported it; without one, such a ticket uses the primary repository. A ticket
  * from GitHub always works in its origin's repository.
  */
-export interface Execution { name: string; directory: string; root?: string; assignment: string; branch?: string; repository?: string }
+export interface Execution {
+  name: string; directory: string; root?: string; assignment: string; branch?: string; repository?: string
+  /** Initial Worker Session title supplied on acceptance; absent on older Tickets. */
+  sessionTitle?: string
+}
 /** The git branch a ticket's work goes on: the recorded one, else `agent/<name>` as before branches were recorded. */
 export const executionBranch = (execution: Pick<Execution, 'name' | 'branch'>): string => execution.branch ?? `agent/${execution.name}`
 

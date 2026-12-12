@@ -49,7 +49,7 @@ const mainInjected = () => h.agents.get(h.runtime.masterId)!.inject.mock.calls
 async function dispatched(from: Dispatcher, title: string) {
   const sent = await from.dispatch({ title, body: `${title}, please.` })
   await h.runtime.idle()
-  const accepted = await h.route({ kind: 'accept', trigger_id: sent.trigger_id, title, worktree_name: title.toLowerCase().replaceAll(' ', '-'),
+  const accepted = await h.route({ kind: 'accept', trigger_id: sent.trigger_id, title, session_title: title, worktree_name: title.toLowerCase().replaceAll(' ', '-'),
     acknowledgement: `On it: ${title}.` })
   await h.runtime.idle(); await h.runtime.sendReplies()
   const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id

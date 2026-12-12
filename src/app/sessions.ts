@@ -6,13 +6,13 @@ import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { stat } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
-import { stripVTControlCharacters } from 'node:util'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
 import { WorkerDelegation, workerErrorDetail } from '../executor/delegation.ts'
 import { delegationWorkerId } from '../delegation-id.ts'
 import type { HealthEntry } from '../infra/health.ts'
+import { SessionTitleSchema } from './assessment.ts'
 import { AgentDelivery, messageId, type DeliveryMode } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
@@ -97,27 +97,6 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
   return undefined
 }
 
-const WORKER_TITLE_BUDGET = 24
-const WORKER_TITLE_BYTES = 80 // DSH's default cap; stay below it without splitting a grapheme.
-const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-
-/** Derive a short Session label without changing the Ticket title. Prefer a nearby word or clause boundary when shortening. */
-function workerSessionTitle(title: string): string {
-  // Ignore controls before budgeting, but keep joiners and other parts of visible graphemes.
-  const text = stripVTControlCharacters(title).replace(/\s+/gu, ' ')
-    .replace(/[\p{Cc}\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F]/gu, '').trim()
-  let width = 0, bytes = 0, end = 0, boundary = 0
-  for (const { segment, index } of graphemes.segment(text)) {
-    if (width >= WORKER_TITLE_BUDGET / 2 && /^[ ,;:!?，。；：！？]$/.test(segment)) boundary = index
-    // Approximate sidebar width: ASCII costs one unit, other graphemes (including CJK) two.
-    width += /^\p{ASCII}$/u.test(segment) ? 1 : 2
-    bytes += Buffer.byteLength(segment, 'utf8')
-    if (width > WORKER_TITLE_BUDGET || bytes > WORKER_TITLE_BYTES) break
-    end = index + segment.length
-  }
-  return (end === text.length ? text : text.slice(0, boundary || end).trimEnd()) || 'Worker'
-}
-
 /**
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -197,7 +176,11 @@ export class Sessions {
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
-      if (role === 'worker') await ctx.sessionController.rename({ sessionId, title: workerSessionTitle(title) })
+      if (role === 'worker') {
+        // An older Ticket's full title may not fit. Use its workspace name rather than a clipped prefix.
+        const label = SessionTitleSchema.safeParse(title).data ?? SessionTitleSchema.safeParse(basename(cwd)).data ?? 'Worker'
+        await ctx.sessionController.rename({ sessionId, title: label })
+      }
       result = await ctx.sessionController.resolveAgent(sessionId)
     }
     if ('error' in result) throw result.error

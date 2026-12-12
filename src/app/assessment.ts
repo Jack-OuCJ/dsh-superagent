@@ -1,5 +1,6 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { stripVTControlCharacters } from 'node:util'
 import { z } from 'zod'
 import { reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type EngineForMainSession,
   type Thread, type Trigger } from '../core/index.ts'
@@ -17,7 +18,14 @@ import { AcknowledgementSchema } from './tools/tool.ts'
 import type { Effects } from './effects.ts'
 
 /** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
-export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Meaningful short English ticket name, e.g. fix-plan-color. Translate Chinese titles into English; no Chinese, pinyin or generic ticket names. 1–4 lowercase words in kebab-case, at most 32 characters.')
+export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Specific English name, not pinyin. Use 1–4 lowercase words in kebab-case, at most 32 characters, e.g. fix-plan-color.')
+/** Ask for a rewrite instead of letting DSH truncate a title at its default byte limit. */
+const SESSION_TITLE_BYTES = 80
+export const SessionTitleSchema = z.string().overwrite(title => stripVTControlCharacters(title)
+  .replace(/(?!\s)[\p{Cc}\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F]/gu, '').replace(/\s+/gu, ' ').trim())
+  .refine(text => /[^\s\p{Default_Ignorable_Code_Point}]/u.test(text), 'Write a visible Worker Session title')
+  .refine(text => Buffer.byteLength(text) <= SESSION_TITLE_BYTES, `Rewrite as a complete phrase within ${SESSION_TITLE_BYTES} UTF-8 bytes`)
+  .describe(`accept: summarize the task in a few words for the Worker Session, at most ${SESSION_TITLE_BYTES} UTF-8 bytes.`)
 /** Schema for the main Session's proactive candidate assessment decision (`orchestrator_eval_decide`). */
 export const AssessmentSchema = z.object({
   decision: z.enum(['accept', 'ignore', 'unavailable']),
@@ -25,14 +33,15 @@ export const AssessmentSchema = z.object({
     .refine(assessments => new Set(assessments.map(assessment => assessment.rule_id)).size === assessments.length,
       'Duplicate rule assessment IDs').describe('One per enabled rule.'),
   direction: AdmissionDirectionSchema.describe('Required for every decision.'),
-  title: z.string().min(1).max(160),
+  title: z.string().min(1).max(160).describe('Full ticket title.'),
+  session_title: SessionTitleSchema.optional(),
   worktree_name: WorktreeNameSchema.optional(),
   scope: z.string().max(1500),
   intent_evidence: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the quotes that establish the three facts.'),
   acknowledgement: AcknowledgementSchema.nullish().describe('For acceptance: one sentence in the source language, posted as a reply to the trigger; omit only when a matched rule asks for silence.'),
   reason: z.string().min(1).max(500),
 }).strict().refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
-  || !!value.worktree_name, { message: 'Accepted work requires a short English worktree_name', path: ['worktree_name'] })
+  || (!!value.worktree_name && !!value.session_title), { message: 'Accepted work requires a short English worktree_name and a separate session_title' })
 
 /** Character limits in the initial thread window: for the trigger itself, its two nearest neighbours, other window messages, and stub previews. */
 const TRIGGER_CHARS = 4000, NEAR_CHARS = 1200, WINDOW_CHARS = 400, STUB_CHARS = 50

@@ -45,7 +45,7 @@ export type AssessmentOutcome =
    * and `repository` the configured GitHub repository a ticket not from GitHub works in (see `Execution.repository`).
    */
   | { kind: 'accept'; title: string; scope: string; reason: string | Reason; acknowledgement?: string; rules?: string[]; audit?: Record<string, unknown>;
-    name?: string; note?: string; repository?: string }
+    name?: string; sessionTitle?: string; note?: string; repository?: string }
   | { kind: 'stop'; ticketId: string; reason: string | Reason; audit?: Record<string, unknown> }
 
 /** Semantic judgement. `request` queues the assessment, idempotently per `evalId`; the outcome returns through `Engine.decide`. */
