@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
-import { AssessmentSchema, EvalReadSchema, SessionTitleSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
+import { AssessmentSchema, BranchSchema, EvalReadSchema, SessionTitleSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
@@ -56,6 +56,7 @@ const RouteItemSchema = z.object({
   title: z.string().nullish().describe('accept: full ticket title, at most 200 characters. Describe only the original request.'),
   session_title: z.string().nullish().describe(SessionTitleSchema.description!),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
+  branch: z.string().nullish().describe(BranchSchema.description!),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   repository: z.string().nullish().describe('accept, for a request not from GitHub, such as a local dispatch: the configured GitHub repository, owner/name or a name only one configured repository has, that the request says its work changes, when it names exactly one. Omit it when the request names none or several; the ticket then works in the primary repository unless its worker reports another. A repository that is not configured is refused with the configured ones.'),
@@ -70,6 +71,7 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
   session_title: { check: SessionTitleSchema, reads: ['accept'], needs: ['accept'] },
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
+  branch: { check: BranchSchema, reads: ['accept'], needs: ['accept'] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   repository: { check: z.string().trim().min(1).max(200), reads: ['accept'], needs: [] },
@@ -114,7 +116,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       const chosen = item.repository?.trim() ? executionRepository(host, item.trigger_id, item.repository) : {}
       if ('refused' in chosen) return chosen
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        sessionTitle: SessionTitleSchema.parse(item.session_title), acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note, ...chosen })
+        sessionTitle: SessionTitleSchema.parse(item.session_title), acknowledgement: item.acknowledgement!, name: item.worktree_name!, branch: item.branch!, ...note, ...chosen })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
       if (decision.id === before) {

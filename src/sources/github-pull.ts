@@ -112,7 +112,7 @@ export function agentPull(pr: { user: { login: string }; head?: { repo?: { full_
   return !!scope && !!head && sameName(pr.user.login, deployment.github.login) && sameScope(githubRepositoryScope(deployment, head), scope)
 }
 /**
- * True when a branch belongs to the ticket: it is the branch recorded for the ticket, such as `agent/<short name>`, or its last
+ * True when a branch belongs to the ticket: it is the branch recorded for the ticket, such as `fix/workdir-injection`, or its last
  * path segment is the ticket's full name (short name and id prefix), as branches of tickets created before branches were
  * recorded, or made by prepare commands from `DSH_SUPERAGENT_NAME`, are named.
  */
