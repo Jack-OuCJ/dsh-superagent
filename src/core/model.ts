@@ -316,7 +316,7 @@ export interface Follow { thread: string; own: boolean; closed?: { at: string; o
  * What a ticket's Executor chose: its `name`, the short English name followed by the id prefix, which names its `directory`
  * under `<root>/<YYYYMMDD>/<name>` (local date of `createdAt`); `root`, the execution root in which the prepare command runs
  * (tickets created before `root` was recorded fall back to `dirname(directory)`); its assignment text; and `branch`, the git
- * branch its work goes on, `agent/<short name>` made unique among tickets.
+ * branch its work goes on, `<type>/<description>` made unique among tickets.
  * Tickets created before branches were recorded have no `branch` and use `agent/<name>` (see `executionBranch`).
  * `repository` is the configured GitHub repository, `owner/name`, that a ticket not from GitHub works in, as the main Session
  * chose it on accepting the ticket or its worker reported it; without one, such a ticket uses the primary repository. A ticket

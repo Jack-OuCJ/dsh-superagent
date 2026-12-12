@@ -91,7 +91,7 @@ it('runs prepare commands in the background, side by side, while accepts, intake
   for (const trigger of first) h.runtime.receive(trigger)
   await h.runtime.idle()
   for (const [index, trigger] of first.entries()) {
-    const accepted = await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', session_title: 'fix', worktree_name: `fix-${index}`, acknowledgement: '收到。' })
+    const accepted = await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', session_title: 'fix', branch: 'fix/regression', worktree_name: `fix-${index}`, acknowledgement: '收到。' })
     expect(accepted).toMatchObject({ decision: 'accept', ticket: { state: 'working/queued' } })
   }
   await waitUntil(() => prepares() === 2)
@@ -112,7 +112,7 @@ it('keeps a launch that a pause cut short queued, and finishes it once processin
   h.hooks.prepare = prepare.promise
   const trigger = feishu('1', '@bot 修一')
   h.runtime.receive(trigger); await h.runtime.idle()
-  await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', session_title: 'fix', worktree_name: 'fix-one', acknowledgement: '收到。' })
+  await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', session_title: 'fix', branch: 'fix/regression', worktree_name: 'fix-one', acknowledgement: '收到。' })
   await waitUntil(() => h.subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === 'sh'))
   await h.runtime.settings.pause(true, 'panel')
   prepare.resolve(); await h.runtime.idle()
@@ -165,7 +165,7 @@ it('counts a launch under way against maxWorkers, so a bot\'s Input for an idle 
   const prepare = deferred()
   h.hooks.prepare = prepare.promise
   h.runtime.receive(feishu('5', '@bot 修二')); await h.runtime.idle()
-  await h.route({ kind: 'accept', trigger_id: feishu('5', '').id, title: 'two', session_title: 'two', worktree_name: 'fix-two', acknowledgement: '收到。' })
+  await h.route({ kind: 'accept', trigger_id: feishu('5', '').id, title: 'two', session_title: 'two', branch: 'fix/regression', worktree_name: 'fix-two', acknowledgement: '收到。' })
   await waitUntil(() => h.subprocess.spawn.mock.calls.filter(([spec]) => spec.argv[0] === 'sh').length === 2)
   h.runtime.receive(botMessage()); await h.runtime.pump()
   expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
@@ -888,11 +888,11 @@ describe('the Executor\'s parts', () => {
     const ticket = { id: 'ticket-0123456789abcdef', createdAt, origin: { triggerId: 'tr1', triggerIds: [] },
       mandate: { strength: 'inferred', policyVersion: 'v1', basis: { rules: ['copy'] }, actor: { source: 'github', id: 'alice' },
         scope: '' } } as unknown as Ticket
-    const execution = ticketExecution(ticket, { kind: 'accept', title: 'Fix', scope: 'the typo', reason: 'r', name: 'fix-typo' } as never,
+    const execution = ticketExecution(ticket, { kind: 'accept', title: 'Fix', scope: 'the typo', reason: 'r', name: 'fix-typo', branch: 'fix/typo' } as never,
       settings, '/state')
-    // The directory keeps the id to tell Sessions apart, nested under the host's local YYYYMMDD; the branch carries only the short name.
+    // The directory keeps the id to tell Sessions apart, nested under the host's local YYYYMMDD; the branch never enters the path.
     expect(execution).toEqual(expect.objectContaining({ name: 'fix-typo-ticket-01234', directory: '/state/work/20261212/fix-typo-ticket-01234',
-      root: '/state/work', branch: 'agent/fix-typo' }))
+      root: '/state/work', branch: 'fix/typo' }))
     expect(ticketDateSegment(new Date(2026, 0, 5, 23, 59, 59).toISOString())).toBe('20260105')
     expect(ticketDateSegment('not-a-date')).toMatch(/^\d{8}$/)
     expect(execution).not.toHaveProperty('session')
@@ -900,30 +900,28 @@ describe('the Executor\'s parts', () => {
     expect(execution.assignment).toContain('Scope: the typo.')
     expect(execution.assignment).not.toContain('trigger/tr1')
     expect(ticketExecution({ ...ticket, mandate: { ...ticket.mandate, strength: 'explicit' } } as Ticket,
-      { kind: 'accept', title: 'Fix', scope: 'Fix', reason: 'r', name: 'fix-login', note: 'the login page' } as never, settings, '/state').assignment)
+      { kind: 'accept', title: 'Fix', scope: 'Fix', reason: 'r', name: 'fix-login', branch: 'fix/login', note: 'the login page' } as never, settings, '/state').assignment)
       .toBe('Routing note (not the source request): the login page')
     // The worker's system prompt holds the limits an inferred Mandate sets, so the assignment does not repeat them.
     expect(execution.assignment).not.toContain(mandateInstructions(ticket.mandate))
     expect(execution.assignment).toContain('- Copy fixes (copy): Fix typos only.')
     expect(mandateInstructions({ strength: 'explicit' })).toBe('')
   })
-  it('gives a ticket the branch of its short name, made unique against every earlier ticket\'s branch', () => {
+  it('allocates typed branches independently of the workspace and reserves prior branches and legacy aliases', () => {
     const settings = SettingsSchema.parse({})
     const ticket = { id: 'feedbeef00112233', origin: { triggerId: 'tr1', triggerIds: [] }, mandate: { strength: 'explicit', basis: {} } } as unknown as Ticket
-    const accept = (name: string) => ({ kind: 'accept', title: 'Fix', scope: 'Fix', reason: 'r', name }) as never
+    const accept = (branch: string) => ({ kind: 'accept' as const, title: 'Update', scope: 'Update', reason: 'r', name: 'selector-search', branch })
     const others = (...executions: Partial<Execution>[]) => executions.map(execution => ({ execution: { directory: '', assignment: '', name: '', ...execution } }))
-    expect(ticketExecution(ticket, accept('fix-typo'), settings, '/state', others({ name: 'other-1', branch: 'agent/other' }))).toMatchObject({
-      name: 'fix-typo-feedbeef0011', branch: 'agent/fix-typo' })
-    // Ended tickets count too, as do tickets recorded before branches were, by `agent/<name>`; gaps are not filled.
-    expect(ticketExecution(ticket, accept('fix-typo'), settings, '/state', [...others({ name: 'fix-typo-aaaaaaaaaaaa', branch: 'agent/fix-typo' },
-      { name: 'fix-typo-bbbbbbbbbbbb', branch: 'agent/fix-typo-2' }), { execution: undefined }]).branch).toBe('agent/fix-typo-3')
-    expect(ticketExecution(ticket, accept('fix-typo'), settings, '/state', others({ name: 'fix-typo-2' })).branch).toBe('agent/fix-typo')
-    // A short name equal to another ticket's name, whose last segment that ticket also claims, is not given that branch.
-    expect(ticketExecution(ticket, accept('fix-a1b2c3d4e5f6'), settings, '/state', others({ name: 'fix-a1b2c3d4e5f6', branch: 'agent/fix' })).branch)
-      .toBe('agent/fix-a1b2c3d4e5f6-2')
-    expect(ticketBranchName('fix-typo', new Set(['agent/fix-typo', 'agent/fix-typo-3']))).toBe('agent/fix-typo-2')
-    // A short name that already ends in a number gets its own suffix.
-    expect(ticketBranchName('fix-2', new Set(['agent/fix-2']))).toBe('agent/fix-2-2')
+    for (const type of ['feat', 'fix', 'perf', 'refactor', 'docs', 'test', 'chore', 'ci']) {
+      const branch = `${type}/model-selector-search`
+      expect(ticketExecution(ticket, accept(branch), settings, '/state', others({ branch: 'agent/model-selector-search' })))
+        .toMatchObject({ name: 'selector-search-feedbeef0011', branch })
+    }
+    const prior = [...others({ branch: 'fix/typo' }, { branch: 'fix/typo-2' }), { execution: undefined }]
+    expect(ticketExecution(ticket, accept('fix/typo'), settings, '/state', prior).branch).toBe('fix/typo-3')
+    expect(ticketExecution(ticket, accept('docs/typo'), settings, '/state', prior).branch).toBe('docs/typo')
+    expect(ticketExecution(ticket, accept('fix/typo'), settings, '/state', others({ name: 'typo', branch: 'agent/old' })).branch).toBe('fix/typo-2')
+    expect(ticketBranchName('fix/typo', new Set(['fix/typo', 'fix/typo-3']))).toBe('fix/typo-2')
   })
   it('renders each kind of Input as its worker reads it, inline, and no reopen Input', () => {
     const asked = { id: 'tr1', source: 'feishu', threads: [{ source: 'feishu', id: 'oc:om_1' }], actor: { source: 'feishu', id: 'ou_a' }, human: true,

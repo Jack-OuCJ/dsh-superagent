@@ -60,6 +60,12 @@ A failed command fails the Ticket and records its output. A retry or a person's 
 
 The prepare command runs before the Executor starts, so it sees the repository chosen on acceptance, not one the Executor reports later. For a checkout made with `git worktree`, select the local clone using `DSH_SUPERAGENT_GITHUB_REPOSITORY`. The worktree inherits the clone's `origin`.
 
+### Ticket branches
+
+On acceptance, the Orchestrator supplies `branch` independently of `title`, `session_title` and `worktree_name`. Choose the type by the requested change: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore` or `ci`. After the slash, use 1–4 lowercase English words joined by hyphens, up to 32 characters. Omit the Ticket ID and avoid repeating the type: use `fix/chat-motion`, not `fix/fix-chat-motion`.
+
+The Executor records the branch once. If an earlier Ticket already owns it, even an ended one, the Executor tries `-2`, `-3` and so on. It also avoids a last segment that matches another Ticket's directory name. Retries keep the recorded branch, including `agent/` branches. Tickets without a branch record still use `agent/<name>`.
+
 ### Concurrency
 
 A Ticket holds a worker slot from the start of a launch, including preparation, or from the delivery that wakes its idle Executor. It also holds the slot throughout an active turn.
@@ -75,7 +81,7 @@ The prepare command and Executor instructions receive the same execution variabl
 | Variable | Registered by | Value |
 | --- | --- | --- |
 | `DSH_SUPERAGENT_DIR`, `DSH_SUPERAGENT_NAME`, `DSH_SUPERAGENT_TICKET` | Executor | The Ticket's directory, name and id. The name is the short English name followed by the first 12 characters of the id, and also names the directory |
-| `DSH_SUPERAGENT_BRANCH` | Executor | The Ticket's branch, `agent/<short name>` without the id. A short name that another Ticket's branch or `agent/<name>` already uses gets `-2`, `-3` and so on. Tickets created before branches were recorded use `agent/<name>` |
+| `DSH_SUPERAGENT_BRANCH` | Executor | The assigned Git branch, e.g. `fix/workdir-injection`. Use this value for every checkout and PR from the Ticket |
 | `DSH_SUPERAGENT_BLOCKED_COMMANDS` | Executor | Commands the Executor may not run |
 | `DSH_SUPERAGENT_GITHUB_REPOSITORY` | GitHub | The Ticket's execution repository, `owner/name` |
 | `DSH_SUPERAGENT_GITHUB_ACCOUNT`, `DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL` | GitHub | The agent account and its commit email |

@@ -14,7 +14,7 @@ import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
-import { WorktreeNameSchema } from '../app/assessment.ts'
+import { BranchSchema, WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import { matchesGithubRepository, type GithubRepositoryNames } from '../sources/github-trigger.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -106,29 +106,25 @@ export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string 
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
     + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''
 }
-/**
- * Returns `agent/<short>`, or `agent/<short>-<n>` with the smallest n from 2 that no branch in `taken` uses, so tickets with
- * the same short name get different branches.
- */
-export function ticketBranchName(short: string, taken: ReadonlySet<string>): string {
-  const base = `agent/${short}`
+/** Use the first available suffix starting at 2, and only on collision. */
+export function ticketBranchName(base: string, taken: ReadonlySet<string>): string {
   let branch = base
   for (let n = 2; taken.has(branch); n++) branch = `${base}-${n}`
   return branch
 }
 /**
  * Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, branch, and assignment text.
- * The directory keeps the ticket id in its name to identify the Session; the branch carries only the short name, made
- * unique against `others`, every ticket recorded before it, ended ones included, since their branches may still exist.
- * Each other ticket's `agent/<name>` is reserved too: a PR from a branch whose last segment is a ticket's name binds to that
- * ticket (see `ticketBranch`), so a short name equal to another ticket's name must not yield that branch.
+ * Reserve earlier branches (including ended tickets) and legacy names in the proposed namespace:
+ * a PR whose last segment matches a ticket's full name can also bind to that ticket (see `ticketBranch`).
  */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
   stateDir: string, others: readonly Pick<Ticket, 'execution'>[] = []): Execution {
   const short = WorktreeNameSchema.parse(outcome.name ?? '')
   const name = ticketWorktreeName(short, ticket.id)
-  const branch = ticketBranchName(short, new Set(others.flatMap(other => other.execution
-    ? [executionBranch(other.execution), `agent/${other.execution.name}`] : [])))
+  const proposed = BranchSchema.parse(outcome.branch)
+  const type = proposed.split('/')[0]
+  const branch = ticketBranchName(proposed, new Set(others.flatMap(other => other.execution
+    ? [executionBranch(other.execution), `${type}/${other.execution.name}`] : [])))
   const source = ticket.origin.triggerId
   const note = outcome.note ? `\nRouting note (not the source request): ${outcome.note}` : ''
   const ruleIds = ticket.mandate.basis.rules

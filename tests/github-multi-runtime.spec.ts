@@ -79,7 +79,7 @@ function fakeGithub() {
 }
 
 const acceptArgs = (triggerId: string, name: string) => ({ kind: 'accept', trigger_id: triggerId, title: `Fix ${name}`,
-  session_title: `Fix ${name}`, worktree_name: `fix-${name}`, acknowledgement: `Correcting the ${name} title.` })
+  session_title: `Fix ${name}`, worktree_name: `fix-${name}`, branch: 'fix/title', acknowledgement: `Correcting the ${name} title.` })
 
 let host: Host | undefined
 beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }) })
@@ -522,7 +522,8 @@ describe('GitHub multi-repository Runtime', () => {
     expect(prepareEnvironment(h, ticket.id)).toMatchObject({ DSH_SUPERAGENT_GITHUB_REPOSITORY: PRIMARY,
       DSH_SUPERAGENT_GITHUB_NUMBER: '', DSH_SUPERAGENT_GITHUB_PR_HEAD: '', DSH_SUPERAGENT_FEISHU_CHAT: 'oc_team' })
     expect(runtime.store.replyStatus(key('ack', trigger.id))).toBe('sent')
-    const primaryPull = pull(PRIMARY, 83, 'agent-bot', `agent/${ticket.execution!.name}`)
+    expect(prepareEnvironment(h, ticket.id)).toMatchObject({ DSH_SUPERAGENT_BRANCH: 'fix/regression' })
+    const primaryPull = pull(PRIMARY, 83, 'agent-bot', ticket.execution!.branch!)
     gh.details.set(`${PRIMARY}/pulls/83`, primaryPull)
     // Another repository has the same number, branch name and agent account; Feishu still defaults to the primary.
     gh.details.set(`${SECONDARY}/pulls/83`, pull(SECONDARY, 83, 'agent-bot', primaryPull.head.ref))

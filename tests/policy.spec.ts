@@ -284,7 +284,7 @@ describe('assessment outcomes', () => {
   const judged = (current: ReturnType<typeof settings>, matched: boolean) =>
     current.policy.rules.filter(rule => rule.enabled).map(rule => ({ rule_id: rule.id, matched, reason: 'judged' }))
   const accept = (current: ReturnType<typeof settings>, matched = true) => ({ decision: 'accept' as const, rule_assessments: judged(current, matched),
-    direction, title: 'Fix', scope: 'small', reason: 'asked', intent_evidence: 'quote', worktree_name: 'fix-copy' })
+    direction, title: 'Fix', scope: 'small', reason: 'asked', intent_evidence: 'quote', branch: 'fix/copy', worktree_name: 'fix-copy' })
   it('accepts an inferred candidate on its matched rules in auto mode only, and the Policy admits only enabled matched rules', () => {
     const auto = settings('auto')
     const outcome = assessmentOutcome(accept(auto), auto, 'inferred')

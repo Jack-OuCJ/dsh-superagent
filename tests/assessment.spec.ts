@@ -131,7 +131,9 @@ it('asks the assessment only for decisions its tool accepts, which no longer inc
   expect(result('ignore', { ticket_id: 't' })).toBe(false)
   const matched = { worktree_name: 'fix-copy', rule_assessments: [{ rule_id: 'copy', reason: 'typo', matched: true }] }
   expect(result('accept', matched)).toBe(false)
-  expect(result('accept', { ...matched, session_title: 'Correct typo' })).toBe(true)
+  expect(result('accept', { ...matched, session_title: 'Correct typo' })).toBe(false)
+  expect(result('accept', { ...matched, session_title: 'Correct typo', branch: 'fix/fix-copy' })).toBe(false)
+  expect(result('accept', { ...matched, session_title: 'Correct typo', branch: 'fix/copy' })).toBe(true)
 })
 
 it('loads a window without the assessment instructions: the trigger once, cut messages with their length, and stubs for the rest',

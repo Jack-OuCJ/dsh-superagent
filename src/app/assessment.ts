@@ -19,6 +19,12 @@ import type { Effects } from './effects.ts'
 
 /** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
 export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Specific English name, not pinyin. Use 1–4 lowercase words in kebab-case, at most 32 characters, e.g. fix-plan-color.')
+/** A proposed branch, before the executor allocates a collision suffix. Never used as a directory. */
+export const BranchSchema = z.string().regex(/^(feat|fix|perf|refactor|docs|test|chore|ci)\/[a-z]+(?:-[a-z]+){0,3}$/,
+  'Use type/description with 1–4 lowercase English words')
+  .refine(value => value.slice(value.indexOf('/') + 1).length <= 32, 'Keep the branch description within 32 characters')
+  .refine(value => !/^(\w+)\/\1(?:-|$)/.test(value), 'Do not repeat the branch type')
+  .describe('accept: type/description as in dispatch; 1–4 lowercase English words, hyphenated, max 32 description characters. No ID or suffix.')
 /** Ask for a rewrite instead of letting DSH truncate a title at its default byte limit. */
 const SESSION_TITLE_BYTES = 80
 export const SessionTitleSchema = z.string().overwrite(title => stripVTControlCharacters(title)
@@ -36,12 +42,13 @@ export const AssessmentSchema = z.object({
   title: z.string().min(1).max(160).describe('Full ticket title.'),
   session_title: SessionTitleSchema.optional(),
   worktree_name: WorktreeNameSchema.optional(),
+  branch: BranchSchema.optional(),
   scope: z.string().max(1500),
   intent_evidence: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the quotes that establish the three facts.'),
   acknowledgement: AcknowledgementSchema.nullish().describe('For acceptance: one sentence in the source language, posted as a reply to the trigger; omit only when a matched rule asks for silence.'),
   reason: z.string().min(1).max(500),
 }).strict().refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
-  || (!!value.worktree_name && !!value.session_title), { message: 'Accepted work requires a short English worktree_name and a separate session_title' })
+  || (!!value.worktree_name && !!value.session_title && !!value.branch), { message: 'Accepted work requires worktree_name, session_title and branch' })
 
 /** Character limits in the initial thread window: for the trigger itself, its two nearest neighbours, other window messages, and stub previews. */
 const TRIGGER_CHARS = 4000, NEAR_CHARS = 1200, WINDOW_CHARS = 400, STUB_CHARS = 50

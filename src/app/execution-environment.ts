@@ -13,7 +13,7 @@ export const EXECUTOR_VARIABLES: readonly (VariableSpec & { ticket?: true })[] =
   { key: 'DSH_SUPERAGENT_DIR', ticket: true, description: { zh: '这个工单的执行目录；执行器 Session 在其中工作', en: 'This ticket\'s directory; the executor Session works in it' } },
   { key: 'DSH_SUPERAGENT_NAME', ticket: true, description: { zh: '工单名：英文短名加工单 id 前 12 位，也是执行目录的名字', en: 'The ticket\'s name: its short English name and the first 12 characters of its id, also its directory\'s name' } },
   { key: 'DSH_SUPERAGENT_TICKET', ticket: true, description: { zh: '工单 id', en: 'The ticket id' } },
-  { key: 'DSH_SUPERAGENT_BRANCH', ticket: true, description: { zh: '工单的 Git 分支，例如 agent/<短名>，不带工单 id；在这个分支上提交和推送，从它开的 PR 会关联到工单', en: 'The ticket\'s git branch, such as agent/<short name>, without the ticket id; commit and push the ticket\'s work on it, and a PR opened from it binds to the ticket' } },
+  { key: 'DSH_SUPERAGENT_BRANCH', ticket: true, description: { zh: '工单的 Git 分支，新工单例如 fix/workdir-injection，旧工单沿用原分支；在这个分支上提交和推送，从它开的 PR 会关联到工单', en: 'The ticket\'s git branch, such as fix/workdir-injection for new tickets (existing tickets retain their branch); commit and push the ticket\'s work on it, and a PR opened from it binds to the ticket' } },
   { key: 'DSH_SUPERAGENT_BLOCKED_COMMANDS', description: { zh: '这个执行环境禁止调用的命令，以空格分隔；不要运行它们', en: 'Commands blocked in this execution environment, separated by spaces; never run them' } },
 ]
 export interface Variable { key: string; value: string; description: Localized; owner: string }

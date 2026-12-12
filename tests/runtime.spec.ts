@@ -131,7 +131,7 @@ async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), tit
   await receive(trigger)
   expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
   const result = await route({ kind: 'accept', trigger_id: trigger.id, title, session_title: sessionTitle,
-    worktree_name: worktreeName, acknowledgement: '收到，修复回归。' })
+    branch: 'fix/regression', worktree_name: worktreeName, acknowledgement: '收到，修复回归。' })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
@@ -249,12 +249,12 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   const candidate = relays(runtime.masterId).find(item => item.kind === 'candidate')!
   expect(candidate).toMatchObject({ strength: 'explicit', trigger_id: trigger.id, next_action: 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.' })
   expect(ticket).toMatchObject({ title: '修复回归', mandate: { strength: 'explicit', basis: expect.objectContaining({ via: 'addressed', source: 'feishu', sender: 'Alice', addressed: 'mention', scope: expect.objectContaining({ chatId: CHAT }) }) },
-    execution: expect.objectContaining({ name: expect.stringMatching(/^fix-regression-/), branch: 'agent/fix-regression' }), origin: expect.objectContaining({ triggerId: trigger.id }) })
+    execution: expect.objectContaining({ name: expect.stringMatching(/^fix-regression-/), branch: 'fix/regression' }), origin: expect.objectContaining({ triggerId: trigger.id }) })
   expect(ticket).not.toHaveProperty('ended')
   // The ticket's execution environment is fixed at accept time: its dated directory under the execution root, and the Sources' values from its Trigger.
   expect(ticket.execution!.directory).toBe(join(directory, 'work', ticketDateSegment(ticket.createdAt), ticket.execution!.name))
   expect(ticket.execution!.root).toBe(join(directory, 'work'))
-  expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_TICKET: ticket.id, DSH_SUPERAGENT_BRANCH: 'agent/fix-regression', DSH_SUPERAGENT_FEISHU_CHAT: CHAT, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_GITHUB_ACCOUNT: 'agent-bot', DSH_SUPERAGENT_GITHUB_NUMBER: '' })
+  expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_TICKET: ticket.id, DSH_SUPERAGENT_BRANCH: 'fix/regression', DSH_SUPERAGENT_FEISHU_CHAT: CHAT, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_GITHUB_ACCOUNT: 'agent-bot', DSH_SUPERAGENT_GITHUB_NUMBER: '' })
   expect(ticket.assignments).toEqual([expect.objectContaining({ state: 'running', startedAt: expect.any(String) })])
   expect(sessionId).toBe(`worker-${ticket.id}`)
   expect(runtime.store.threads.get(`feishu:${CHAT}:om_1`)?.subscriptions).toEqual([ticket.id])
@@ -266,7 +266,7 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   expect(first).toEqual({ ticket_id: ticket.id, title: '修复回归', trigger: expect.objectContaining({ trigger_id: trigger.id, from: MEMBER,
     thread: `feishu:${CHAT}:om_1`, text: trigger.text }) })
   expect(first.trigger).not.toHaveProperty('read')
-  expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', session_title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
+  expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', session_title: 'again', branch: 'fix/regression', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
 })
 
 it('names a new Worker workspace after its directory and uses the separate Session title without shortening the Ticket', async () => {
@@ -350,12 +350,12 @@ it('assesses a proactive observation in the orchestrator Session and creates the
   // The rules are in the main Session's Policy section; the context names the Policy version it was built from.
   expect(details).not.toHaveProperty('rules')
   expect(details).toMatchObject({ trigger_id: trigger.id, strength: 'inferred', policy_version: policyVersion(runtime.store.settings()), thread: expect.objectContaining({ complete: true, loaded_messages: 0 }) })
-  const decision = (id: string) => ({ trigger_id: id, decision: 'accept', title: '文案修订', session_title: '修改副标题', worktree_name: 'copy-fix', scope: '改副标题', reason: 'explicit copy change', intent_evidence: 'quoted', acknowledgement: '收到，把副标题改成“浏览网页”。',
+  const decision = (id: string) => ({ trigger_id: id, decision: 'accept', title: '文案修订', session_title: '修改副标题', branch: 'fix/subtitle', worktree_name: 'copy-fix', scope: '改副标题', reason: 'explicit copy change', intent_evidence: 'quoted', acknowledgement: '收到，把副标题改成“浏览网页”。',
     rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy change' }, { rule_id: 'visual', matched: false, reason: 'not visual' }],
     direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'the message names the replacement' } })
   expect(await runTool(runtime.masterId, 'orchestrator_eval_decide', decision(trigger.id))).toMatchObject({ decision: 'ignore', reason: expect.stringContaining('Observe mode') })
   expect(runtime.store.tickets.list()).toEqual([])
-  expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_3`)[0]!.audit).toMatchObject({ would_accept: true, proposal: { title: '文案修订', session_title: '修改副标题' } })
+  expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_3`)[0]!.audit).toMatchObject({ would_accept: true, proposal: { title: '文案修订', session_title: '修改副标题', branch: 'fix/subtitle' } })
   await observe('auto')
   const again = feishu('5', '把副标题改成“浏览网页”', { mentions: [] })
   await receive(again)
@@ -364,6 +364,7 @@ it('assesses a proactive observation in the orchestrator Session and creates the
   expect(accepted).toMatchObject({ decision: 'accept', ticket: { ticket_id: expect.any(String) } })
   const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
   expect(ticket.mandate).toMatchObject({ strength: 'inferred', basis: expect.objectContaining({ via: 'admission', rules: ['copy'], observation: { mode: 'auto' } }) })
+  expect(ticket.execution?.branch).toBe('fix/subtitle')
   expect(controller.rename).toHaveBeenCalledWith({ sessionId: `worker-${ticket.id}`, title: '修改副标题' })
   expect(runtime.store.replyStatus(key('ack', again.id))).toBeDefined()
   expect(await runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}/assignment` })).toMatchObject({ text: expect.stringContaining('Proactively accepted under copy') })
@@ -377,7 +378,7 @@ it('accepts silently under a rule that says so, gives the worker the rule proced
   await receive(trigger)
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_20', chat_id: CHAT }] })
   await runTool(runtime.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
-  const accepted = await runTool(runtime.masterId, 'orchestrator_eval_decide', { trigger_id: trigger.id, decision: 'accept', title: '主题图标颜色', session_title: '修正主题图标颜色', worktree_name: 'theme-icon-color', scope: 'bug', reason: 'reported defect', intent_evidence: 'quoted',
+  const accepted = await runTool(runtime.masterId, 'orchestrator_eval_decide', { trigger_id: trigger.id, decision: 'accept', title: '主题图标颜色', session_title: '修正主题图标颜色', branch: 'fix/theme-icon-color', worktree_name: 'theme-icon-color', scope: 'bug', reason: 'reported defect', intent_evidence: 'quoted',
     rule_assessments: [{ rule_id: 'copy', matched: false, reason: 'no' }, { rule_id: 'visual', matched: false, reason: 'no' }, { rule_id: 'silent-bugfix', matched: true, reason: 'bug report' }],
     direction: { implementation_requested: true, target_basis: 'existing-standard', requires_design_decision: false, evidence: 'expected colour is the light palette' } })
   const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
@@ -538,7 +539,7 @@ it('treats GitHub comments through the same gate: mentions by members are explic
   const mention = commentTrigger({ id: 2, body: '@agent-bot please fix', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/7#issuecomment-2', created_at: '2026-09-09T00:01:00Z' }, { number: 7, isPr: true }, 'conversation', 'agent-bot')
   await receive(mention)
   expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'candidate', strength: 'explicit', trigger_id: mention.id })
-  const result = await route({ kind: 'accept', trigger_id: mention.id, title: 'Fix PR 7', session_title: 'Fix PR 7', worktree_name: 'fix-pr', acknowledgement: 'On it: fixing the review finding.' })
+  const result = await route({ kind: 'accept', trigger_id: mention.id, title: 'Fix PR 7', session_title: 'Fix PR 7', branch: 'fix/pr', worktree_name: 'fix-pr', acknowledgement: 'On it: fixing the review finding.' })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
   expect(ticket.channels).toEqual([expect.objectContaining({ source: 'github', address: expect.objectContaining({ number: '7' }) })])
   // The PR's head is a variable of the ticket's execution environment; a prepare command may fetch it.
@@ -696,7 +697,7 @@ it('records each settings save with its policy change and the open tickets told 
 it('refuses an accept through orchestrator_route for inferred candidates so proactive work always goes through Eval', async () => {
   const observed = feishu('21', '这个文案好奇怪，改成“浏览网页”吧', { mentions: [] })
   await receive(observed)
-  await expect(route({ kind: 'accept', trigger_id: observed.id, title: 'x', session_title: 'x', worktree_name: 'copy-fix', acknowledgement: 'x' })).rejects.toThrow('explicit requests from allowed senders')
+  await expect(route({ kind: 'accept', trigger_id: observed.id, title: 'x', session_title: 'x', branch: 'fix/subtitle', worktree_name: 'copy-fix', acknowledgement: 'x' })).rejects.toThrow('explicit requests from allowed senders')
   expect(runtime.store.tickets.list()).toEqual([])
 })
 
@@ -1169,9 +1170,9 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
 it('runs the prepare command once for a new ticket, under the execution root with the ticket\'s environment, and fails the ticket with its output', async () => {
   const prepare = (command: string) => runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: command } })
   const runs = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> }).filter(spec => spec.argv[0] === 'sh')
-  prepare('git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"')
+  prepare('git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "$DSH_SUPERAGENT_BRANCH"')
   const { ticket } = await acceptedTicket()
-  expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"'], cwd: join(directory, 'work'),
+  expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "$DSH_SUPERAGENT_BRANCH"'], cwd: join(directory, 'work'),
     env: expect.objectContaining({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_BRANCH: ticket.execution!.branch, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_FEISHU_CHAT: CHAT }) })])
   // A retry reuses the prepared directory.
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'offline' })
@@ -1198,7 +1199,7 @@ it('keeps a queued ticket\'s recorded execution root when settings change, and f
   await receive(trigger)
   await runtime.settings.pause(true, 'panel')
   subprocess.spawn.mockClear()
-  const accepted = await route({ kind: 'accept', trigger_id: trigger.id, title: '排队测试', session_title: '排队测试', worktree_name: 'queued-root', acknowledgement: '收到' }) as { ticket: { ticket_id: string } }
+  const accepted = await route({ kind: 'accept', trigger_id: trigger.id, title: '排队测试', session_title: '排队测试', branch: 'fix/queued-root', worktree_name: 'queued-root', acknowledgement: '收到' }) as { ticket: { ticket_id: string } }
   const queued = runtime.store.tickets.get(accepted.ticket.ticket_id)!
   expect(queued.execution!.root).toBe(firstRoot)
   expect(queued.execution!.directory).toBe(join(firstRoot, ticketDateSegment(queued.createdAt), queued.execution!.name))
@@ -1214,13 +1215,13 @@ it('keeps a queued ticket\'s recorded execution root when settings change, and f
   const legacyDir = join(directory, 'legacy-root', 'old-ticket-1234567890ab')
   await runTool(`worker-${queued.id}`, 'orchestrator_report', { state: 'failed', summary: 'retry legacy' })
   const stored = runtime.store.tickets.get(queued.id)!
-  const { root: _omitted, ...legacyExecution } = stored.execution!
+  const { root: _omitted, branch: _branch, ...legacyExecution } = stored.execution!
   runtime.store.tickets.save({ ...stored, execution: { ...legacyExecution, directory: legacyDir } })
   subprocess.spawn.mockClear()
   await runtime.engine.retryTicket(queued.id)
   await runtime.idle()
   expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'echo ok'], cwd: dirname(legacyDir),
-    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: legacyDir }) })])
+    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: legacyDir, DSH_SUPERAGENT_BRANCH: `agent/${legacyExecution.name}` }) })])
 })
 
 it('keeps the shared dated parent directory when one concurrent prepare fails before a sibling creates its workspace', async () => {
@@ -1231,8 +1232,8 @@ it('keeps the shared dated parent directory when one concurrent prepare fails be
   await receive(firstTrigger)
   await receive(secondTrigger)
   await runtime.settings.pause(true, 'panel')
-  const firstAccepted = await route({ kind: 'accept', trigger_id: firstTrigger.id, title: '并发任务 A', session_title: '并发任务 A', worktree_name: 'concurrent-a', acknowledgement: '收到 A' }) as { ticket: { ticket_id: string } }
-  const secondAccepted = await route({ kind: 'accept', trigger_id: secondTrigger.id, title: '并发任务 B', session_title: '并发任务 B', worktree_name: 'concurrent-b', acknowledgement: '收到 B' }) as { ticket: { ticket_id: string } }
+  const firstAccepted = await route({ kind: 'accept', trigger_id: firstTrigger.id, title: '并发任务 A', session_title: '并发任务 A', branch: 'fix/concurrent-a', worktree_name: 'concurrent-a', acknowledgement: '收到 A' }) as { ticket: { ticket_id: string } }
+  const secondAccepted = await route({ kind: 'accept', trigger_id: secondTrigger.id, title: '并发任务 B', session_title: '并发任务 B', branch: 'fix/concurrent-b', worktree_name: 'concurrent-b', acknowledgement: '收到 B' }) as { ticket: { ticket_id: string } }
   const ticketA = runtime.store.tickets.get(firstAccepted.ticket.ticket_id)!
   const ticketB = runtime.store.tickets.get(secondAccepted.ticket.ticket_id)!
   // Pin both tickets to the exact same dated parent directory regardless of wall-clock midnight.
@@ -1295,7 +1296,7 @@ it('relocates a missing legacy flat workspace when archived uniquely under a dat
   mkdirSync(archivedDir, { recursive: true })
   const stored = runtime.store.tickets.get(ticket.id)!
   const { root: _omitted, ...legacyExecution } = stored.execution!
-  runtime.store.tickets.save({ ...stored, execution: { ...legacyExecution, directory: oldFlatDir } })
+  runtime.store.tickets.save({ ...stored, execution: { ...legacyExecution, branch: 'agent/archived-work', directory: oldFlatDir } })
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: 'exit 9' } })
   // Simulate DSH 0.2.3+ workingDirectory whose persisted cwd still points at the removed flat path.
   let sessionCwd = oldFlatDir
@@ -1324,6 +1325,7 @@ it('relocates a missing legacy flat workspace when archived uniquely under a dat
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running')
   expect(runtime.ticketEnvironment(runtime.store.tickets.get(ticket.id)!)).toEqual(expect.arrayContaining([
     expect.objectContaining({ key: 'DSH_SUPERAGENT_DIR', value: archivedDir }),
+    expect.objectContaining({ key: 'DSH_SUPERAGENT_BRANCH', value: 'agent/archived-work' }),
   ]))
 
   // An existing custom Session cwd is preserved without being overwritten on resume.

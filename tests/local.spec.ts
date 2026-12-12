@@ -92,7 +92,7 @@ it('never ignores a dispatch: the main Session accepts it, and its acknowledgeme
   const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'ignore', trigger_id: id, reason: 'chat' }] }) as
     { results: Record<string, unknown>[] }
   expect(results).toEqual([{ trigger_id: id, kind: 'ignore', refused: expect.stringContaining('never ignore it') }])
-  const accepted = await h.route({ kind: 'accept', trigger_id: id, title: 'Fix the footer', session_title: 'Fix the footer', worktree_name: 'fix-footer', acknowledgement: 'On it: the footer.' })
+  const accepted = await h.route({ kind: 'accept', trigger_id: id, title: 'Fix the footer', session_title: 'Fix the footer', branch: 'fix/footer', worktree_name: 'fix-footer', acknowledgement: 'On it: the footer.' })
   await h.runtime.idle(); await h.runtime.sendReplies()
   const ticketId = (accepted.ticket as { ticket_id: string }).ticket_id
   const ack = key('ack', id)
