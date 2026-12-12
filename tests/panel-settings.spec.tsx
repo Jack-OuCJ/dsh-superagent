@@ -68,6 +68,25 @@ it.each(['eval', 'execution'] as const)('browses and searches the complete %s ca
   expect(server.settings[block].model).toBeNull()
 })
 
+it('discards unfinished searches but accepts an explicit unlisted ID even when it is a substring of another ID', async () => {
+  server.settings.eval.model = { provider: 'worker-provider', model: 'worker-model', reasoningEffort: 'high' }
+  await mount()
+  await click(zh['tab.eval'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  const model = field<HTMLInputElement>(zh.modelName)
+  await act(async () => { model.focus() })
+  await type(model, 'worker')
+  await act(async () => { model.blur() })
+  expect(model.value).toBe('worker-model')
+  expect(options()).toEqual([])
+  expect(all('.dt-savebar')).toHaveLength(0)
+  await click(model)
+  await type(model, 'worker')
+  await click(find(zh.modelUseId.replace('{id}', 'worker'), '[role="option"]'))
+  await click(zh.save)
+  expect(server.settings.eval.model).toEqual({ provider: 'worker-provider', model: 'worker' })
+})
+
 it('keeps a person\'s own value where another save changed the same setting, and says so', async () => {
   await mount()
   await click(zh['tab.execution'])
