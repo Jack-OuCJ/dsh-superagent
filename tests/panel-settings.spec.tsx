@@ -9,6 +9,84 @@ import { usePanel, mount, remount, settle, all, find, tab, click, type, text, fi
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
+async function key(input: HTMLInputElement, key: string) {
+  await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })) })
+  await settle()
+}
+async function enter(input: HTMLInputElement, value: string) {
+  await click(input)
+  await type(input, value)
+  await key(input, 'Enter')
+}
+const options = () => all('.dt-model [role="option"]').map(item => item.textContent)
+
+it.each(['eval', 'execution'] as const)('browses and searches the complete %s catalog independently of the saved selection', async group => {
+  const block = group === 'eval' ? 'eval' : 'executor'
+  server.settings[block].model = { provider: 'openai-codex', model: 'astra', reasoningEffort: 'high' }
+  server.models = { default: { provider: 'claude-code', model: 'opus' }, routableProviders: [], failures: [], groups: [
+    { id: 'openai-codex', name: 'openai-codex', models: [{ id: 'astra', name: 'astra' }, { id: 'sol', name: 'sol' }] },
+    { id: 'claude-code', name: 'Anthropic', models: [
+      { id: 'opus', name: 'opus', reasoning: { efforts: [{ id: 'max', name: 'max' }] } },
+      { id: 'sonnet', name: 'sonnet', reasoning: { efforts: [{ id: 'low', name: 'low' }] } },
+    ] },
+  ] }
+  await mount()
+  await click(zh[`tab.${group}`])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  const provider = field<HTMLInputElement>(zh.modelProvider), model = field<HTMLInputElement>(zh.modelName)
+  const effort = field<HTMLInputElement>(zh.modelEffort)
+  await click(model)
+  expect(options()).toEqual(['astra', 'sol', zh.modelInherit])
+  await type(model, 'so')
+  expect(options()).not.toContain('astra')
+  await key(model, 'Escape')
+  expect(model.value).toBe('astra')
+  await click(provider)
+  expect(options()).toEqual(['openai-codex', 'Anthropicclaude-code', zh.modelInherit])
+  await type(provider, 'ANTH')
+  expect(options()).not.toContain('openai-codex')
+  expect(all('.dt-savebar')).toHaveLength(0)
+  await click(find('Anthropicclaude-code', '[role="option"]'))
+  expect([provider.value, model.value, effort.value]).toEqual(['claude-code', '', ''])
+  await click(model)
+  expect(options()).toEqual(['opus', 'sonnet', zh.modelInherit])
+  await key(model, 'ArrowDown')
+  await key(model, 'Enter')
+  await click(effort)
+  expect(options()).toEqual(['max', zh.modelEffortDefault])
+  await click(find('max', '[role="option"]'))
+  await enter(model, 'SON')
+  expect(effort.value).toBe('')
+  await click(effort)
+  expect(options()).toEqual(['low', zh.modelEffortDefault])
+  await click(find('low', '[role="option"]'))
+  await click(zh.save)
+  expect(server.settings[block].model).toEqual({ provider: 'claude-code', model: 'sonnet', reasoningEffort: 'low' })
+  await click(provider)
+  await click(find(zh.modelInherit, '[role="option"]'))
+  await click(zh.save)
+  expect(server.settings[block].model).toBeNull()
+})
+
+it('discards unfinished searches but accepts an explicit unlisted ID even when it is a substring of another ID', async () => {
+  server.settings.eval.model = { provider: 'worker-provider', model: 'worker-model', reasoningEffort: 'high' }
+  await mount()
+  await click(zh['tab.eval'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  const model = field<HTMLInputElement>(zh.modelName)
+  await act(async () => { model.focus() })
+  await type(model, 'worker')
+  await act(async () => { model.blur() })
+  expect(model.value).toBe('worker-model')
+  expect(options()).toEqual([])
+  expect(all('.dt-savebar')).toHaveLength(0)
+  await click(model)
+  await type(model, 'worker')
+  await click(find(zh.modelUseId.replace('{id}', 'worker'), '[role="option"]'))
+  await click(zh.save)
+  expect(server.settings.eval.model).toEqual({ provider: 'worker-provider', model: 'worker' })
+})
+
 it('keeps a person\'s own value where another save changed the same setting, and says so', async () => {
   await mount()
   await click(zh['tab.execution'])
@@ -30,9 +108,9 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click(zh['mode.auto'])
   await type(field<HTMLInputElement>(zh.evalTimeout), '180')
   const [provider, model] = all('.dt-model input')
-  await type(provider as HTMLInputElement, 'worker-provider'); await type(model as HTMLInputElement, 'worker-model')
+  await enter(provider as HTMLInputElement, 'custom-provider'); await enter(model as HTMLInputElement, 'custom-model')
   await click(zh.save)
-  expect(server.settings.eval).toEqual({ mode: 'auto', timeoutSeconds: 180, model: { provider: 'worker-provider', model: 'worker-model' } })
+  expect(server.settings.eval).toEqual({ mode: 'auto', timeoutSeconds: 180, model: { provider: 'custom-provider', model: 'custom-model' } })
   await click(find(zh['promptPart.runtime/work'], '.dt-settings-link'))
   await type(field<HTMLInputElement>(zh.maxWorkers), '5')
   // An empty root uses the default directory, which the field names instead of looking set.
@@ -49,9 +127,9 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe('git worktree add "$DSH_SUPERAGENT_DIR"')
   await type(field<HTMLInputElement>(zh.blockedCommands), 'gh-personal  gh.other')
   const [workerProvider, workerModel, effort] = all('.dt-model input')
-  await type(workerProvider as HTMLInputElement, 'worker-provider'); await type(workerModel as HTMLInputElement,
-    'worker-model'); await type(effort as HTMLInputElement, 'high')
-  expect([...document.querySelectorAll('#dt-worker-model-efforts option')].map(option => option.getAttribute('value'))).toEqual(['high'])
+  await enter(workerProvider as HTMLInputElement, 'worker-provider')
+  await enter(workerModel as HTMLInputElement, 'worker-model')
+  await enter(effort as HTMLInputElement, 'high')
   await click(zh.save)
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
