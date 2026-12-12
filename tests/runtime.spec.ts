@@ -288,12 +288,12 @@ it.each([
   ['  Refresh  workspace naming details  ', 'Refresh workspace naming details'],
   ['排查长对话发送消息时的动效闪烁', '排查长对话发送消息时的动效闪烁'],
   ['👩🏽‍💻'.repeat(5), '👩🏽‍💻'.repeat(5)],
-  ['👩🏽‍💻'.repeat(13), 'Worker'],
+  ['👩🏽‍💻'.repeat(13), 'fix-regression-0123456789ab'],
   ['\u200b'.repeat(13) + '修复回归', '修复回归'],
-  ['\u200b'.repeat(13), 'Worker'],
+  ['\u200b'.repeat(13), 'fix-regression-0123456789ab'],
 ])('normalizes a Worker Session title without taking a prefix: %s', async (title, short) => {
   const sessionId = 'worker-compact-title'
-  await runtime.sessions.ensure(sessionId, join(directory, sessionId), title, 'worker')
+  await runtime.sessions.ensure(sessionId, join(directory, 'fix-regression-0123456789ab'), title, 'worker')
   expect(controller.rename).toHaveBeenCalledWith({ sessionId, title: short })
 })
 

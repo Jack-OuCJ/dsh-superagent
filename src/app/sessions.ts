@@ -177,8 +177,9 @@ export class Sessions {
       await ctx.sessionController.create({ sessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
       if (role === 'worker') {
-        // Older Tickets may only have a full title that does not fit. Never cut it mid-word.
-        await ctx.sessionController.rename({ sessionId, title: SessionTitleSchema.safeParse(title).data ?? 'Worker' })
+        // An older Ticket's full title may not fit. Use its workspace name rather than a clipped prefix.
+        const label = SessionTitleSchema.safeParse(title).data ?? SessionTitleSchema.safeParse(basename(cwd)).data ?? 'Worker'
+        await ctx.sessionController.rename({ sessionId, title: label })
       }
       result = await ctx.sessionController.resolveAgent(sessionId)
     }
