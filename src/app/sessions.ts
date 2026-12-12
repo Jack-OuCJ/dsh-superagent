@@ -202,7 +202,7 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     if (role === 'worker') {
-      const workingDirectory = (ctx as unknown as { workingDirectory?: WorkingDirectoryHost }).workingDirectory
+      const workingDirectory = ctx.get('workingDirectory') as WorkingDirectoryHost | undefined
       if (workingDirectory?.set) {
         const currentCwd = workingDirectory.get?.(result.agent.session)
         if (currentCwd && currentCwd !== cwd

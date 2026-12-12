@@ -215,7 +215,9 @@ beforeEach(async () => {
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
-  runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+  // A root Context permits undeclared property reads; a mounted Cordis plugin does not.
+  const pluginCtx = await new Promise<Context>(resolve => { ctx.inject(Object.keys(services), resolve) })
+  runtime = new Runtime(pluginCtx, testMachine({ stateDir: directory }), restarts)
   await runtime.ready
   // Source kinds are normally registered by plugins that are not loaded in unit tests.
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
@@ -1271,6 +1273,12 @@ it('keeps the shared dated parent directory when one concurrent prepare fails be
   expect(existsSync(dirA)).toBe(false)
   expect(existsSync(dirB)).toBe(true)
   expect(runtime.store.tickets.get(ticketB.id)!.assignments.at(-1)!.state).toBe('running')
+})
+
+it('creates and resumes a Worker without requiring the workingDirectory service', async () => {
+  const ensure = () => runtime.sessions.ensure('worker-optional-cwd', directory, 'Optional cwd', 'worker')
+  const worker = await ensure()
+  expect(await ensure()).toBe(worker)
 })
 
 it('relocates a missing legacy flat workspace when archived uniquely under a dated subdirectory, rebinds a missing Session cwd, and skips ambiguous matches', async () => {
