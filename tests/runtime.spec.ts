@@ -1,6 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { basename, dirname, join } from 'node:path'
@@ -1984,6 +1984,49 @@ it('gives a subagent of a worker only the worker\'s work tools, and none once th
   other.session.header = { parentSession: 'someone-else' }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: other } as never)
   expect(restricts.get('child-2')).toBeUndefined()
+})
+
+it('checks project cwd against live attachments after reload for Workers and their descendants only', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const workspace = ticket.execution!.directory
+  const local = join(realpathSync(directory), 'external local project')
+  mkdirSync(local)
+  const registry = join(workspace, '.repos.tsv')
+  await expect(runTool(sessionId, 'repository_context', {})).rejects.toThrow('No regular .repos.tsv')
+  writeFileSync(registry, '')
+  const ctx = (runtime as unknown as { ctx: Context }).ctx
+  const gate = (id: string, args: object) => ctx.waterfall('tools/pre-execute', {
+    agent: agents.get(id), name: 'subagent', arguments: args, signal: new AbortController().signal,
+  } as never, async () => ({ kind: 'allow' as const }))
+  expect(await runTool(sessionId, 'repository_context', {})).toEqual({ repositories: [] })
+  expect(await gate(sessionId, { cwd: local })).toMatchObject({ kind: 'deny' })
+  expect(await gate(sessionId, {})).toEqual({ kind: 'allow' })
+  writeFileSync(registry, `external\t本地目录，直接修改\t${local}\t—\t—\n`)
+  expect(await gate(sessionId, { cwd: local })).toEqual({ kind: 'allow' })
+  expect(await runTool(sessionId, 'repository_context', {})).toMatchObject({ repositories: [{ name: 'external' }] })
+  for (const [id, parent] of [['child', sessionId], ['ordinary', 'other']] as const) {
+    await controller.create({ sessionId: id })
+    const agent = agents.get(id)! as unknown as { session: { header: object } }
+    agent.session.header = { parentSession: parent, cwd: local, origin: 'subagent' }
+    await ctx.parallel('agent/created', { agent } as never)
+  }
+  expect(sections.get('child')!.text({})).toContain('本地目录，直接修改')
+  expect(sections.get('child')!.text({})).not.toMatch(/DSH_SUPERAGENT_(GITHUB_REPOSITORY|BRANCH) = /)
+  expect(sections.has('ordinary')).toBe(false)
+  expect(await gate('child', { cwd: directory })).toMatchObject({ kind: 'deny' })
+  expect(await gate('ordinary', { cwd: directory })).toEqual({ kind: 'allow' })
+  writeFileSync(registry, '')
+  expect(await gate(sessionId, { cwd: local })).toMatchObject({ kind: 'deny' })
+  Object.assign(agents, { list: () => [...agents.values()] })
+  await (await restart()).ready
+  expect(guards.get('child')!()).toContain('Cannot restore delegated Session')
+  expect(await runTool(sessionId, 'repository_context', {})).toEqual({ repositories: [] })
+  unlinkSync(registry)
+  await (await restart()).ready
+  expect(guards.get('child')!()).toContain('No regular .repos.tsv')
+  symlinkSync(join(directory, 'untrusted'), registry)
+  await (await restart()).ready
+  expect(guards.get('child')!()).toContain('No regular .repos.tsv')
 })
 
 it('gives a subagent of a worker\'s subagent the same work tools and guard', async () => {

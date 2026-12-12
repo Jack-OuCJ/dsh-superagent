@@ -4,22 +4,24 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { stat } from 'node:fs/promises'
-import { basename, dirname } from 'node:path'
+import { realpath, stat } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, sep } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
 import { WorkerDelegation, workerErrorDetail } from '../executor/delegation.ts'
+import { delegatedRepository, homeRoot } from '../executor/repositories.ts'
 import { delegationWorkerId } from '../delegation-id.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { SessionTitleSchema } from './assessment.ts'
 import { AgentDelivery, messageId, type DeliveryMode } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
+import { registerRepositoryContext, sharedSkills } from './repository-context.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
-import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import { environmentSection, SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
@@ -51,9 +53,9 @@ export interface SessionsHost {
 
 /**
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
- * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
+ * its skills are registered in, and the skills of one prompt revision. Descendants retain their owning ticket id on resume.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: string }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -141,6 +143,21 @@ export class Sessions {
       this.updateModelHealth()
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+    // Covers the Worker's delegation proxy and native calls by its descendants, including resumed Sessions.
+    ctx.on('tools/pre-execute', async (exec, next) => {
+      const { agent, arguments: args } = exec
+      if (exec.name !== 'subagent' || !agent || !args || typeof args !== 'object' || !('cwd' in args)) return next()
+      const binding = this.bindings.get(agent)
+      const id = binding?.subagent ?? ticketOfSession(agent.id)
+      if (!binding || !id) return next()
+      const execution = this.host.store.tickets.get(id)?.execution
+      if (!execution || typeof args.cwd !== 'string' || !args.cwd.trim()) return { kind: 'deny', reason: 'Expected a ticket repository directory' }
+      try {
+        const cwd = isAbsolute(args.cwd) ? args.cwd : `${this.cwd(agent) ?? execution.directory}${sep}${args.cwd}`
+        await delegatedRepository(ctx, execution, cwd, exec.signal)
+      } catch (error) { return { kind: 'deny', reason: String(error) } }
+      return next()
+    })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
     // its first turn DSH refuses any selection, which leaves it as it is.
     ctx.inject(['agentPresets'], child => {
@@ -162,6 +179,18 @@ export class Sessions {
     for (const ticket of this.host.store.tickets.list()) {
       const agent = this.ctx.agents.get(workerSessionId(ticket.id) as SessionId)
       if (agent) await this.decorate(agent)
+    }
+    for (const agent of this.ctx.agents.list?.() ?? []) {
+      if (!agent.session.header.parentSession || this.bindings.has(agent) || delegationWorkerId(agent.id)) continue
+      try { await this.limitSubagent(agent) }
+      catch (error) {
+        // A stale child must not prevent other tickets from recovering. A fresh activation revalidates from disk.
+        const reason = `Cannot restore delegated Session ${agent.id}: ${String(error)}`
+        this.ctx.logger.warn(reason)
+        const binding = this.bindings.get(agent) ?? { disposers: [] as (() => void)[] }
+        binding.disposers.push(agent.ctx.tools.guard(() => reason))
+        this.bindings.set(agent, binding)
+      }
     }
   }
   /** Creates or resumes a role Session with its model, policy and permissions. Only a newly created Worker Session gets a generated title. */
@@ -324,14 +353,8 @@ export class Sessions {
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
       return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
     }, ...(master ? { complete: true } : {}) }))
-    // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
-    const skillScope = agent.ctx.inject(['skills'], scope => {
-      binding.scope = scope
-      binding.skills = undefined
-      this.bindSkills(binding, host.prompts.current())
-    })
-    binding.disposers.push(() => { skillScope.dispose().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release a skill scope: %s', String(error)) }) })
-    await skillScope
+    const workspace = ticket?.execution?.directory
+    await this.installSkills(agent, binding, workspace)
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding, master)
@@ -352,6 +375,11 @@ export class Sessions {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
       binding.disposers.push(...this.delegation.install(agent))
+      registerRepositoryContext(this.ctx, register, agent, () => {
+        const execution = this.ticketOf(agent)?.execution
+        if (!execution) throw new Error('Ticket workspace is no longer available')
+        return execution
+      })
     }
   }
   /**
@@ -388,22 +416,58 @@ export class Sessions {
    * it is.
    */
   private async limitSubagent(agent: Agent): Promise<void> {
+    if (agent.session.header.origin && agent.session.header.origin !== 'subagent') return
     let parent = agent.session.header.parentSession
     const seen = new Set<SessionId>()
     while (parent !== undefined && !seen.has(parent)) {
-      const ticketId = ticketOfSession(delegationWorkerId(parent) ?? parent)
+      const ticketId = ticketOfSession(parent)
       if (ticketId !== undefined) {
-        if (this.host.store.tickets.get(ticketId)) {
-          this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
-        }
+        const ticket = this.host.store.tickets.get(ticketId)
+        if (!ticket) return
+        const binding: SessionBinding = { disposers: this.workOnly(agent, ticketId), subagent: ticketId }
+        this.bindings.set(agent, binding)
+        const execution = ticket.execution
+        if (!execution) return
+        const cwd = this.cwd(agent)
+        if (!cwd || cwd === execution.directory || await realpath(cwd) === await realpath(execution.directory)) return
+        const repo = await delegatedRepository(this.ctx, execution, cwd, this.host.lifetime)
+        if (this.bindings.get(agent) !== binding) return
+        binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-delegation', order: 9999, interpolate: false, text: context => {
+          const current = this.host.store.tickets.get(ticketId) ?? ticket
+          const { config } = this.promptFor(agent, context.signal !== undefined)
+          const variables = this.host.environment(current).filter(item => item.owner === 'executor'
+            && (repo.branch || item.key !== 'DSH_SUPERAGENT_BRANCH'))
+          return [config.scope, config.delivery, mandateInstructions(current.mandate), environmentSection(config, variables),
+            `Your project directory is ${JSON.stringify(repo.cwd)}. Delivery: ${repo.delivery}.`,
+            'Work only on the delegated task. Return results to the Worker. Do not push, open PRs, merge or report on its behalf.'].join('\n\n')
+        } }))
+        await this.installSkills(agent, binding, execution.directory)
         return
       }
       seen.add(parent)
       const live = this.ctx.agents.get(parent)
       // DSH may resume a child without restoring its intermediate parents.
       const header = live?.session.header ?? await this.ctx.sessionPersistence.stat?.(parent).then(found => found?.header, () => undefined)
+      const worker = delegationWorkerId(parent)
+      if (worker && header?.parentSession !== worker) throw new Error('Delegation Session belongs to a different Worker')
       parent = header?.parentSession
     }
+  }
+  private cwd(agent: Agent): string | undefined {
+    const directory = this.ctx.get('workingDirectory') as WorkingDirectoryHost | undefined
+    return directory?.get?.(agent.session) ?? agent.session.header.cwd
+  }
+  private async installSkills(agent: Agent, binding: SessionBinding, workspace?: string): Promise<void> {
+    const home = workspace && await homeRoot(workspace)
+    if (this.bindings.get(agent) !== binding) return
+    const skillScope = agent.ctx.inject(['skills'], scope => {
+      binding.scope = scope
+      binding.skills = undefined
+      this.bindSkills(binding, this.host.prompts.current())
+      if (home && workspace) scope.skills.registerProvider(() => sharedSkills(scope.skills, agent, home, workspace))
+    })
+    binding.disposers.push(() => { skillScope.dispose().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release a skill scope: %s', String(error)) }) })
+    await skillScope
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
