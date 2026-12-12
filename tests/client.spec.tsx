@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
 import { apply } from '../src/client/index.tsx'
-import { installDelegationPanel } from '../src/client/delegation-panel.tsx'
+import { installDelegationActivity, installDelegationPanel } from '../src/client/delegation-panel.tsx'
 import { delegationSessionId } from '../src/delegation-id.ts'
 import { zh } from '../src/client/locales.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -18,6 +18,7 @@ function fixture(listed: string[]) {
   const entries: Entry[] = []
   const dictionaries: Record<string, unknown> = {}
   const ctx = {
+    inject: vi.fn(),
     slots: { inject: (_name: string, register: () => void) => register(), entries: () => [], subscribe: () => () => {},
       register: (options: Entry['options'], component: Entry['component']) => { entries.push({ options, component }); return () => {} } },
     locale: { register: (ns: string, value: unknown) => { dictionaries[ns] = value; return () => {} }, bind: () => t },
@@ -111,6 +112,86 @@ it('shows delegated and historical children inside the original Worker section',
   const ordinaryView = await render(mounted[0]!, { ...hooks, sessionId: ordinary })
   try { expect(ordinaryView.container.textContent).toBe(ordinary) }
   finally { ordinaryView.dispose() }
+})
+
+it('mirrors the RC subagent activity and controls without changing the Worker history or navigation', async () => {
+  const worker = 'worker-t1', delegate = delegationSessionId(worker)
+  const byId: Record<string, { parentId: string; origin: string }> = {}
+  const refreshProjections = vi.fn(async (_id: string) => {})
+  const sessions = { list: { getSnapshot: () => ({ byId }) }, refreshProjections }
+  const opened = vi.fn(), detach = vi.fn(), listener = vi.fn()
+  let changed!: () => void
+  const rows = [{ id: 'child', status: 'running', action: { onClick: () => opened(delegate) } }]
+  const observe = vi.fn((_id: string) => ({ getSnapshot: () => rows, subscribe: (fn: () => void) => { changed = fn; return detach } }))
+  const native = { id: 'subagents', order: 200, observe, title: () => 'Subagents' }
+  type Activity = Omit<typeof native, 'observe'> & { observe(id: string): ReturnType<typeof observe> }
+  const activities = new Map<string, Activity>()
+  const listeners = new Set<() => void>()
+  const register = (activity: Activity) => {
+    if (activities.has(activity.id)) throw new Error('duplicate activity')
+    activities.set(activity.id, activity)
+    listeners.forEach(fn => fn())
+    return () => { activities.delete(activity.id); listeners.forEach(fn => fn()) }
+  }
+  const hub = { register, registeredActivities: { getSnapshot: () => [...activities.values()],
+    subscribe: (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn) } } }
+  const dispose: (() => void)[] = []
+  const controls = new Map<string, unknown>()
+  const action = { component: () => null, options: { key: 'subagents' }, module: '@deepseek-ai/dsh-client-ui-subagent',
+    inject: () => ({ openChildAside: opened }), locale: 'subagent' }
+  const effect = (run: () => () => void) => { dispose.push(run()) }
+  const slots = {
+    inject: (_name: string, run: () => () => void) => effect(run), subscribe: () => () => {}, entries: () => [action],
+    register: ({ name, ...options }: { name: string }, component: unknown) => {
+      controls.set(name, { ...options, component })
+      return () => controls.delete(name)
+    },
+  }
+  const inject = (_deps: string[], mount: (scope: unknown) => void) => mount({ slots, get: () => hub, effect })
+  installDelegationActivity({ inject, sessions } as never, () => zh.delegatedSubagents)
+  expect(activities.size).toBe(0)
+  const remove = register(native)
+  const activity = activities.get('dsh-superagent-delegation')!
+  expect(activities.get('subagents')).toBe(native)
+  expect(activity.title()).toBe('委派的子智能体')
+  for (const suffix of ['icon', 'item.actions']) {
+    expect(controls.get(`conversation.session.panel.activity.${suffix}`)).toMatchObject({
+      key: activity.id, component: action.component, inject: action.inject, locale: action.locale,
+    })
+  }
+  expect(activity.observe('ordinary').getSnapshot()).toEqual([])
+  expect(observe).not.toHaveBeenCalled()
+  const source = activity.observe(worker)
+  const release = source.subscribe(listener)
+  expect(source.getSnapshot()).toEqual([])
+  expect(refreshProjections).not.toHaveBeenCalled()
+  byId[delegate] = { parentId: 'worker-other', origin: 'side' }
+  changed()
+  expect(source.getSnapshot()).toEqual([])
+  byId[delegate] = { parentId: worker, origin: 'side' }
+  changed(); changed()
+  expect(refreshProjections).toHaveBeenCalledExactlyOnceWith(delegate)
+  expect(observe).toHaveBeenCalledExactlyOnceWith(delegate)
+  expect(source.getSnapshot()).toBe(rows)
+  source.getSnapshot()[0]!.action.onClick()
+  expect(opened).toHaveBeenCalledExactlyOnceWith(delegate)
+  release()
+  expect(detach).toHaveBeenCalledOnce()
+  remove()
+  expect(activities.size).toBe(0)
+  register(native)
+  expect(activities.size).toBe(2)
+  dispose.reverse().forEach(fn => fn())
+  expect([...activities.values()]).toEqual([native])
+  expect(controls.size).toBe(0)
+  expect(listeners.size).toBe(0)
+})
+
+it('does not invent delegated activities on a register-only panel', () => {
+  const register = vi.fn()
+  const inject = (_deps: string[], mount: (scope: unknown) => void) => mount({ get: () => ({ register }) })
+  installDelegationActivity({ inject } as never, () => zh.delegatedSubagents)
+  expect(register).not.toHaveBeenCalled()
 })
 
 it('polls one request at a time, keeps the data while new dependencies load, and polls less while hidden', async () => {

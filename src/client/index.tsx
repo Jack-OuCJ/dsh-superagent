@@ -13,7 +13,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { openKnownSession, SessionNavigationError } from '../navigation.ts'
 import { App } from './app.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
-import { installDelegationPanel } from './delegation-panel.tsx'
+import { installDelegationActivity, installDelegationPanel } from './delegation-panel.tsx'
 import { en, zh } from './locales.ts'
 import type { T } from './text.ts'
 
@@ -52,6 +52,7 @@ export function apply(ctx: ClientContext): void {
   installDelegationPanel(ctx)
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   const t = ctx.locale.bind(NS)
+  installDelegationActivity(ctx, () => t('delegatedSubagents'))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
