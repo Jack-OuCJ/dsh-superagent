@@ -192,13 +192,13 @@ it('asks for a complete Worker Session title before accepting, without blocking 
   h.runtime.receive(trigger); await h.runtime.idle()
   const accept = { kind: 'accept', trigger_id: trigger.id, title: '修复回归', worktree_name: 'fix', acknowledgement: '收到。' }
   const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
-    accept, { ...accept, session_title: '\u200b' }, { ...accept, session_title: '长'.repeat(27) },
-    { ...accept, session_title: '  修复回归  ' },
+    accept, { ...accept, session_title: '\u200b\u200d\ufe0f' }, { ...accept, session_title: '长'.repeat(27) },
+    { ...accept, session_title: '  修复 \u200b UI 回归  ' },
   ] }) as { results: Record<string, unknown>[] }
   expect(results.map(item => item.refused ?? item.decision)).toEqual([
     'accept needs session_title', expect.stringMatching(/^session_title: /), expect.stringContaining('80 UTF-8 bytes'), 'accept',
   ])
-  expect(h.runtime.store.tickets.list().map(ticket => ticket.execution?.sessionTitle)).toEqual(['修复回归'])
+  expect(h.runtime.store.tickets.list().map(ticket => ticket.execution?.sessionTitle)).toEqual(['修复 UI 回归'])
 })
 
 it('decides a candidate\'s batch with its card\'s trigger: a second accept keeps the first, and no other decision contradicts it', async () => {

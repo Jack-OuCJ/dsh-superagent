@@ -21,9 +21,9 @@ import type { Effects } from './effects.ts'
 export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Specific English name, not pinyin. Use 1–4 lowercase words in kebab-case, at most 32 characters, e.g. fix-plan-color.')
 /** Ask for a rewrite instead of letting DSH truncate a title at its default byte limit. */
 const SESSION_TITLE_BYTES = 80
-export const SessionTitleSchema = z.string().overwrite(title => stripVTControlCharacters(title).replace(/\s+/gu, ' ')
-  .replace(/[\p{Cc}\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F]/gu, '').trim())
-  .min(1, 'Write a visible Worker Session title')
+export const SessionTitleSchema = z.string().overwrite(title => stripVTControlCharacters(title)
+  .replace(/(?!\s)[\p{Cc}\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F]/gu, '').replace(/\s+/gu, ' ').trim())
+  .refine(text => /[^\s\p{Default_Ignorable_Code_Point}]/u.test(text), 'Write a visible Worker Session title')
   .refine(text => Buffer.byteLength(text) <= SESSION_TITLE_BYTES, `Rewrite as a complete phrase within ${SESSION_TITLE_BYTES} UTF-8 bytes`)
   .describe(`accept: summarize the task in a few words for the Worker Session, at most ${SESSION_TITLE_BYTES} UTF-8 bytes.`)
 /** Schema for the main Session's proactive candidate assessment decision (`orchestrator_eval_decide`). */
