@@ -22,7 +22,7 @@ An `idle` Ticket has finished its turn without an outstanding question. A Trigge
 
 ## The Executor
 
-Each Ticket gets an Executor Session with the ID `worker-<ticket id>` and a directory named after the Ticket's short name. Directories are created under the configured execution root, which defaults to `<stateDir>/work`.
+Each Ticket gets an Executor Session with the ID `worker-<ticket id>` and a directory named after the Ticket's short name. New Ticket directories are created under `<execution root>/<YYYYMMDD>/<name>` using the host's local date when the Ticket was accepted; the execution root defaults to `<stateDir>/work`. Earlier Tickets keep their recorded absolute paths; if a legacy flat directory is archived into a unique `<execution root>/<YYYYMMDD>/<name>` subdirectory, resuming or retrying the Ticket relocates its recorded directory there instead of re-preparing at the old flat path.
 
 The DSH sidebar names a new Worker workspace `[Agent] <directory name>`. Its Executor Session uses the start of the Ticket title, up to 12 Chinese or 24 ASCII characters.
 
@@ -54,7 +54,7 @@ Worker subagents, including nested ones, use DeepSeek Harness's `standard` prese
 
 ### Preparing a Ticket directory
 
-Before the first Assignment, if the Ticket directory does not exist, the prepare command runs once with `sh` in the execution root. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory.
+Before the first Assignment, if the Ticket directory does not exist, the host creates its dated parent directory and runs the prepare command once with `sh` in the Ticket's execution root. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory.
 
 A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again.
 

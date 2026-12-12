@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Execution, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
-import { WorkerSlots, inputMessage, mandateInstructions, ticketBranchName, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+import { WorkerSlots, inputMessage, mandateInstructions, ticketBranchName, ticketDateSegment, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
@@ -883,14 +883,17 @@ describe('the Executor\'s parts', () => {
   it('words an assignment, and the limits an inferred mandate sets, from the ticket alone', () => {
     const settings = SettingsSchema.parse({ policy: { rules: [{ id: 'copy', name: 'Copy fixes', enabled: true,
       instruction: 'Fix typos only.' }] } })
-    const ticket = { id: 'ticket-0123456789abcdef', origin: { triggerId: 'tr1', triggerIds: [] },
+    const createdAt = new Date(2026, 11, 12, 0, 45, 0).toISOString()
+    const ticket = { id: 'ticket-0123456789abcdef', createdAt, origin: { triggerId: 'tr1', triggerIds: [] },
       mandate: { strength: 'inferred', policyVersion: 'v1', basis: { rules: ['copy'] }, actor: { source: 'github', id: 'alice' },
         scope: '' } } as unknown as Ticket
     const execution = ticketExecution(ticket, { kind: 'accept', title: 'Fix', scope: 'the typo', reason: 'r', name: 'fix-typo' } as never,
       settings, '/state')
-    // The directory keeps the id to tell Sessions apart; the branch carries only the short name.
-    expect(execution).toEqual(expect.objectContaining({ name: 'fix-typo-ticket-01234', directory: '/state/work/fix-typo-ticket-01234',
-      branch: 'agent/fix-typo' }))
+    // The directory keeps the id to tell Sessions apart, nested under the host's local YYYYMMDD; the branch carries only the short name.
+    expect(execution).toEqual(expect.objectContaining({ name: 'fix-typo-ticket-01234', directory: '/state/work/20261212/fix-typo-ticket-01234',
+      root: '/state/work', branch: 'agent/fix-typo' }))
+    expect(ticketDateSegment(new Date(2026, 0, 5, 23, 59, 59).toISOString())).toBe('20260105')
+    expect(ticketDateSegment('not-a-date')).toMatch(/^\d{8}$/)
     expect(execution).not.toHaveProperty('session')
     // The source Trigger goes with the assignment, so the text does not point at it.
     expect(execution.assignment).toContain('Scope: the typo.')
