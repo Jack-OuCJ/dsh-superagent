@@ -142,6 +142,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const root = executionRoot(settings, stateDir)
   const directory = join(root, ticketDateSegment(ticket.createdAt), name)
   return { name, directory, root, assignment, branch,
+    ...outcome.sessionTitle ? { sessionTitle: outcome.sessionTitle } : {},
     ...outcome.repository ? { repository: outcome.repository } : {} }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
@@ -380,7 +381,7 @@ export class DshExecutor implements Executor {
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.execution?.sessionTitle ?? ticket.title, 'worker')
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -548,7 +549,7 @@ export class DshExecutor implements Executor {
     if (!current()) return
     this.executionTarget(ticket)
     const sessionId = workerSessionId(ticket.id)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
+    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.execution?.sessionTitle ?? ticket.title, 'worker')
     if (!current()) return
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)

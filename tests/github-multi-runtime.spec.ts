@@ -79,7 +79,7 @@ function fakeGithub() {
 }
 
 const acceptArgs = (triggerId: string, name: string) => ({ kind: 'accept', trigger_id: triggerId, title: `Fix ${name}`,
-  worktree_name: `fix-${name}`, acknowledgement: `Correcting the ${name} title.` })
+  session_title: `Fix ${name}`, worktree_name: `fix-${name}`, acknowledgement: `Correcting the ${name} title.` })
 
 let host: Host | undefined
 beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }) })
