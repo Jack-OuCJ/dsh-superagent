@@ -115,6 +115,9 @@
 .dt-model-list small { display: block; font-weight: 400; }
 .dt-model-choice input[aria-expanded='true']::placeholder { color: var(--dsw-alias-label-tertiary); }
 .dt-grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.dt-tool-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px 12px; }
+.dt-tool-list label { display: flex; align-items: center; gap: 6px; font-size: 13px; line-height: 20px; overflow-wrap: anywhere; cursor: pointer; }
+.dt-tool-list input { flex: none; accent-color: var(--dsw-alias-brand-primary); }
 .dt-changes { display: flex; flex-direction: column; gap: 2px; font-size: 13px; line-height: 20px; }
 .dt-changes li::before { content: '· '; color: var(--dsw-alias-label-caption); }
 .dt-main { display: flex; flex-direction: column; gap: 24px; min-width: 0; }

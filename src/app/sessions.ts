@@ -23,6 +23,8 @@ import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { environmentSection, SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
+import { toolNames, workerPermissions } from './worker-permissions.ts'
+import { selectableWorkerTool } from '../worker-tools.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
@@ -55,7 +57,13 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision. Descendants retain their owning ticket id on resume.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: string }
+interface SessionBinding {
+  disposers: (() => void)[]
+  scope?: Context
+  skills?: { revision: number; dispose: () => void }
+  subagent?: string
+  work?: ReturnType<typeof workerPermissions>
+}
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -65,15 +73,8 @@ declare module '@deepseek-ai/cordis' {
     'agent-preset/selected'(sessionId: string, agentPreset: string): void
   }
 }
-/**
- * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
- * subagents. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
- * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
- * messages other Sessions, or edits documents.
- */
 const ROUTER_TOOLS = ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
-const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
-  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
@@ -109,6 +110,7 @@ export class Sessions {
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
+  private refreshingTools = false
   private readonly retryHealth = new RetryHealth()
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
@@ -126,6 +128,16 @@ export class Sessions {
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
+    // Restriction changes emit this event too. Coalesce notifications and skip unchanged masks.
+    let queued = false
+    ctx.on('tools/change', () => {
+      if (queued || this.refreshingTools) return
+      queued = true
+      queueMicrotask(() => {
+        queued = false
+        if (!this.host.closing()) this.refreshWorkerTools()
+      })
+    })
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       if (ticketOfSession(agent.id) !== undefined) {
@@ -372,9 +384,7 @@ export class Sessions {
         return noWait(execution, () => this.routed(agent))
       }))
     } else {
-      // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
-      binding.disposers.push(...this.workOnly(agent, ticket!.id))
-      binding.disposers.push(...this.delegation.install(agent))
+      this.workOnly(agent, ticket!.id, binding, ['repository_context', ...tools.map(tool => tool.name)])
       registerRepositoryContext(this.ctx, register, agent, () => {
         const execution = this.ticketOf(agent)?.execution
         if (!execution) throw new Error('Ticket workspace is no longer available')
@@ -395,20 +405,44 @@ export class Sessions {
       return (selected ?? agent.session.header.agentPreset) === ROUTER_PRESET
     } catch { return false }
   }
-  /**
-   * An Executor Session's tools: only the profile's work tools, which DSH requires to be known, and none once its ticket
-   * ended. A failed or blocked worker keeps its tools, so a person may continue it in its Session; only automated input waits
-   * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
-   * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
-   */
-  private workOnly(agent: Agent, ticketId: string): (() => void)[] {
-    const store = this.host.store
-    const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
-      const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
-    })]
+  /** Discover global plugins even before the first Ticket, plus the preset and local entries of live Workers. */
+  workerToolCatalog(): string[] {
+    const registry = this.ctx.get('tools')
+    const names = new Set(registry ? toolNames(registry) : [])
+    for (const [agent, binding] of this.bindings) {
+      if (!binding.work || binding.subagent) continue
+      for (const scope of [scopeParentOf(agent), agent]) {
+        for (const name of toolNames(agent.ctx.tools, scope)) names.add(name)
+      }
+    }
+    return [...names].filter(selectableWorkerTool).sort()
+  }
+  /** Report model-visible, policy-admitted names, not the saved intent. Do not start a Session or a turn. */
+  visibleWorkerTools(ticketId: string): string[] | null {
+    const agent = this.ctx.agents.get(workerSessionId(ticketId) as SessionId)
+    const work = agent && this.bindings.get(agent)?.work
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!agent || !work || !ticket || !liveTicket(ticket)) return null
+    return toolNames(agent.ctx.tools, agent).filter(name => work.permits(name)).sort()
+  }
+  refreshWorkerTools(): void {
+    const names = this.host.store.settings().executor.workerTools
+    this.refreshingTools = true
+    try {
+      for (const [agent, binding] of this.bindings) {
+        try { binding.work?.refresh(names) }
+        catch (error) { this.ctx.logger.warn('Could not refresh Worker tools for %s: %s', agent.id, String(error)) }
+      }
+    } finally { this.refreshingTools = false }
+  }
+  private workOnly(agent: Agent, ticketId: string, binding: SessionBinding, local: string[] = ['structured_output']): void {
+    const { store } = this.host
+    binding.work = workerPermissions(agent, () => {
+      const ticket = store.tickets.get(ticketId)
+      return !!ticket && liveTicket(ticket)
+    }, local, binding.subagent ? undefined : this.delegation)
+    binding.disposers.push(binding.work.dispose)
+    binding.work.refresh(store.settings().executor.workerTools)
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
@@ -424,8 +458,9 @@ export class Sessions {
       if (ticketId !== undefined) {
         const ticket = this.host.store.tickets.get(ticketId)
         if (!ticket) return
-        const binding: SessionBinding = { disposers: this.workOnly(agent, ticketId), subagent: ticketId }
+        const binding: SessionBinding = { disposers: [], subagent: ticketId }
         this.bindings.set(agent, binding)
+        this.workOnly(agent, ticketId, binding)
         const execution = ticket.execution
         if (!execution) return
         const cwd = this.cwd(agent)

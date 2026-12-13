@@ -144,6 +144,24 @@ it('offers a Ticket awaiting review its review place and Session in the page hea
     'https://github.com/acme/widgets/pull/42']])
 })
 
+it('opts into a discovered tool, persists only selected names and lets the operator revoke it', async () => {
+  at({ page: 'settings', query: { group: 'execution' } })
+  await mount()
+  const box = (name: string) => all('.dt-tool-list label').find(label => label.textContent === name)!.querySelector('input')!
+  const name = 'codex_generate_image', defaults = server.settings.executor.workerTools
+  expect(box(name).checked).toBe(false)
+  expect(box('read').checked).toBe(true)
+  await click(box(name))
+  await click(zh.save)
+  expect(server.settings.executor.workerTools).toEqual([...defaults, name])
+  await remount(en)
+  expect(box(name).checked).toBe(true)
+  expect(box('third_party_lookup').checked).toBe(false)
+  await click(box(name))
+  await click(en.save)
+  expect(server.settings.executor.workerTools).toEqual(defaults)
+})
+
 it('keeps what a person types in the Execution settings, converting it once on save', async () => {
   await mount()
   await click(zh['tab.execution'])

@@ -131,7 +131,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await enter(workerModel as HTMLInputElement, 'worker-model')
   await enter(effort as HTMLInputElement, 'high')
   await click(zh.save)
-  expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
+  expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work', workerTools: expect.arrayContaining(['read', 'bash']),
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
       model: 'worker-model', reasoningEffort: 'high' } })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
