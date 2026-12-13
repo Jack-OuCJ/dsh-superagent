@@ -21,7 +21,7 @@ type CurrentModel = { current(): Readonly<ModelSelection> | undefined; select(se
 type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
 type SandboxPolicy = { overrideOf(session: Agent['session']): SandboxMode | undefined }
 const modelOf = (agent: Agent) => (agent as Agent & { model?: CurrentModel }).model
-const toolNames = ['subagent', 'list_agents', 'send_message', 'interrupt_agent']
+export const DELEGATION_TOOLS = ['subagent', 'list_agents', 'send_message', 'interrupt_agent']
 const treesOf = (ctx: Context): SubagentTrees | undefined => {
   const trees = ctx.get('subagents') as Partial<SubagentTrees> | undefined
   return typeof trees?.waitForTreeWork === 'function' && typeof trees.drainDescendants === 'function' ? trees as SubagentTrees : undefined
@@ -45,13 +45,8 @@ export class WorkerDelegation {
 
   supported(): boolean { return treesOf(this.ctx) !== undefined }
 
-  install(worker: Agent): (() => void)[] {
-    if (!this.supported()) return []
-    const parent = scopeParentOf(worker)
-    return toolNames.flatMap(name => {
-      const native = worker.ctx.tools.get(name, parent)
-      return native ? [worker.ctx.tools.register(this.delegateTool(worker, native))] : []
-    })
+  install(worker: Agent, native: ToolDefinition): () => void {
+    return worker.ctx.tools.register(this.delegateTool(worker, native))
   }
 
   async wait(worker: Agent): Promise<boolean> {

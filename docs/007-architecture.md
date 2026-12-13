@@ -301,6 +301,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
 | `src/delegation-id.ts` | Maps Worker and delegation Session IDs |
+| `src/worker-tools.ts` | `DEFAULT_WORKER_TOOLS` and `selectableWorkerTool`: the default allowlist and the rules for which tool names the panel can offer and Settings can accept |
 | `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
 | `src/core/engine.ts` | The Engine, the core's entry point, and the role interfaces `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` and `EngineForExecutor` |
@@ -334,6 +335,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
+| `src/app/worker-permissions.ts` | Discovers selectable DeepSeek Harness tools and enforces the same work tool permissions for Workers and their subagents through an allow mask and a call guard |
+| `src/app/host-reads.ts` | Reads the model catalog and complete Session event logs, falling back to `sessionController` when the corresponding host API is absent |
 | `src/app/repository-context.ts` | The Worker's `repository_context` tool and the scoped Home Repo skill fallback for project lookups |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
@@ -438,6 +441,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs; a worker's hand-back and context follow, and the main Session's note |
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
+| `tests/host-reads.spec.ts` | Authorization before host reads, fallback to legacy APIs only when current APIs are absent, and raw event offsets in filtered transcripts |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/master-rebind.spec.ts` | Changes the main Session without disturbing Feishu, active Tickets, or queued deliveries |
@@ -556,7 +560,9 @@ For a project lookup, ordinary skills resolve in project, Home Repo, then user o
 
 For project work, the Worker passes the returned `cwd` to `subagent`. An explicit working directory must resolve to a registered root of the same Ticket. The child starts in that directory without changing the Worker's directory.
 
-The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo and subagent tools. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
+`WORKER_PRESET` selects the worker preset in `cordis.patch.yml`. `executor.workerTools` sets the work tool allowlist for Workers and their subagents across all Tickets. Installing a plugin does not extend the allowlist.
+
+The allowlist cannot grant Ticket management or cross-Session controls. Subagents do not inherit the Worker's Ticket tools. Tool calls are refused after the Ticket ends.
 
 ### Result shapes and assessment context
 

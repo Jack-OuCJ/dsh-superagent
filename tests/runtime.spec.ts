@@ -167,6 +167,8 @@ beforeEach(async () => {
       const preset = {}
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+      inherited.push('codex_generate_image', 'third_party_lookup', 'superagent_dispatch', 'orchestrator_route', 'session_event_read')
+      const masks = new Set<{ allow: string[] }>()
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -176,9 +178,13 @@ beforeEach(async () => {
           const own = scope === agents.get(sessionId)
           return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
         },
+        getAll: (scope: object) => scope === preset ? inherited.map(name => ({ name })) : [
+          ...inherited.filter(name => [...masks].every(mask => mask.allow.includes(name))).map(name => ({ name })),
+          ...sessionTools.values(), { name: 'local_extension' }],
         restrict: vi.fn((rule: { allow: string[] }) => {
           if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
-          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+          masks.add(rule)
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => masks.delete(rule)
         }),
         guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
@@ -1965,6 +1971,75 @@ it('selects its own preset again for a main Session or worker a person switched 
   emit(runtime.masterId, 'standard')
   await vi.waitFor(() => expect(presets.select).toHaveBeenCalledTimes(1))
   await expect(presets.select.mock.results[0]!.value).rejects.toMatchObject({ code: 'agent-preset/locked' })
+})
+
+it('discovers work tools and applies panel grants and revocations to existing and resumed Worker trees', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const ctx = (runtime as unknown as { ctx: Context }).ctx
+  const child = async (id: string, parent: string) => {
+    await controller.create({ sessionId: id })
+    const agent = agents.get(id)! as unknown as { session: { header: object } }
+    agent.session.header = { parentSession: parent, origin: 'subagent' }
+    await ctx.parallel('agent/created', { agent } as never)
+  }
+  await child('child', sessionId)
+  const catalog = (await api('GET', 'settings')).body as { workerTools: string[] }
+  const image = 'codex_generate_image', extra = 'third_party_lookup'
+  expect(catalog.workerTools).toEqual(expect.arrayContaining([image, extra, 'local_extension', 'read']))
+  const save = (workerTools: string[], origin: SettingsOrigin = 'panel') => runtime.settings.save('executor',
+    { ...runtime.store.settings().executor, workerTools }, runtime.store.blockRevision('executor'), origin)
+  const visible = async () => (await api('GET', `tickets/${ticket.id}/tools`)).body as { tools: string[] }
+  const check = (id: string, name: string) => guards.get(id)!({ name, arguments: {} })
+  const defaults = runtime.store.settings().executor.workerTools
+  expect((await visible()).tools).not.toContain(image)
+  for (const name of ['orchestrator_route', 'orchestrator_report', 'superagent_dispatch', 'session_event_read', 'session_send_message',
+    'schedule_create', 'plugin_manager', 'create_goal', 'ask_user_question', 'run_code', 'repository_context',
+    'open_session', 'list_sessions', 'send_to_session', 'remote.orchestrator_route', 'change_host', 'feishu_doc_edit']) {
+    expect(catalog.workerTools).not.toContain(name)
+    await expect(save([name])).rejects.toThrow('Reserved')
+  }
+  await expect(save(['not_registered'])).rejects.toMatchObject({ code: 'workerToolUnavailable' })
+  await expect(save([image], 'tool')).rejects.toMatchObject({ code: 'panelOnlyEnvironment' })
+  expect(await save([...defaults, image, 'local_extension'])).toMatchObject({ restarting: false, saved: true })
+  expect((await visible()).tools).toEqual(expect.arrayContaining([image, 'local_extension', 'orchestrator_report']))
+  expect((await visible()).tools).not.toContain(extra)
+  await child('grandchild', 'child')
+  for (const id of [sessionId, 'child', 'grandchild']) {
+    expect(restricts.get(id)?.at(-1)).toMatchObject({ allow: expect.arrayContaining([image]) })
+    expect(check(id, image)).toBeUndefined()
+    expect(check(id, 'local_extension')).toBeUndefined()
+    expect(check(id, 'session_send_message')).toBeTruthy()
+    expect(check(id, 'orchestrator_route')).toBeTruthy()
+  }
+  expect(check('child', 'structured_output')).toBeUndefined()
+  expect(check('child', 'orchestrator_report')).toBeTruthy()
+  expect(check(sessionId, 'orchestrator_report')).toBeUndefined()
+  expect(check(runtime.masterId, image)).toBeTruthy()
+  const { workerTools: _, ...legacy } = runtime.store.settings().executor
+  await runtime.settings.save('executor', { ...legacy, maxWorkers: 4 }, runtime.store.blockRevision('executor'), 'panel')
+  expect(runtime.store.settings().executor.workerTools).toContain(image)
+  await save([extra])
+  for (const id of [sessionId, 'child', 'grandchild']) {
+    expect(restricts.get(id)?.at(-1)).toEqual({ allow: [extra] })
+    for (const name of [image, 'local_extension', 'read', 'subagent']) expect(check(id, name)).toBeTruthy()
+  }
+  expect((await visible()).tools).not.toContain(image)
+  expect((await visible()).tools).toContain(extra)
+  expect(policyHistory(runtime.store, runtime.sources, '').items[0]?.changes).toEqual(expect.arrayContaining([
+    { code: 'workerToolsAdded', items: [extra] }, { code: 'workerToolsRemoved', items: expect.arrayContaining([image]) }]))
+  const original = guards.get('grandchild')
+  Object.assign(agents, { list: () => [...agents.values()] })
+  await (await restart()).ready
+  expect(guards.get('grandchild')).not.toBe(original)
+  expect((await visible()).tools).toContain(extra)
+  expect((await visible()).tools).not.toContain(image)
+  await save([image])
+  for (const id of ['child', 'grandchild']) {
+    expect(check(id, image)).toBeUndefined()
+    expect(check(id, extra)).toBeTruthy()
+  }
+  runtime.engine.stopTicket(ticket.id)
+  expect((await visible()).tools).toBeNull()
 })
 
 it('gives a subagent of a worker only the worker\'s work tools, and none once the ticket ended', async () => {

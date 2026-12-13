@@ -6,6 +6,28 @@ import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
 import { WorkerDelegation, workerErrorDetail } from '../src/executor/delegation.ts'
 import { delegationSessionId } from '../src/delegation-id.ts'
 import { jobRegistry } from './fixtures/host.ts'
+import { toolNames, workerPermissions } from '../src/app/worker-permissions.ts'
+
+it('reads legacy schemas and keeps the inherited mask closed if a local delegation proxy conflicts', () => {
+  const definitions = [{ name: 'subagent' }, { name: 'list_agents' }, { name: 'read' }]
+  const restrict = vi.fn(() => vi.fn()), dispose = vi.fn()
+  const tools = { schemas: () => definitions, get: (name: string) => definitions.find(tool => tool.name === name),
+    restrict, guard: () => () => {} }
+  const agent = { ctx: { tools } } as unknown as Agent
+  const delegation = { supported: () => true, install: vi.fn().mockReturnValueOnce(dispose).mockImplementation(() => {
+    throw new Error('Local name conflict')
+  }) } as unknown as WorkerDelegation
+  const binding = workerPermissions(agent, () => true, [], delegation)
+  const names = toolNames(agent.ctx.tools)
+  expect(names).toEqual(['subagent', 'list_agents', 'read'])
+  for (let attempt = 0; attempt < 2; attempt++) expect(() => binding.refresh(names)).toThrow('Local name conflict')
+  expect(binding.permits('subagent')).toBe(true)
+  expect(binding.permits('list_agents')).toBe(false)
+  expect(restrict).toHaveBeenCalledExactlyOnceWith({ allow: ['read'] })
+  binding.refresh(['read'])
+  expect(dispose).toHaveBeenCalledOnce()
+  binding.dispose()
+})
 
 /** A context with DSH's job registry and subagents, and an idle worker agent with one live subagent, `child-1`. */
 function setup(waitForChildren: (agent: Agent) => Promise<boolean>, drainChildren: () => Promise<void> = async () => {}) {
@@ -108,7 +130,7 @@ it('closes the delegation tree before reusing its Session and keeps the Worker j
     permissionPresets: { current: () => 'danger-full-access' } } as unknown as Context
   const lifetime = new AbortController().signal
   const delegation = new WorkerDelegation(ctx, lifetime, () => true)
-  delegation.install(worker)
+  delegation.install(worker, worker.ctx.tools.get('subagent')!)
   const shell = jobs.run(workerId, 'review service')
   const args = { role: 'reviewer', cwd: '/workspace/project', prompt: 'review' }
   const run = () => proxy.execute(args, { agent: worker, signal: lifetime } as never)

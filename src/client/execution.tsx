@@ -1,6 +1,7 @@
 /** Execution status view (active Tickets and pause control) and Execution settings group (Executor capacity and workspace environment). */
 import { useRef, useState } from 'react'
 import { TICKET_FILTERS, type TicketFilter } from '../app/api.ts'
+import { DEFAULT_WORKER_TOOLS } from '../worker-tools.ts'
 import { LIMITS } from '../limits.ts'
 import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
 import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
@@ -72,6 +73,22 @@ function EnvironmentVariables({ groups, sources,
     </div>
   </DisclosureRow>
 }
+function WorkerTools({ selected, saved, onChange }: { selected: string[]; saved: string[]; onChange: (names: string[]) => void }) {
+  const { t } = usePanel()
+  const { workerTools } = useSettings().settings
+  const missing = [...new Set([...DEFAULT_WORKER_TOOLS, ...saved, ...selected])].filter(name => !workerTools.includes(name))
+  const list = (names: string[]) => <div className="dt-tool-list">{names.map(name =>
+    <label key={name} className="dt-mono"><input type="checkbox" checked={selected.includes(name)}
+      onChange={event => onChange(event.target.checked ? [...selected, name] : selected.filter(item => item !== name))} />{name}</label>
+  )}</div>
+  return <div className="dt-form dt-block">
+    <h2 className="dt-block-title">{t('workerTools')}</h2>
+    <Hint>{t('workerToolsHint')}</Hint>
+    {workerTools.length ? list(workerTools) : <Hint>{t('workerToolsEmpty')}</Hint>}
+    {missing.length > 0 && <details><summary className="dt-hint">{t('workerToolsMissing', { count: missing.length })}</summary>
+      {list(missing)}</details>}
+  </div>
+}
 export function ExecutionSettings() {
   const { t } = usePanel()
   const { blocks, environment, sources } = useSettings().settings
@@ -101,6 +118,8 @@ export function ExecutionSettings() {
               onChange={event => edit({ maxWorkers: event.target.value })} />
           </Field>
         </div>
+        {executor.workerTools && <WorkerTools selected={value.workerTools ?? executor.workerTools} saved={executor.workerTools}
+          onChange={workerTools => edit({ workerTools })} />}
         <div className="dt-form dt-block">
           <h2 className="dt-block-title">{t('term.environment')}<InfoTip text={t('environmentIntro')} /></h2>
           <Field label={t('executionDirectory')} hint={t('executionDirectoryHint')} note={value.directory ? undefined
