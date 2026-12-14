@@ -295,6 +295,8 @@ export interface Ticket {
    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
    */
   follows?: Follow[]
+  /** Independent manual review, never the development owner. Pinned at acceptance. */
+  review?: { number: number; repository: string; published?: { sha: string; receipt: string; consumed?: string; invalidated?: true; merged?: string } }
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[]
   createdAt: string

@@ -1,6 +1,6 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { liveTicket, threadKey, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { UserError, liveTicket, threadKey, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS, sameName } from '../../infra/text.ts'
 import { chooseExecutionRepository, claimPull, readPull, threadInScope, ticketScopeOf } from '../../sources/github-pull.ts'
 import { githubThreadAddress, SOURCE } from '../../sources/github-trigger.ts'
@@ -10,10 +10,11 @@ import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import { publishReview, reviewMergeTool, ReviewSchema } from './review.ts'
 
 export interface ExecutorToolsHost {
-  readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository'>
-  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
+  readonly engine: Pick<EngineForExecutor, 'report' | 'recordReview' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository'>
+  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic' | 'receipts' | 'settings' | 'triggers' | 'threads'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
@@ -43,6 +44,7 @@ function repositoryChange(ctx: SourceContext, ticket: Ticket, requested: string)
   const current = ticketScopeOf(ctx, ticket)
   const next = ticketScopeOf(ctx, withRepository(ticket, chosen.repository))
   if (current && next && sameName(current.repository, next.repository)) return undefined
+  if (ticket.review) throw new UserError('notAdmissible', { reason: 'The review repository is fixed at acceptance' })
   const followed = ticket.follows?.find(item => githubThreadAddress(item.thread))
   if (followed) throw new Error(`The ticket already follows ${followed.thread}, so it stays in ${current?.repository ?? 'its repository'}`)
   return { repository: chosen.repository }
@@ -55,6 +57,7 @@ function withRepository(ticket: Ticket, repository: string | undefined): Ticket 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
   return [
+    ...ticket.review ? [reviewMergeTool(host, ticketId)] : [],
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
     tool({
@@ -117,10 +120,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       schema: z.object({
         state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
         summary: z.string().min(1),
+        ...ticket.review ? { review: ReviewSchema.optional().describe('Publish an independent review with state=ready and pr_number. Keep the full report and JSON in summary.') } : {},
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
-        pr_number: z.number().int().positive().nullish().describe(`PR number in DSH_SUPERAGENT_GITHUB_REPOSITORY, or in repository when given: its source PR, or one by ${host.github.deployment.github.login} from this ticket's branch (DSH_SUPERAGENT_BRANCH).`),
-        repository: z.string().trim().min(1).optional().describe('For a ticket that did not start on GitHub, when its work and PR go to another configured repository than DSH_SUPERAGENT_GITHUB_REPOSITORY names: that repository, owner/name, which becomes DSH_SUPERAGENT_GITHUB_REPOSITORY. Report it once you know it, before or with pr_number; a ticket that follows a PR keeps its repository.'),
+        pr_number: z.number().int().positive().nullish().describe(ticket.review ? 'The assigned review_pr_number.' : `Source PR or PR by ${host.github.deployment.github.login} on DSH_SUPERAGENT_BRANCH in the execution repository.`),
+        repository: z.string().trim().min(1).optional().describe('Outside GitHub, report a different configured owner/name before or with pr_number to set DSH_SUPERAGENT_GITHUB_REPOSITORY. Fixed for reviews and bound PRs.'),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
       }).strict(),
       execute: async (args, signal) => {
@@ -141,7 +145,13 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
-          const relay = reportRelay(updated, report)
+          if (args.review) {
+            if (args.state !== 'ready' || report.answers) throw new UserError('notReady')
+            return publishReview(host, updated, pull, ReviewSchema.parse(args.review))
+          }
+          // The PR watcher, not another result relay, announces a successful reviewed merge.
+          const terminal = updated.review?.published?.merged && args.state === 'ready' && !report.answers
+          const relay = terminal ? undefined : reportRelay(updated, report)
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'
           const repository = args.repository !== undefined ? { repository: ticketScopeOf(host.github, updated)?.repository ?? '' } : {}

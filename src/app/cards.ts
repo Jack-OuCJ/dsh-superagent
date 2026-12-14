@@ -29,6 +29,7 @@ export function ticketCard(ticket: Ticket) {
   const pull = pullAddressOf(ticket)
   return { ticket_id: ticket.id, title: ticket.title, state: cardState(ticket), strength: ticket.mandate.strength,
     ...(pull ? { pr_number: pull.number, ...pull.repository ? { pr_repository: pull.repository } : {} } : {}), ...(ended ? { ended } : {}),
+    ...ticket.review ? { review_pr_number: ticket.review.number, pr_repository: ticket.review.repository } : {},
     ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     preview: preview(latestReport(ticket)?.summary ?? ''), read: `ticket/${ticket.id}` }
 }

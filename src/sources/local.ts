@@ -167,11 +167,16 @@ export function replyThread(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'st
  * @throws ReplyTargetError as `replyThread` does.
  */
 export async function replyLocal(ctx: Pick<SourceContext, 'receive' | 'threads' | 'tickets' | 'state' | 'triggers'>, session: string,
-  text: string, target: { thread?: string | undefined; ticket_id?: string | undefined }, id = randomUUID(), at = new Date().toISOString()):
+  text: string, target: { thread?: string | undefined; ticket_id?: string | undefined }, id: string = randomUUID(), at = new Date().toISOString(), reviewReceipt?: string):
   Promise<{ trigger_id: string; thread: string; reached: string[] } | undefined> {
   const thread = replyThread(ctx, session, target)
   const shared = target.ticket_id !== undefined && threadTickets(ctx, thread).length > 1
   const trigger = localReply(shared ? `For ticket ${target.ticket_id}:\n\n${text}` : text, thread, session, at, id)
+  if (shared) trigger.meta.targetTicket = target.ticket_id
+  if (reviewReceipt) {
+    trigger.id = key(LOCAL, session, 'review-confirmation', id)
+    trigger.meta.reviewReceipt = reviewReceipt
+  }
   if (await ctx.receive(trigger) === 'filtered') return undefined
   return { trigger_id: trigger.id, thread: `${LOCAL}:${thread}`, reached: ctx.triggers.reached(trigger.id) }
 }
@@ -226,6 +231,7 @@ export function localKind(deliver: LocalDelivery): SourceKind<LocalConfig> {
         const id = `${LOCAL}:${message.id}`, session = message.channel.address.session
         if (session && await deliver.session(session, id, dispatcherText(message, deliver.label?.(message.channel.thread)),
           `dsh-superagent ticket ${message.kind}`, message.kind !== 'acknowledgement')) return 'sent'
+        if (session && message.sourceOnly) return 'gone'
         await deliver.main(id, localText(message), `dsh-superagent local dispatch ${message.kind}`)
         return 'sent'
       },

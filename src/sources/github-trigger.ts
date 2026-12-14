@@ -48,6 +48,8 @@ export function githubThreadAddress(key: string): { repository?: string; number:
 export const githubChannel = (number: number, url?: string, scope?: GithubScope): ChannelRef =>
   ({ source: SOURCE, thread: threadKey(githubThread(number, scope)), address: { number: String(number), ...(url ? { url } : {}),
     ...scope && !scope.legacyKeys ? { repository: scope.repository } : {} } })
+/** The decision prompt and both transports accept the same literal confirmations. */
+export const reviewConfirmation = (number: number, repo = '') => ({ zh: `确认合并 ${repo}#${number}`, en: `confirm merge ${repo}#${number}` })
 export const githubPage = (repository: string, number: number, pr = false): string =>
   `https://github.com/${repository}/${pr ? 'pull' : 'issues'}/${number}`
 type GithubAddress = { number: number; pr: boolean; discussion?: number }

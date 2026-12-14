@@ -222,7 +222,8 @@ export class Runtime extends Service implements SourceHost {
               const thread = store.threads.get(key)
               return githubThreadTarget(key, setup.deployment, thread)?.repository ?? recordedRepository(thread?.meta ?? {})
             }
-            for (const message of pullEndNotices(ended, request, setup.deployment.repository, repositoryOf)) outbox.send(message)
+            const origins = ended.origin.triggerIds.flatMap(id => store.triggers.get(id) ?? [])
+            for (const message of pullEndNotices(ended, request, setup.deployment.repository, repositoryOf, origins)) outbox.send(message)
           }
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
