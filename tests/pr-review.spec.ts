@@ -1,0 +1,329 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { dispatcherTools } from '../src/dispatcher.ts'
+import { LOCAL, apply as install, localTrigger } from '../src/sources/local.ts'
+import { Commands } from '../src/infra/commands.ts'
+import { githubKind } from '../src/sources/github.ts'
+import { observePull } from '../src/sources/github-pull.ts'
+import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+
+let h: Host
+const repository = 'Jack-OuCJ/widgets', extra = 'Jack-OuCJ/docs', sha = 'a'.repeat(40)
+const pull = { number: 42, state: 'open', html_url: `https://github.com/${repository}/pull/42`, user: { login: 'agent-bot' },
+  head: { sha, ref: 'fix/regression', repo: { full_name: repository } } }
+beforeEach(async () => {
+  h = await startRuntime(undefined, { config: { repository, additionalRepositories: [{ repository: extra }] }, run(args) {
+    if (args[1] === 'user') return JSON.stringify({ login: 'agent-bot', id: 7 })
+    if (args[1] === `repos/${extra.toLowerCase()}`) return JSON.stringify({ name: extra, push: true, id: 2 })
+    if (args[1] === `repos/${extra}/pulls/42`) return JSON.stringify({ ...pull, html_url: `https://github.com/${extra}/pull/42` })
+    if (args[1] === `repos/${repository}`) return JSON.stringify({ name: repository, push: true })
+    if (args[1] === `repos/${repository}/pulls/42`) return JSON.stringify(pull)
+    throw new Error(`Unexpected gh call: ${args.join(' ')}`)
+  } })
+})
+afterEach(async () => { await h.stop() })
+
+async function review(trigger = feishu('2', '审核 PR #42'), repo = repository) {
+  if (!h.runtime.store.triggers.get(trigger.id)) h.runtime.receive(trigger)
+  await h.runtime.idle()
+  const { ticket } = await h.route({ kind: 'accept', trigger_id: trigger.id, title: '审核 #42', session_title: '独立审查 #42',
+    branch: 'chore/review', worktree_name: 'review', acknowledgement: '独立审核 #42。', repository: repo, review_pr_number: 42 })
+  expect(ticket).toMatchObject({ review_pr_number: 42, pr_repository: repo })
+  await h.runtime.idle()
+  const id = (ticket as { ticket_id: string }).ticket_id
+  return { id, session: `worker-${id}` }
+}
+
+it('tracks an already owned PR in a separate review without subscribing to its comments', async () => {
+  const dev = await h.acceptedTicket(feishu('1', '修复回归'))
+  await h.runTool(dev.sessionId, 'orchestrator_report', { state: 'ready', pr_number: 42, summary: 'Ready' })
+  const audit = await review()
+  expect(audit.session).not.toBe(dev.sessionId)
+  expect(h.relays(audit.session)[0]).toMatchObject({ assignment: expect.stringContaining('pr-review') })
+  await h.runTool(audit.session, 'orchestrator_report', { state: 'progress', pr_number: 42, summary: 'Checking' })
+  expect(h.runtime.store.threads.get('github:42')?.subscriptions).toEqual([dev.ticket.id])
+  const question = feishu('3', '为什么扣分？', { root_id: 'om_2' })
+  h.runtime.receive(question)
+  await h.runtime.idle()
+  expect(h.runtime.store.triggers.disposition(question.id)?.fanout).toEqual([audit.id])
+  const merged = { ...pull, state: 'closed', merged: true }
+  await observePull(h.runtime.context(githubKind), merged)
+  await observePull(h.runtime.context(githubKind), merged)
+  await h.runtime.sendReplies()
+  for (const id of [dev.ticket.id, audit.id]) expect(h.runtime.store.tickets.get(id)?.ended?.outcome).toBe('merged')
+  const sent = vi.mocked(Commands.prototype.lark).mock.calls.map(([args]) => args).filter(args => args.some(s => s.includes('已合并')))
+  expect(sent.map(args => args[3]).sort()).toEqual(['om_1', 'om_2'])
+})
+
+it('hands back a new review on the development thread and notifies its Feishu topic once', async () => {
+  const dev = await h.acceptedTicket(feishu('1', '修复回归'))
+  await h.runTool(dev.sessionId, 'orchestrator_report', { state: 'ready', pr_number: 42, summary: 'Ready' })
+  const request = feishu('2', '审核 PR #42', { root_id: 'om_1' })
+  h.runtime.receive(request)
+  await h.runtime.idle()
+  await h.runTool(dev.sessionId, 'orchestrator_trigger_handback', { trigger_id: request.id, reason: 'Independent review' })
+  await h.runtime.idle()
+  const audit = await review(request)
+  await h.runTool(audit.session, 'orchestrator_report', { state: 'progress', pr_number: 42, summary: 'Checking' })
+  await observePull(h.runtime.context(githubKind), { ...pull, state: 'closed', merged: true })
+  await h.runtime.sendReplies()
+  expect(vi.mocked(Commands.prototype.lark).mock.calls.filter(([args]) => args.some(s => s.includes('已合并')))).toHaveLength(1)
+})
+
+it('wakes each Dispatcher session once, even with separate development and review dispatches', async () => {
+  install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
+  await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
+  for (const sessionId of ['a', 'b']) await h.controller.create({ sessionId })
+  const local = (id: string, session: string) => localTrigger({ title: id, body: 'PR #42' }, id, new Date().toISOString(), session)
+  const dev = await h.acceptedTicket(local('develop', 'a'))
+  await h.runTool(dev.sessionId, 'orchestrator_report', { state: 'ready', pr_number: 42, summary: 'Ready' })
+  for (const session of ['a', 'b']) {
+    const audit = await review(local(`review-${session}`, session))
+    await h.runTool(audit.session, 'orchestrator_report', { state: 'progress', pr_number: 42, summary: 'Checking' })
+  }
+  await observePull(h.runtime.context(githubKind), { ...pull, state: 'closed', merged: true })
+  await h.runtime.sendReplies()
+  expect(h.deliveries.mock.calls.flatMap(([call]) => call.text.includes('has merged.') ? [call.sessionId] : []).sort()).toEqual(['a', 'b'])
+})
+
+const report = { state: 'ready', pr_number: 42, summary: 'Full report and JSON',
+  review: { head_sha: sha, report: '评分 96，低风险，建议准入。' } }
+const merge = 'orchestrator_review_merge'
+it('sends a scored report only to the source and grants no merge tool to the router or developer', async () => {
+  const dev = await h.acceptedTicket(feishu('1', '修复回归'))
+  const audit = await review()
+  for (const session of [dev.sessionId, h.runtime.masterId]) expect(h.tools.get(session)?.has(merge)).toBe(false)
+  await expect(h.runTool(dev.sessionId, 'orchestrator_report', report)).rejects.toThrow()
+  await h.runTool(audit.session, 'orchestrator_report', report)
+  await h.runtime.sendReplies()
+  const sent = vi.mocked(Commands.prototype.lark).mock.calls.map(([args]) => args).filter(args => args.some(s => s.includes('评分')))
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toEqual(expect.arrayContaining(['om_2', expect.stringContaining('建议准入'), '--reply-in-thread']))
+  expect(sent[0]!.join()).toContain(sha)
+  expect(sent[0]!.join()).toContain('确认合并 #42')
+  expect(h.relays(h.runtime.masterId).some(msg => msg.kind === 'worker_report')).toBe(false)
+  expect(h.tools.get(audit.session)?.has(merge)).toBe(true)
+  await expect(h.runTool(audit.session, merge, { trigger_id: 'missing' })).rejects.toThrow(/confirmation/)
+})
+
+const view = { headRefOid: sha, state: 'OPEN', isDraft: false, mergeStateStatus: 'CLEAN', statusCheckRollup: [] }
+const mergedView = { ...view, state: 'MERGED', mergeCommit: { oid: 'c'.repeat(40) } }
+async function published() {
+  const audit = await review()
+  await h.runTool(audit.session, 'orchestrator_report', report)
+  await h.runtime.sendReplies()
+  const run = vi.mocked(Commands.prototype.run)
+  let merged = false
+  run.mockClear().mockImplementation(async (_, args) => {
+    if (args[1] === 'view') return JSON.stringify(merged ? mergedView : view)
+    if (args[1] === 'merge') { merged = true; return '' }
+    throw new Error(`Unexpected command ${args.join(' ')}`)
+  })
+  const reply = async (id: string, text = '确认合并 #42', overrides = {}) => {
+    const trigger = feishu(id, text, { root_id: 'om_2', create_time: String(Date.now() + 1000), ...overrides })
+    h.runtime.receive(trigger)
+    await h.runtime.idle()
+    return trigger.id
+  }
+  const submit = (trigger_id: string) => h.runTool(audit.session, merge, { trigger_id })
+  return { audit, reply, submit, run, merges: () => run.mock.calls.filter(([, args]) => args[1] === 'merge').map(([, args]) => args) }
+}
+
+it('rejects unconfirmed, premature, wrong-person, wrong-thread and superseded replies before gh', async () => {
+  const { audit, reply, submit, run } = await published()
+  await expect(submit(await reply('3', '同意'))).rejects.toThrow(/confirmation/)
+  await expect(submit(await reply('4', '确认合并 #41'))).rejects.toThrow(/confirmation/)
+  await expect(submit(await reply('5', undefined, { sender_id: 'ou_else' }))).rejects.toThrow(/confirmation/)
+  await expect(submit(await reply('6', undefined, { create_time: '1000' }))).rejects.toThrow(/confirmation/)
+  const elsewhere = await reply('7', undefined, { root_id: 'om_other' })
+  await h.route({ kind: 'attach', trigger_id: elsewhere, ticket_id: audit.id })
+  await expect(submit(elsewhere)).rejects.toThrow(/confirmation/)
+  const yes = await reply('8')
+  await reply('9', '不要合并')
+  await expect(submit(yes)).rejects.toThrow(/confirmation/)
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('refuses a changed head with re-review instructions and never substitutes the latest SHA', async () => {
+  const { reply, submit, run, merges } = await published()
+  const id = await reply('3')
+  run.mockResolvedValueOnce(JSON.stringify({ ...view, headRefOid: 'b'.repeat(40) }))
+  await expect(submit(id)).rejects.toThrow(/需重新审查/)
+  expect(merges()).toEqual([])
+  await expect(submit(id)).rejects.toThrow(/review/)
+})
+
+it('executes just the pinned squash once after a fresh source confirmation', async () => {
+  const { reply, submit, run, merges } = await published()
+  const id = await reply('3')
+  await expect(submit(id)).resolves.toEqual({ merged: true, head_sha: sha, merge_commit: mergedView.mergeCommit.oid })
+  expect(run.mock.calls[0]?.[1]).toEqual(['pr', 'view', '42', '--repo', repository, '--json', expect.stringContaining('headRefOid')])
+  await expect(submit(id)).rejects.toThrow(/confirmation/)
+  expect(merges()).toEqual([['pr', 'merge', '42', '--repo', repository, '--squash', '--match-head-commit', sha]])
+})
+
+it.each([{ state: 'CLOSED' }, { isDraft: true }, { mergeStateStatus: 'BLOCKED' }, { statusCheckRollup: [{}] }])(
+  'fails closed before merging: %j', async status => {
+    const { reply, submit, run, merges } = await published()
+    const id = await reply('3')
+    run.mockResolvedValueOnce(JSON.stringify({ ...view, ...status }))
+    if (status.statusCheckRollup) run.mockRejectedValueOnce(new Error('CI failed'))
+    await expect(submit(id)).rejects.toThrow(/not open|CI failed/)
+    expect(merges()).toEqual([])
+  })
+
+it.each([false, true])('confirms a Dispatcher report only with a real user reply, shared thread: %s', async shared => {
+  install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
+  await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
+  await h.controller.create({ sessionId: 'dispatcher' })
+  const [dispatch, answer] = dispatcherTools(h.runtime)
+  const request = await dispatch.run('dispatcher', { title: '审核 PR #42', body: repository })
+  const audit = await review(h.runtime.store.triggers.get(request.trigger_id)!)
+  await h.runTool(audit.session, 'orchestrator_report', report)
+  await h.runtime.sendReplies()
+  const dispatcher = () => h.deliveries.mock.calls.flatMap(([message]) => message.sessionId === 'dispatcher' ? [message.text] : [])
+  expect(dispatcher()).toEqual([expect.stringContaining('评分 96')])
+  if (shared) {
+    const other = await h.acceptedTicket(feishu('10', '另一个工单'))
+    h.runtime.engine.bindThread(other.ticket.id, { source: LOCAL, id: request.thread.slice('local:'.length) }, false)
+  }
+  const args = { ticket_id: audit.id, text: '确认合并 #42' }
+  const invented = await answer.run('dispatcher', args)
+  if (!('trigger_id' in invented)) throw new Error(invented.refused)
+  await expect(h.runTool(audit.session, merge, { trigger_id: invented.trigger_id })).rejects.toThrow(/confirmation/)
+  const notice = h.deliveries.mock.calls.find(([message]) => message.sessionId === 'dispatcher')![0]
+  const agent = { id: 'dispatcher', session: { snapshotEvents: () => [
+    { type: 'user/message', seq: 1, data: { id: notice.id, source: { kind: 'dsh-superagent' } } },
+    { type: 'user/message', seq: 2, time: Date.now() + 1000, data: { id: 'user-reply', source: { kind: 'user' }, content: [{ type: 'text', text: args.text }] } },
+  ] } }
+  const reply = await answer.run('dispatcher', args, agent as never)
+  if (!('trigger_id' in reply)) throw new Error(reply.refused)
+  expect(reply.delivered_to).toContainEqual(expect.objectContaining({ ticket_id: audit.id }))
+  await h.runtime.idle()
+  h.step(audit.session)
+  vi.mocked(Commands.prototype.run).mockResolvedValueOnce(JSON.stringify(view)).mockResolvedValueOnce('').mockResolvedValueOnce(JSON.stringify(mergedView))
+  await h.runTool(audit.session, merge, { trigger_id: reply.trigger_id })
+  expect(await h.runTool(audit.session, 'orchestrator_report', { state: 'ready', summary: 'Merged' })).toMatchObject({ notification: 'internal_only' })
+  await observePull(h.runtime.context(githubKind), { ...pull, state: 'closed', merged: true })
+  await h.runtime.sendReplies()
+  expect(dispatcher()).toEqual([expect.stringContaining('评分 96'), expect.stringContaining('已合并')])
+})
+
+it('tracks the review before its first report, including a merge during review', async () => {
+  const audit = await review()
+  await observePull(h.runtime.context(githubKind), { ...pull, state: 'closed', merged: true })
+  expect(h.runtime.store.tickets.get(audit.id)?.ended?.outcome).toBe('merged')
+})
+
+it('rejects a handed-back confirmation and a backfilled confirmation older than a withdrawal', async () => {
+  const { audit, reply, submit, run } = await published()
+  const id = await reply('3')
+  await h.runTool(audit.session, 'orchestrator_trigger_handback', { trigger_id: id, reason: 'Not for this ticket' })
+  await expect(submit(id)).rejects.toThrow(/confirmation/)
+  await reply('5', '不要合并', { create_time: String(Date.now() + 3000) })
+  await expect(submit(await reply('4'))).rejects.toThrow(/confirmation/)
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('invalidates the review if the head changes during the pinned merge', async () => {
+  const { reply, submit, run, merges } = await published()
+  const id = await reply('3')
+  run.mockResolvedValueOnce(JSON.stringify(view)).mockRejectedValueOnce(new Error('match failed'))
+    .mockResolvedValueOnce(JSON.stringify({ ...view, headRefOid: 'b'.repeat(40) }))
+  await expect(submit(id)).rejects.toThrow(/需重新审查/)
+  await expect(submit(await reply('4'))).rejects.toThrow(/review/)
+  expect(merges()).toHaveLength(1)
+})
+
+it('never falls back to the main session with a private score when the Dispatcher disappeared', async () => {
+  install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
+  await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
+  const audit = await review(localTrigger({ title: '审核', body: 'PR #42' }, 'gone', new Date().toISOString(), 'gone'))
+  await h.runTool(audit.session, 'orchestrator_report', report)
+  await h.runtime.sendReplies()
+  const injected = h.agents.get(h.runtime.masterId)!.inject.mock.calls
+  expect(JSON.stringify(injected)).not.toContain('评分 96')
+})
+
+it('does not let a mixed-sender batch lend authority to another person', async () => {
+  await h.runtime.settings.pause(true, 'panel')
+  const request = feishu('2', '审核 PR #42')
+  h.runtime.receive(request)
+  h.runtime.receive(feishu('3', '附加信息', { sender_id: 'ou_else', root_id: 'om_2' }))
+  await h.runtime.settings.pause(false, 'panel')
+  await h.runtime.pump()
+  await expect(review(request)).rejects.toThrow(/Ambiguous review requester/)
+  expect(h.runtime.store.tickets.open()).toEqual([])
+})
+
+it('does not conceal a failed merge as a verified terminal notice', async () => {
+  const { audit, reply, submit, run } = await published()
+  const id = await reply('3')
+  run.mockResolvedValueOnce(JSON.stringify(view)).mockRejectedValueOnce(new Error('permission denied'))
+  await expect(submit(id)).rejects.toThrow(/permission denied/)
+  expect(await h.runTool(audit.session, 'orchestrator_report', { state: 'blocked', summary: 'No access', human_action: 'Please check access.' }))
+    .toMatchObject({ notification: 'orchestrator' })
+  expect(h.runtime.store.tickets.get(audit.id)?.ended).toBeUndefined()
+})
+
+it('pins the thread repository before the first poll and rejects a conflicting primary identity', async () => {
+  const context = h.runtime.context(githubKind)
+  await review()
+  expect(context.threads.get('github:42')?.meta.repository).toBe(repository)
+  context.threads.patch('github:42', { repository: 'elsewhere/unrelated' })
+  await expect(review(feishu('3', '审核 PR #42'))).rejects.toThrow(/repository/)
+})
+
+it('does not reinterpret a shared Feishu confirmation after a same-number review closes', async () => {
+  const first = await review()
+  await h.runTool(first.session, 'orchestrator_report', report)
+  const request = feishu('3', `审核 ${extra}#42`, { root_id: 'om_2' })
+  h.runtime.receive(request)
+  await h.runtime.idle()
+  await h.runTool(first.session, 'orchestrator_trigger_handback', { trigger_id: request.id, reason: 'New review' })
+  const second = await review(request, extra)
+  await h.runTool(second.session, 'orchestrator_report', report)
+  await h.runtime.sendReplies()
+  const messages = vi.mocked(Commands.prototype.lark).mock.calls.flatMap(([args]) => args)
+  expect(messages.some(text => text.includes(`确认合并 ${extra}#42`))).toBe(true)
+  const yes = feishu('4', '确认合并 #42', { root_id: 'om_2', create_time: String(Date.now() + 1000) })
+  h.runtime.receive(yes)
+  await h.runtime.idle()
+  const submit = () => h.runTool(first.session, merge, { trigger_id: yes.id })
+  await expect(submit()).rejects.toThrow(/confirmation/)
+  h.runtime.engine.stopTicket(second.id)
+  await expect(submit()).rejects.toThrow(/confirmation/)
+  const named = feishu('5', `确认合并 ${repository}#42`, { root_id: 'om_2', create_time: String(Date.now() + 2000) })
+  h.runtime.receive(named)
+  await h.runtime.idle()
+  vi.mocked(Commands.prototype.run).mockResolvedValueOnce(JSON.stringify(view)).mockResolvedValueOnce('').mockResolvedValueOnce(JSON.stringify(mergedView))
+  await expect(h.runTool(first.session, merge, { trigger_id: named.id })).resolves.toMatchObject({ merged: true })
+})
+
+it('does not rebind one Dispatcher user event to another repository when a review ends', async () => {
+  install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
+  await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
+  await h.controller.create({ sessionId: 'dispatcher' })
+  const [dispatch, answer] = dispatcherTools(h.runtime)
+  const publish = async (repo: string) => {
+    const request = await dispatch.run('dispatcher', { title: '审核 PR #42', body: repo })
+    const audit = await review(h.runtime.store.triggers.get(request.trigger_id)!, repo)
+    await h.runTool(audit.session, 'orchestrator_report', report)
+    await h.runtime.sendReplies()
+    return audit
+  }
+  const a = await publish(repository), b = await publish(extra)
+  const notices = h.deliveries.mock.calls.filter(([call]) => call.sessionId === 'dispatcher').map(([call], seq) =>
+    ({ type: 'user/message', seq, data: { id: call.id, source: { kind: 'dsh-superagent' } } }))
+  const text = '确认合并 #42'
+  const user = { type: 'user/message', seq: 3, time: Date.now() + 1000,
+    data: { id: 'only-reply', source: { kind: 'user' }, content: [{ type: 'text', text }] } }
+  const agent = { id: 'dispatcher', session: { snapshotEvents: () => [...notices, user] } }
+  const submit = async (audit: typeof a) => {
+    const sent = await answer.run('dispatcher', { ticket_id: audit.id, text }, agent as never)
+    if (!('trigger_id' in sent)) throw new Error(sent.refused)
+    return h.runTool(audit.session, merge, { trigger_id: sent.trigger_id })
+  }
+  await expect(submit(b)).rejects.toThrow(/confirmation/)
+  h.runtime.engine.stopTicket(b.id)
+  await expect(submit(a)).rejects.toThrow(/confirmation/)
+})

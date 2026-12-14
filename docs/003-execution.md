@@ -113,7 +113,17 @@ These wrappers and directories establish defaults, not a security boundary. A wo
 
 ## Merging
 
-Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.
+### Manual independent review
+
+A person requests a PR review from a Dispatcher or Feishu. The main Session accepts a separate Ticket with `repository` and `review_pr_number`, even when a development Ticket already owns the PR. The review follows its close from acceptance without subscribing to PR comments or CI. Direct questions and confirmations to the review Ticket, not the developer.
+
+The review Worker uses `pr-review` and reports `ready` with `pr_number`, the full review in `summary` and `review: {head_sha, report}`. Only the decision summary, pinned SHA and confirmation instruction go to the originating conversation. No GitHub review or comment is posted. The requester replies there with `确认合并 #42` or `confirm merge #42` (substitute the actual number). When the conversation has reports for the same PR number in different repositories, qualify the number, for example `确认合并 owner/repo#42`. Closing one review does not disambiguate a previous reply. A Dispatcher reply must match an actual user message after the report. A dispatch without a Dispatcher Session has no such reply path.
+
+Only this Worker gets `orchestrator_review_merge`. It checks consent and the current PR, requires a clean, open, non-draft PR and passing checks, and squashes with `--match-head-commit` set to the reviewed SHA. A different head requires a new review. No score initiates a merge. The existing PR watcher sends one terminal notice per Dispatcher Session or Feishu thread.
+
+### Development Tickets
+
+Auto-merge is governed by the **Delivery requirements** prompt.
 
 By default, the Executor never enables auto-merge as the agent account: GitHub attributes the merge to whoever enabled it. Delivery requirements must name another account's CLI for merging. Without one, people merge the pull request.
 

@@ -11,7 +11,7 @@ import type { SourceContext } from './host.ts'
 
 const PullSchema = z.looseObject({
   title: z.string().optional(), state: z.string(), html_url: z.string(), user: UserSchema,
-  body: z.string().nullish(), created_at: z.string().optional(),
+  body: z.string().nullish(), created_at: z.string().optional(), draft: z.boolean().optional(),
   merged: z.boolean().optional(), merged_at: z.string().nullish(), closed_at: z.string().nullish(), auto_merge: z.unknown().optional(),
   head: z.looseObject({ sha: z.string(), ref: z.string(), repo: z.looseObject({ full_name: z.string() }).nullish() }),
 })
@@ -43,6 +43,11 @@ export const pullsOf = (ticket: Pick<Ticket, 'follows'>, open = false): number[]
   pullAddresses(ticket, open).filter(address => !address.repository).map(address => address.number)
 export const pullOf = (ticket: Pick<Ticket, 'follows'>): number | undefined => pullsOf(ticket, true).at(-1) ?? pullsOf(ticket).at(-1)
 export const pullAddressOf = (ticket: Pick<Ticket, 'follows'>): PullAddress | undefined => pullAddresses(ticket, true).at(-1) ?? pullAddresses(ticket).at(-1)
+
+/** Pin the verified repository before the first poll, in the transaction that accepted a manual review. */
+export function pinReviewThread(ctx: Pick<SourceContext, 'threads'>, thread: string, repository: string): void {
+  ctx.threads.patch(thread, { repository })
+}
 
 export function threadInScope(ctx: GithubThreads, key: string): boolean {
   const target = githubThreadTarget(key, ctx.deployment, ctx.threads.get(key))
@@ -131,7 +136,7 @@ const ownsBranch = (ctx: Pick<SourceContext, 'tickets'>, ticket: Pick<Ticket, 'i
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 
 /**
- * Validates and binds an open PR to a ticket when the PR is either the ticket's origin PR or an agent-authored PR on the ticket's branch, enforcing that one PR binds to at most one open ticket.
+ * Validates and binds an open PR to a ticket when the PR is either the ticket's origin PR or an agent-authored PR on the ticket's branch, allowing one development owner and independent lifecycle-only reviews.
  * Returns an error message when binding is rejected, or undefined when the PR is bound or when the PR is not open (which is not an error).
  */
 export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): string | undefined {
@@ -148,11 +153,18 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull): strin
   const started = origin?.meta.isPr === true && origin.threads[0] && threadKey(origin.threads[0]) === thread
     && githubNumber(origin.meta.number) === pr.number && (origin.source === SOURCE || origin.source === 'github-issue')
   const opened = agentPull(pr, ctx.deployment, scope) && ownsBranch(ctx, ticket, pr.head.ref)
+  if (ticket.review) {
+    if (ticket.review.number !== pr.number || !sameScope(githubRepositoryScope(ctx.deployment, ticket.review.repository), scope)
+      || !ticket.follows?.some(follow => follow.thread === thread && !follow.closed) || opened) {
+      return 'PR does not match the independent review target or belongs to the reviewing ticket'
+    }
+    return undefined
+  }
   if (!started && !opened) {
     const { login } = ctx.deployment.github
     return `PR does not belong to this ticket: use the source PR or a PR by ${login} from the branch DSH_SUPERAGENT_BRANCH names; omit pr_number when no PR exists`
   }
-  if (ctx.tickets.open().some(ticket => ticket.id !== ticketId && ticket.follows?.some(follow => follow.thread === thread && !follow.closed))) {
+  if (ctx.tickets.open().some(ticket => !ticket.review && ticket.id !== ticketId && ticket.follows?.some(follow => follow.thread === thread && !follow.closed))) {
     return 'PR already belongs to another active ticket'
   }
   const follow = ticket.follows?.find(item => item.thread === thread)
@@ -179,7 +191,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   if (ended) closePull(ctx, pr, scope)
   else {
     const candidates = agentPull(pr, ctx.deployment, scope) ? ctx.tickets.open().filter(ticket =>
-      ownsBranch(ctx, ticket, pr.head.ref) && sameScope(ticketScopeOf(ctx, ticket), scope)) : []
+      !ticket.review && ownsBranch(ctx, ticket, pr.head.ref) && sameScope(ticketScopeOf(ctx, ticket), scope)) : []
     const ticket = candidates.length === 1 ? candidates[0]! : undefined
     // A PR the ticket followed until it closed, and that is open again, is followed again.
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)
@@ -205,7 +217,7 @@ function closePull(ctx: SourceContext, pr: Pull, scope: GithubScope): void {
  * Han characters and no kana, otherwise English.
  */
 export function pullEndNotices(ticket: Ticket, request: string, repository: string,
-  storedRepository: (thread: string) => string | undefined = () => undefined): OutboundMessage[] {
+  storedRepository: (thread: string) => string | undefined = () => undefined, origins: Trigger[] = []): OutboundMessage[] {
   const outcome = ticket.ended?.outcome
   const follows = (ticket.follows ?? []).filter(item => item.closed && githubThreadAddress(item.thread))
   const latest = (items: Follow[]) => items.sort((a, b) => a.closed!.at.localeCompare(b.closed!.at)).at(-1)
@@ -221,6 +233,12 @@ export function pullEndNotices(ticket: Ticket, request: string, repository: stri
     ? outcome === 'merged' ? `[PR #${number}](${url}) 已合并。` : `[PR #${number}](${url}) 已关闭，未合并。`
     : outcome === 'merged' ? `[PR #${number}](${url}) has merged.` : `[PR #${number}](${url}) was closed without merging.`
   // GitHub timelines and linked issues already show the merge or closure, so GitHub channels are skipped.
-  return ticket.channels.filter(channel => channel.source !== SOURCE).map(channel => ({
-    id: key('pr-terminal', identity, channel.source, JSON.stringify(channel.address), outcome), channel, text, kind: 'notice', ticketId: ticket.id }))
+  return ticket.channels.filter(channel => channel.source !== SOURCE).map(channel => {
+    // Deduplicate on the conversation, not the individual dispatch or reply. Keep the actual reply address intact.
+    const { session, chatId, messageId } = channel.address
+    const root = channel.source === 'feishu' && origins.find(origin => origin.meta.messageId === messageId && origin.meta.chatId === chatId)?.meta.rootId
+    const destination = channel.source === 'local' && session ? { session }
+      : typeof root === 'string' && root ? { ...channel.address, messageId: root } : channel.address
+    return { id: key('pr-terminal', identity, channel.source, JSON.stringify(destination), outcome), channel, text, kind: 'notice', ticketId: ticket.id }
+  })
 }

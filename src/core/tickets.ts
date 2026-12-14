@@ -9,6 +9,8 @@ import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { canRetry } from './stage.ts'
 
+export type ReviewUpdate = { receipt: string } & ({ sha: string } | { invalidated: true } | { consumed: string } | { merged: string })
+
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
 /** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
 export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
@@ -45,6 +47,17 @@ export class Tickets extends EnginePart {
     for (const triggerId of triggerIds) {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
+    }
+    if (outcome.reviewPr !== undefined) {
+      if (mandate.strength !== 'explicit' || !primary?.human || !outcome.repository) throw new UserError('notExplicit')
+      if (triggerIds.some(id => this.repo.triggers.get(id)?.actor.id !== primary.actor.id)) {
+        throw new UserError('notAdmissible', { reason: 'Ambiguous review requester; ask for a separate dispatch' })
+      }
+      ticket.review = { number: outcome.reviewPr.number, repository: outcome.repository }
+      // Track closure from acceptance, without subscribing to development comments and CI.
+      const target = this.thread(outcome.reviewPr.thread)
+      this.repo.threads.save(target)
+      ticket.follows = [{ thread: target.key, own: false }]
     }
     ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
     const assignment = this.newAssignment(ticket)
@@ -425,6 +438,22 @@ export class Tickets extends EnginePart {
     const updated: Ticket = { ...ticket, execution: repository ? { ...execution, repository } : execution, updatedAt: this.now() }
     this.repo.tickets.save(updated)
     return updated
+  }
+  /** A review has one immutable publication. Only a live review can consume a confirmation. */
+  recordReview(ticketId: string, update: ReviewUpdate): void {
+    const ticket = this.require(ticketId), review = ticket.review
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (!review || (review.published && review.published.receipt !== update.receipt)) {
+      throw new UserError('notAdmissible', { reason: 'A new report requires a fresh review ticket' })
+    }
+    if ('sha' in update) review.published ??= { sha: update.sha, receipt: update.receipt }
+    else {
+      if (!review.published || review.published.invalidated) throw new UserError('notReady')
+      if ('consumed' in update && (!this.policy().revalidate(ticket.mandate) || this.policy().paused)) throw new UserError('mandateRevoked')
+      Object.assign(review.published, update)
+    }
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
   }
   /** Subscribe a ticket to a Thread; later Triggers on it reach the ticket as Inputs, as the ticket's own once it was for context. */
   private subscribe(ticketId: string, ref: ThreadRef): void {

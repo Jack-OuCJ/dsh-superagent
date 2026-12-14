@@ -14,7 +14,9 @@ import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { LOCAL } from '../../sources/local.ts'
-import { chooseExecutionRepository } from '../../sources/github-pull.ts'
+import { githubThreadTarget } from '../../sources/github-channel.ts'
+import { githubRepositoryScope, githubThread } from '../../sources/github-trigger.ts'
+import { chooseExecutionRepository, pinReviewThread } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 
 const RoutingNoteSchema = z.string().trim()
@@ -30,7 +32,7 @@ export interface MainToolsHost {
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
   /** The GitHub Source's context, whose verified repositories an accept may name for its ticket. */
-  readonly github: Pick<SourceContext, 'deployment' | 'configured'>
+  readonly github: Pick<SourceContext, 'deployment' | 'configured' | 'threads'>
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -57,9 +59,10 @@ const RouteItemSchema = z.object({
   session_title: z.string().nullish().describe(SessionTitleSchema.description!),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   branch: z.string().nullish().describe(BranchSchema.description!),
-  acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
+  acknowledgement: z.string().nullish().describe(`accept: at most ${IM_WORDS} words. Acknowledge the change and intended result in the source language. Posted on the request; no generic promises. Quote only to identify a proposal the sender confirmed.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
-  repository: z.string().nullish().describe('accept, for a request not from GitHub, such as a local dispatch: the configured GitHub repository, owner/name or a name only one configured repository has, that the request says its work changes, when it names exactly one. Omit it when the request names none or several; the ticket then works in the primary repository unless its worker reports another. A repository that is not configured is refused with the configured ones.'),
+  repository: z.string().nullish().describe('accept outside GitHub: configured owner/name or unique name. Required for review; otherwise name the single repository changed, or omit for the primary until the worker chooses.'),
+  review_pr_number: z.number().nullish().describe('accept: PR number for manual independent review only.'),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
@@ -75,14 +78,16 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   repository: { check: z.string().trim().min(1).max(200), reads: ['accept'], needs: [] },
+  review_pr_number: { check: z.number().int().positive(), reads: ['accept'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
 }
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
 function invalid(item: RouteItem): string | undefined {
+  if (item.review_pr_number != null && item.kind !== 'accept') return 'An independent review needs a new accept'
   for (const [field, { check, reads, needs }] of Object.entries(FIELDS) as [Field, typeof FIELDS[Field]][]) {
     const value = item[field]
     if (!reads.includes(item.kind)) continue
-    if (value === undefined || value === null || value.trim() === '') {
+    if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
       if (needs.includes(item.kind)) return `${item.kind} needs ${field}`
       continue
     }
@@ -115,8 +120,32 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const chosen = item.repository?.trim() ? executionRepository(host, item.trigger_id, item.repository) : {}
       if ('refused' in chosen) return chosen
-      const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        sessionTitle: SessionTitleSchema.parse(item.session_title), acknowledgement: item.acknowledgement!, name: item.worktree_name!, branch: item.branch!, ...note, ...chosen })
+      let reviewPr: { number: number; thread: ReturnType<typeof githubThread> } | undefined
+      if (item.review_pr_number != null) {
+        const trigger = host.store.triggers.get(item.trigger_id)
+        if (!trigger?.human || !trigger.channel || ![LOCAL, 'feishu'].includes(trigger.source) || !chosen.repository) {
+          return { refused: 'Independent review requires a human local or Feishu request and a configured repository' }
+        }
+        const scope = githubRepositoryScope(host.github.deployment, chosen.repository)
+        if (!scope) return { refused: 'Review repository is unavailable' }
+        const thread = githubThread(item.review_pr_number, scope), key = threadKey(thread)
+        if (!githubThreadTarget(key, host.github.deployment, host.store.threads.get(key))) {
+          return { refused: 'Review thread conflicts with its stored repository' }
+        }
+        reviewPr = { number: item.review_pr_number, thread }
+      }
+      const decision = host.store.atomic(() => {
+        const result = host.engine.decide(item.trigger_id, { kind: 'accept', ...reviewPr ? { reviewPr } : {},
+          title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
+          sessionTitle: SessionTitleSchema.parse(item.session_title), acknowledgement: item.acknowledgement!, name: item.worktree_name!, branch: item.branch!, ...note, ...chosen })
+        if (reviewPr && result.id !== before && result.ticketId) {
+          const review = host.store.tickets.get(result.ticketId)?.review
+          if (review?.repository === chosen.repository && review?.number === reviewPr.number) {
+            pinReviewThread(host.github, threadKey(reviewPr.thread), review.repository)
+          }
+        }
+        return result
+      })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
       if (decision.id === before) {
@@ -125,6 +154,12 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       return { ...fromDecision(decision), triggerIds: decision.triggerIds }
     }
     case 'attach': {
+      const target = host.store.tickets.get(item.ticket_id!)
+      if (target?.review) {
+        const origin = host.store.triggers.get(target.origin.triggerId), reply = host.store.triggers.get(item.trigger_id)
+        if (!origin || !reply || origin.source !== reply.source || origin.meta.dispatcher !== reply.meta.dispatcher
+          || origin.meta.chatId !== reply.meta.chatId) return { refused: 'Keep review follow-ups in the original conversation' }
+      }
       const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined))
       return { reason: 'Attached: the ticket follows the trigger\'s thread and receives the trigger', ticketId: ticket.id }
     }

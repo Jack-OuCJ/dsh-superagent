@@ -134,7 +134,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   // The origin trigger is delivered alongside the assignment, so `assignment` omits the trigger text.
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
-    : note.trim()
+    : ticket.review ? `Independent pr-review: ${ticket.review.repository}#${ticket.review.number}.${note}` : note.trim()
   const root = executionRoot(settings, stateDir)
   const directory = join(root, ticketDateSegment(ticket.createdAt), name)
   return { name, directory, root, assignment, branch,

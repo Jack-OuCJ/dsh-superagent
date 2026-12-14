@@ -82,6 +82,10 @@ function referencedTickets(host: LinkHost, trigger: Trigger, known: readonly Tic
   const threads = (trigger.text.match(/https?:\/\/[^\s)>\]]+|[\w.-]+\/[\w.-]+#\d+|#\d+/g) ?? [])
     .flatMap(reference => findReferences(host, reference, repository, primary).threads)
   const ids = new Set(threads.flatMap(thread => host.store.threads.get(thread)?.subscriptions ?? []))
+  // A review tracks the PR's lifecycle without subscribing to development comments.
+  if (threads.length) for (const ticket of host.store.tickets.open()) {
+    if (ticket.review && ticket.follows?.some(follow => threads.includes(follow.thread))) ids.add(ticket.id)
+  }
   for (const ticket of known) ids.delete(ticket.id)
   return [...ids].flatMap(id => host.store.tickets.get(id) ?? []).slice(0, 4)
 }

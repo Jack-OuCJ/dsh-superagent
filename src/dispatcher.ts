@@ -12,6 +12,9 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { ticketOfSession } from './executor/dsh.ts'
+import { reviewConfirmation } from './sources/github-trigger.ts'
+import { messageId } from './app/delivery.ts'
+import { key } from './core/index.ts'
 import type { SourceContext, SourceHost } from './sources/host.ts'
 import { DispatchSchema, LOCAL, LOCAL_KIND, ReplyTargetError, ReplyTextSchema, dispatchLocal, dispatcherThreads, replyLocal } from './sources/local.ts'
 
@@ -26,7 +29,7 @@ You are a Super Agent Dispatcher: the deployer hands work to dsh-superagent from
 - Send the ticket directly with superagent_dispatch. Do not dispatch with a script or skill that posts to the dispatch endpoint: its replies would go to the main Session instead of this one.
 - Messages of your dispatches' tickets arrive here as notices: acknowledgements, questions for the deployer, answers and results. Relay each question, answer or result to the deployer briefly in their language, naming its ticket, with the actual question or link intact.
 - When the deployer answers or adds to a ticket, pass their words on faithfully with superagent_reply, naming the thread or ticket_id they mean; add no requirements of your own. With several dispatches and no clear target, ask the deployer which one; never guess. superagent_dispatches lists this Session's dispatches, their tickets and open questions.
-- A new, unrelated task is a new dispatch, not a reply.`
+- A new, unrelated task is a new dispatch, not a reply. An explicit independent PR review is always a new dispatch, even for a PR developed here. Relay its score, risks, recommendation, reviewed SHA and exact confirmation instruction. Pass follow-up questions and explicit merge confirmations verbatim with superagent_reply to the review ticket, not the development ticket. Never infer consent or merge yourself.`
 
 const ReplySchema = z.object({
   text: ReplyTextSchema.describe('The deployer\'s answer or addition, in their words.'),
@@ -52,6 +55,30 @@ function source(host: SourceHost): SourceContext {
 }
 const OFF = 'The local Source is off; turn it on in the Superagent panel'
 
+/** A model-provided reply alone cannot grant merge consent. Bind a verbatim human message to the
+ * latest review actually seen in this Session, using the host's delivery IDs, not the model's target. */
+function reviewReply(context: SourceContext, agent: Agent | undefined, text: string) {
+  if (!agent || !/#\d+$/.test(text.trim())) return
+  const messages = agent.session.snapshotEvents().filter(event => event.type === 'user/message')
+  const user = messages.findLast(event => event.data.source.kind === 'user')
+  if (!user || user.data.content.length !== 1 || user.data.content[0]?.type !== 'text'
+    || user.data.content[0].text.trim() !== text.trim()) return
+  const published = new Map<string, string>()
+  // Include ended dispatches: closing one must not reassign its user's message to an older report.
+  for (const dispatch of dispatcherThreads(context, agent.id)) for (const { ticket_id } of dispatch.tickets) {
+    const review = context.tickets.get(ticket_id)?.review
+    if (!review?.published) continue
+    const { receipt } = review.published
+    if (['', review.repository].some(repo => Object.values(reviewConfirmation(review.number, repo))
+      .some(value => value.toLowerCase() === text.trim().toLowerCase()))) {
+      published.set(messageId(key(`source:local:${receipt}`)), receipt)
+    }
+  }
+  const notice = messages.findLast(({ data }) => data.source.kind === 'dsh-superagent' && published.has(data.id))
+  if (!notice || user.seq <= notice.seq) return
+  return { id: user.data.id, at: new Date(user.time).toISOString(), receipt: published.get(notice.data.id) }
+}
+
 /** The Dispatcher's tools, each run for the calling Session `session`. */
 export function dispatcherTools(host: SourceHost) {
   return [
@@ -68,10 +95,11 @@ export function dispatcherTools(host: SourceHost) {
       description: 'Pass the deployer\'s answer or addition on to one of this Session\'s dispatches: it reaches every ticket that follows the '
         + 'dispatch\'s thread, usually one, or, when none does, the main Session as a new request. Name its thread or ticket_id; without '
         + 'either, it goes to this Session\'s only dispatch and is refused when there are several.',
-      run: async (session: string, args: z.infer<typeof ReplySchema>) => {
+      run: async (session: string, args: z.infer<typeof ReplySchema>, agent?: Agent) => {
         const context = source(host)
         let sent
-        try { sent = await replyLocal(context, session, args.text, args) } catch (error) {
+        const proof = reviewReply(context, agent, args.text)
+        try { sent = await replyLocal(context, session, args.text, args, proof?.id, proof?.at, proof?.receipt) } catch (error) {
           if (error instanceof ReplyTargetError) return { refused: error.message, dispatches: dispatcherThreads(context, session) }
           throw error
         }
@@ -94,7 +122,7 @@ export function apply(ctx: Context): void {
   for (const tool of dispatcherTools(host)) {
     ctx.effect(() => ctx.tools.register({ name: tool.name, description: tool.description, parameters: z.toJSONSchema(tool.schema) as never,
       output: { schema: { type: 'object', additionalProperties: true }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] },
-      execute: async (args: unknown, execution: { agent?: Agent }) => tool.run(caller(host, execution.agent), tool.schema.parse(args) as never) } as never),
+      execute: async (args: unknown, execution: { agent?: Agent }) => tool.run(caller(host, execution.agent), tool.schema.parse(args) as never, execution.agent) } as never),
     `dispatcher: ${tool.name}`)
   }
   ctx.effect(() => ctx.systemPrompt.section({ name: 'dsh-superagent-dispatcher', order: 9000, interpolate: false, text: () => DISPATCHER_PROMPT }),
