@@ -29,6 +29,9 @@ function githubKeys(repository?: string) {
 }
 
 export const KV = {
+  /** Release requests commit with receipt of a Trigger, before the associated review can close. */
+  release: { inbox: family<{ ticketId: string; triggerId: string }>('release-input:'),
+    proof: family<string, [ticket: string, trigger: string]>('release-checked:') },
   /** Store: current database schema version. */
   store: { schema: record<number>('schema') },
   /** Settings: current revision, per-block revision, and saved settings snapshots (including the current one). */

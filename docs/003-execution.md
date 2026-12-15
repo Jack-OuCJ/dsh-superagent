@@ -121,6 +121,8 @@ The review Worker uses `pr-review` and reports `ready` with `pr_number`, the ful
 
 Only this Worker gets `orchestrator_review_merge`. It checks consent and the current PR, requires a clean, open, non-draft PR and passing checks, and squashes with `--match-head-commit` set to the reviewed SHA. A different head requires a new review. No score initiates a merge. The existing PR watcher sends one terminal notice per Dispatcher Session or Feishu thread.
 
+A reply can separately authorize deployment, for example `确认合并 #42 并部署到测试环境`. The review Worker never deploys. Deployment requires repository-specific permission and a local executor. Without configuration it stays off.
+
 ### Development Tickets
 
 Auto-merge is governed by the **Delivery requirements** prompt.

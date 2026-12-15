@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { ticketOfSession } from './executor/dsh.ts'
-import { reviewConfirmation } from './sources/github-trigger.ts'
+import { parseReviewIntent, parseReviewRevocation } from './sources/review-intent.ts'
 import { messageId } from './app/delivery.ts'
 import { key } from './core/index.ts'
 import type { SourceContext, SourceHost } from './sources/host.ts'
@@ -29,7 +29,7 @@ You are a Super Agent Dispatcher: the deployer hands work to dsh-superagent from
 - Send the ticket directly with superagent_dispatch. Do not dispatch with a script or skill that posts to the dispatch endpoint: its replies would go to the main Session instead of this one.
 - Messages of your dispatches' tickets arrive here as notices: acknowledgements, questions for the deployer, answers and results. Relay each question, answer or result to the deployer briefly in their language, naming its ticket, with the actual question or link intact.
 - When the deployer answers or adds to a ticket, pass their words on faithfully with superagent_reply, naming the thread or ticket_id they mean; add no requirements of your own. With several dispatches and no clear target, ask the deployer which one; never guess. superagent_dispatches lists this Session's dispatches, their tickets and open questions.
-- A new, unrelated task is a new dispatch, not a reply. An explicit independent PR review is always a new dispatch, even for a PR developed here. Relay its score, risks, recommendation, reviewed SHA and exact confirmation instruction. Pass follow-up questions and explicit merge confirmations verbatim with superagent_reply to the review ticket, not the development ticket. Never infer consent or merge yourself.`
+- A new, unrelated task is a new dispatch, not a reply. An explicit independent PR review is always a new dispatch, even for a PR developed here. Relay its score, risks, recommendation, reviewed SHA and exact confirmation instruction. Use superagent_reply on the review ticket, not the development ticket, for follow-up questions, merge confirmations, deployment requests and withdrawals. Forward the complete human message verbatim in one call, including any environment, condition or refusal. The host verifies each permission separately. Never infer consent, merge or deploy yourself.`
 
 const ReplySchema = z.object({
   text: ReplyTextSchema.describe('The deployer\'s answer or addition, in their words.'),
@@ -58,19 +58,19 @@ const OFF = 'The local Source is off; turn it on in the Superagent panel'
 /** A model-provided reply alone cannot grant merge consent. Bind a verbatim human message to the
  * latest review actually seen in this Session, using the host's delivery IDs, not the model's target. */
 function reviewReply(context: SourceContext, agent: Agent | undefined, text: string) {
-  if (!agent || !/#\d+$/.test(text.trim())) return
+  const withdrawal = parseReviewRevocation(text)
+  if (!agent || (!withdrawal && !text.includes('#'))) return
   const messages = agent.session.snapshotEvents().filter(event => event.type === 'user/message')
   const user = messages.findLast(event => event.data.source.kind === 'user')
-  if (!user || user.data.content.length !== 1 || user.data.content[0]?.type !== 'text'
-    || user.data.content[0].text.trim() !== text.trim()) return
+  if (!user?.data.id || user.data.content.length !== 1 || user.data.content[0]?.type !== 'text'
+    || user.data.content[0].text !== text) return
   const published = new Map<string, string>()
   // Include ended dispatches: closing one must not reassign its user's message to an older report.
   for (const dispatch of dispatcherThreads(context, agent.id)) for (const { ticket_id } of dispatch.tickets) {
     const review = context.tickets.get(ticket_id)?.review
     if (!review?.published) continue
     const { receipt } = review.published
-    if (['', review.repository].some(repo => Object.values(reviewConfirmation(review.number, repo))
-      .some(value => value.toLowerCase() === text.trim().toLowerCase()))) {
+    if (withdrawal || parseReviewIntent(text, review.number, review.repository)) {
       published.set(messageId(key(`source:local:${receipt}`)), receipt)
     }
   }
@@ -98,7 +98,7 @@ export function dispatcherTools(host: SourceHost) {
       run: async (session: string, args: z.infer<typeof ReplySchema>, agent?: Agent) => {
         const context = source(host)
         let sent
-        const proof = reviewReply(context, agent, args.text)
+        const proof = agent?.id === session ? reviewReply(context, agent, args.text) : undefined
         try { sent = await replyLocal(context, session, args.text, args, proof?.id, proof?.at, proof?.receipt) } catch (error) {
           if (error instanceof ReplyTargetError) return { refused: error.message, dispatches: dispatcherThreads(context, session) }
           throw error

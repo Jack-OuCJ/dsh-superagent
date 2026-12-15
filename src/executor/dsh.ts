@@ -82,6 +82,7 @@ export interface ExecutorHost {
   readonly lifetime: AbortSignal
   /** Revalidate a ticket's origin before execution; an added repository also needs a matching checkout, if prepared. */
   target?(ticket: Ticket): GithubRepositoryNames | undefined
+  release?(ticket: Ticket): Promise<void>
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'> & Partial<Pick<Sessions, 'delegation'>>
   closing(): boolean
@@ -268,6 +269,7 @@ export class DshExecutor implements Executor {
   }
   /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, branch, and assignment text). */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
+    if (ticket.releaseId) return ticket // No workspace or branch for a host-only deployment.
     const others = this.host.store.tickets.list().filter(other => other.id !== ticket.id)
     return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir, others) }
   }
@@ -328,7 +330,9 @@ export class DshExecutor implements Executor {
     this.host.effects.enqueue('launch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
   }
   /** Enqueues a `delivery` effect to steer pending inputs into `ticket`'s running worker session. */
-  deliver(ticket: Ticket, _assignment: Assignment): void { this.host.effects.enqueue('delivery', ticket.id, { ticketId: ticket.id }) }
+  deliver(ticket: Ticket, _assignment: Assignment): void {
+    if (!ticket.releaseId) this.host.effects.enqueue('delivery', ticket.id, { ticketId: ticket.id })
+  }
   /** Launches a queued assignment unless its ticket ended or a newer assignment replaced it meanwhile. */
   private async launchQueued({ ticketId, assignmentId }: { ticketId: string; assignmentId: string }): Promise<void> {
     const ticket = this.host.store.tickets.get(ticketId)
@@ -481,6 +485,7 @@ export class DshExecutor implements Executor {
   /** Whether a ticket's worker holds a worker slot: its turn runs, or its shell jobs or subagents do after its turn ended. */
   private running(ticket: Ticket): boolean {
     if (!runningAssignment(ticket)) return false
+    if (ticket.releaseId) return latestAssignment(ticket)?.report?.state !== 'failed'
     return this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.status === 'running' || this.settling.has(ticket.id)
   }
   /** Marks a ticket failed after its launch fails; the ticket waits until new human input or an explicit retry arrives. */
@@ -527,6 +532,11 @@ export class DshExecutor implements Executor {
     const source = sourceTrigger(this.host, ticket)
     let workspace = ticket.execution?.directory ?? ''
     if (!current()) return
+    if (ticket.releaseId) {
+      if (!this.host.release) throw new Error('Deployment adapter unavailable')
+      this.host.engine.assignmentStarted(ticket.id, assignment.id)
+      return this.host.release(ticket)
+    }
     const target = this.executionTarget(ticket)
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed
     // and legacy flat workspaces archived under a `<YYYYMMDD>` subdirectory.
@@ -632,6 +642,7 @@ export class DshExecutor implements Executor {
     // Launch pending tickets oldest first (in acceptance order).
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       const running = runningAssignment(ticket), latest = latestAssignment(ticket)
+      if (running && ticket.releaseId) continue // Reconciled against the execution ID, not the Session inbox.
       if (running) {
         // A restart within this process left DSH's Sessions, jobs and subagents running: they stop first. The inbox keeps an
         // Input that was handed over but not yet taken.

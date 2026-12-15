@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { dispatcherTools } from '../src/dispatcher.ts'
+import { reviewMergeTool } from '../src/app/tools/review.ts'
 import { LOCAL, apply as install, localTrigger } from '../src/sources/local.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { githubKind } from '../src/sources/github.ts'
@@ -143,6 +144,62 @@ it('rejects unconfirmed, premature, wrong-person, wrong-thread and superseded re
   expect(run).not.toHaveBeenCalled()
 })
 
+function controlledMerge(id: string, release?: { beforeMerge(ticketId: string, triggerId: string): void; refresh(): void }) {
+  const { engine, store } = h.runtime
+  const tool = reviewMergeTool({ engine, store, github: h.runtime.context(githubKind), ...release ? { release } : {} }, id)
+  return (trigger_id: string) => tool.execute({ trigger_id }, new AbortController().signal)
+}
+
+it('never uses a bot, quotation, conditional or deployment-only instruction as merge consent', async () => {
+  const { reply, submit, run } = await published()
+  await expect(submit(await reply('3', '确认合并 #42 并部署', { sender_type: 'bot' }))).rejects.toThrow(/sender/)
+  await expect(submit(await reply('4', '他问我能否说『确认合并 #42 并部署』'))).rejects.toThrow(/confirmation/)
+  await expect(submit(await reply('5', '等我再次同意再合并 #42 并部署'))).rejects.toThrow(/confirmation/)
+  await expect(submit(await reply('6', '#42 我自己合并；合并后部署到测试环境'))).rejects.toThrow(/confirmation/)
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('requires the deployment decision to be durable before consuming a combined Feishu reply', async () => {
+  const { audit, reply, merges } = await published()
+  const id = await reply('3', '确认合并 #42 并部署到测试环境')
+  const release = { beforeMerge: vi.fn().mockImplementationOnce(() => { throw new Error('save failed') }), refresh: vi.fn() }
+  const submit = controlledMerge(audit.id, release)
+  await expect(controlledMerge(audit.id)(id)).rejects.toThrow(/deployment/)
+  await expect(submit(id)).rejects.toThrow(/save failed/)
+  expect(merges()).toEqual([])
+  await expect(submit(id)).resolves.toMatchObject({ merged: true })
+  expect(release.beforeMerge).toHaveBeenCalledWith(audit.id, id)
+  expect(release.refresh).toHaveBeenCalledOnce()
+  await expect(submit(id)).rejects.toThrow(/confirmation/)
+  expect(merges()).toHaveLength(1)
+})
+
+it.each(['撤销部署授权 #42', '不部署'])('preserves merge permission after a later verified withdrawal only of deployment: %s', async withdrawal => {
+  const { reply, submit, merges } = await published()
+  const at = Date.now() + 1000
+  const yes = await reply('3', '确认合并 #42 并部署', { create_time: String(at) })
+  await reply('4', withdrawal, { create_time: String(at + 1) })
+  await expect(submit(yes)).resolves.toMatchObject({ merged: true })
+  expect(merges()).toHaveLength(1)
+})
+
+it.each([
+  ['不部署', 0, 'ou_alice'], ['不部署', 1, 'ou_else'], ['撤销合并确认 #42', 1, 'ou_alice'],
+] as const)('does not disregard newer or conflicting input: %s, time delta %d, from %s', async (text, delta, sender_id) => {
+  const { reply, submit, merges } = await published()
+  const at = Date.now() + 1000
+  const yes = await reply('3', '确认合并 #42', { create_time: String(at) })
+  await reply('4', text, { create_time: String(at + delta), sender_id })
+  await expect(submit(yes)).rejects.toThrow(/confirmation/)
+  expect(merges()).toEqual([])
+})
+
+it('accepts a complete Feishu confirmation explicitly declining deployment', async () => {
+  const { reply, submit, merges } = await published()
+  await expect(submit(await reply('3', '确认合并 #42，不部署'))).resolves.toMatchObject({ merged: true })
+  expect(merges()).toHaveLength(1)
+})
+
 it('refuses a changed head with re-review instructions and never substitutes the latest SHA', async () => {
   const { reply, submit, run, merges } = await published()
   const id = await reply('3')
@@ -171,7 +228,10 @@ it.each([{ state: 'CLOSED' }, { isDraft: true }, { mergeStateStatus: 'BLOCKED' }
     expect(merges()).toEqual([])
   })
 
-it.each([false, true])('confirms a Dispatcher report only with a real user reply, shared thread: %s', async shared => {
+it.each([
+  { shared: false, text: '确认合并 #42' }, { shared: true, text: '确认合并 #42' },
+  { shared: true, text: '确认合并 #42 并部署到测试环境' },
+])('confirms a Dispatcher report only with a real user reply: %j', async ({ shared, text }) => {
   install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
   await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
   await h.controller.create({ sessionId: 'dispatcher' })
@@ -186,7 +246,7 @@ it.each([false, true])('confirms a Dispatcher report only with a real user reply
     const other = await h.acceptedTicket(feishu('10', '另一个工单'))
     h.runtime.engine.bindThread(other.ticket.id, { source: LOCAL, id: request.thread.slice('local:'.length) }, false)
   }
-  const args = { ticket_id: audit.id, text: '确认合并 #42' }
+  const args = { ticket_id: audit.id, text }
   const invented = await answer.run('dispatcher', args)
   if (!('trigger_id' in invented)) throw new Error(invented.refused)
   await expect(h.runTool(audit.session, merge, { trigger_id: invented.trigger_id })).rejects.toThrow(/confirmation/)
@@ -195,6 +255,11 @@ it.each([false, true])('confirms a Dispatcher report only with a real user reply
     { type: 'user/message', seq: 1, data: { id: notice.id, source: { kind: 'dsh-superagent' } } },
     { type: 'user/message', seq: 2, time: Date.now() + 1000, data: { id: 'user-reply', source: { kind: 'user' }, content: [{ type: 'text', text: args.text }] } },
   ] } }
+  if (text.includes('部署')) {
+    const shortened = await answer.run('dispatcher', { ...args, text: '确认合并 #42' }, agent as never)
+    if (!('trigger_id' in shortened)) throw new Error(shortened.refused)
+    await expect(h.runTool(audit.session, merge, { trigger_id: shortened.trigger_id })).rejects.toThrow(/Dispatcher/)
+  }
   const reply = await answer.run('dispatcher', args, agent as never)
   if (!('trigger_id' in reply)) throw new Error(reply.refused)
   expect(reply.delivered_to).toContainEqual(expect.objectContaining({ ticket_id: audit.id }))
@@ -205,7 +270,8 @@ it.each([false, true])('confirms a Dispatcher report only with a real user reply
   expect(await h.runTool(audit.session, 'orchestrator_report', { state: 'ready', summary: 'Merged' })).toMatchObject({ notification: 'internal_only' })
   await observePull(h.runtime.context(githubKind), { ...pull, state: 'closed', merged: true })
   await h.runtime.sendReplies()
-  expect(dispatcher()).toEqual([expect.stringContaining('评分 96'), expect.stringContaining('已合并')])
+  expect(dispatcher()).toEqual([expect.stringContaining('评分 96'),
+    ...text.includes('部署') ? [expect.stringContaining('未配置部署入口')] : [], expect.stringContaining('已合并')])
 })
 
 it('tracks the review before its first report, including a merge during review', async () => {
@@ -222,6 +288,55 @@ it('rejects a handed-back confirmation and a backfilled confirmation older than 
   await reply('5', '不要合并', { create_time: String(Date.now() + 3000) })
   await expect(submit(await reply('4'))).rejects.toThrow(/confirmation/)
   expect(run).not.toHaveBeenCalled()
+})
+
+it('rejects a changed check result between the CLI check and the final head read', async () => {
+  const { reply, submit, run, merges } = await published()
+  const id = await reply('3')
+  run.mockResolvedValueOnce(JSON.stringify({ ...view, statusCheckRollup: [{ conclusion: 'SUCCESS' }] }))
+    .mockResolvedValueOnce('').mockResolvedValueOnce(JSON.stringify({ ...view, statusCheckRollup: [{ conclusion: 'FAILURE' }] }))
+  await expect(submit(id)).rejects.toThrow(/checks changed/)
+  expect(merges()).toEqual([])
+})
+
+it('does not squash a PR manually merged while checks were running', async () => {
+  const { reply, submit, run, merges } = await published()
+  const id = await reply('3')
+  run.mockImplementation(async (_, args) => {
+    if (args[1] === 'checks') return ''
+    if (args[1] === 'view') return JSON.stringify(mergedView)
+    throw new Error('unexpected write')
+  }).mockResolvedValueOnce(JSON.stringify({ ...view, statusCheckRollup: [{}] }))
+  await expect(submit(id)).resolves.toMatchObject({ merged: true, merge_commit: mergedView.mergeCommit.oid })
+  expect(merges()).toEqual([])
+})
+
+it.each(['manual', 'lost response'])('records a verified remote merge without another squash: %s', async scenario => {
+  const { audit, reply, run, merges } = await published()
+  const id = await reply('3')
+  const release = { beforeMerge: vi.fn(), refresh: vi.fn() }
+  const submit = controlledMerge(audit.id, release)
+  if (scenario === 'lost response') run.mockResolvedValueOnce(JSON.stringify(view)).mockRejectedValueOnce(new Error('connection closed'))
+  run.mockResolvedValueOnce(JSON.stringify(mergedView))
+  await expect(submit(id)).resolves.toMatchObject({ merged: true, head_sha: sha, merge_commit: mergedView.mergeCommit.oid })
+  await expect(submit(id)).rejects.toThrow(/confirmation/)
+  expect(merges()).toHaveLength(scenario === 'manual' ? 0 : 1)
+  expect(release.refresh).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])('leaves consent consumed when readback fails, CLI returned normally: %s', async success => {
+  const { audit, reply, run, merges } = await published()
+  const id = await reply('3')
+  const release = { beforeMerge: vi.fn(), refresh: vi.fn() }
+  const submit = controlledMerge(audit.id, release)
+  run.mockResolvedValueOnce(JSON.stringify(view))
+  if (success) run.mockResolvedValueOnce('')
+  else run.mockRejectedValueOnce(new Error('lost response'))
+  run.mockRejectedValueOnce(new Error('offline'))
+  await expect(submit(id)).rejects.toThrow(/not verified.*do not retry/i)
+  await expect(submit(id)).rejects.toThrow(/confirmation/)
+  expect(merges()).toHaveLength(1)
+  expect(release.refresh).toHaveBeenCalledOnce()
 })
 
 it('invalidates the review if the head changes during the pinned merge', async () => {
@@ -271,6 +386,25 @@ it('pins the thread repository before the first poll and rejects a conflicting p
   expect(context.threads.get('github:42')?.meta.repository).toBe(repository)
   context.threads.patch('github:42', { repository: 'elsewhere/unrelated' })
   await expect(review(feishu('3', '审核 PR #42'))).rejects.toThrow(/repository/)
+})
+
+it('does not restore an earlier Feishu report when a newer review of the same PR ends', async () => {
+  const first = await review()
+  await h.runTool(first.session, 'orchestrator_report', report)
+  const request = feishu('3', '重新审核 #42', { root_id: 'om_2' })
+  h.runtime.receive(request)
+  await h.runtime.idle()
+  await h.runTool(first.session, 'orchestrator_trigger_handback', { trigger_id: request.id, reason: 'New review' })
+  const second = await review(request)
+  await h.runTool(second.session, 'orchestrator_report', report)
+  await h.runtime.sendReplies()
+  const yes = feishu('4', `确认合并 ${repository}#42`, { root_id: 'om_2', create_time: String(Date.now() + 1000) })
+  h.runtime.receive(yes)
+  await h.runtime.idle()
+  h.runtime.engine.stopTicket(second.id)
+  vi.mocked(Commands.prototype.run).mockClear()
+  await expect(h.runTool(first.session, merge, { trigger_id: yes.id })).rejects.toThrow(/Superseded review/)
+  expect(Commands.prototype.run).not.toHaveBeenCalled()
 })
 
 it('does not reinterpret a shared Feishu confirmation after a same-number review closes', async () => {

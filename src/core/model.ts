@@ -42,6 +42,8 @@ export interface Trigger {
 export interface TriggerDisposition {
   /** Rejected by the source scope filter before entering the domain, for the Source's reason. */
   filtered?: Reason
+  /** The host owns the deployment clause. Never re-dispatch the entire reply as ordinary work. */
+  releaseRequest?: true
   evalId?: string
   decisionId?: string
   /**
@@ -295,6 +297,8 @@ export interface Ticket {
    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
    */
   follows?: Follow[]
+  /** An administrator-configured deployment runs through its adapter, never a model Session. */
+  releaseId?: string
   /** Independent manual review, never the development owner. Pinned at acceptance. */
   review?: { number: number; repository: string; published?: { sha: string; receipt: string; consumed?: string; invalidated?: true; merged?: string } }
   /** People's questions the worker answered, whose answers the main Session may send. */

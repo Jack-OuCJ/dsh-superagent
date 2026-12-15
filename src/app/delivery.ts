@@ -47,6 +47,11 @@ export class AgentDelivery {
       claims.add(id)
       this.claimed.set(agent.session, claims)
     })
+    // In-process cancellation can return the Agent to idle without settling its claimed step.
+    // Committed messages remain in seen; unclaimed ones are still protected by the inbox.
+    ctx.on('agent/status', ({ agent, status }) => {
+      if (status === 'idle') this.claimed.delete(agent.session)
+    })
     ctx.on('session/event', (session, event) => {
       if (event.type === 'step/end' || event.type === 'turn/end') this.claimed.delete(session)
       if (event.type !== 'user/message') return

@@ -131,6 +131,9 @@ export class Evals extends EnginePart {
   decide(triggerId: string, outcome: Outcome): Decision {
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
+    if (outcome.kind !== 'stop' && this.repo.triggers.disposition(triggerId)?.releaseRequest) {
+      throw new UserError('notAdmissible', { reason: 'The host handles deployment authorization separately' })
+    }
     const held = this.holding(triggerId)
     if (outcome.evalId && held?.evaluating?.id !== outcome.evalId) throw new UserError('evalFinished', { eval: outcome.evalId })
     // Prevent a replayed trigger that already created a ticket from spawning a second one.
@@ -277,6 +280,22 @@ export class Evals extends EnginePart {
     const id = key('eval', thread.key, 'direct', trigger.id, kind, ...ticketId ? [ticketId] : [], at)
     return { id, threadKey: thread.key, triggerIds: [trigger.id], primary: trigger.id,
       strength: gate.strength, actor: trigger.actor, basis: gate.basis, policyVersion: policy.version, startedAt: at, deadline: at }
+  }
+  /** A grant gets an independent gate-only assessment. The human input supplies the mandate,
+   * not a second acceptance: its disposition, subscriptions and current Eval stay untouched. */
+  assessRelease(triggerId: string, executionId: string, repository: string, title: string, previous?: string): Decision {
+    const id = key('deployment', executionId, previous ?? 'initial')
+    const existing = this.repo.decisions.get(key('decision', id))
+    if (existing) return existing
+    const trigger = this.repo.triggers.get(triggerId)
+    if (!trigger?.human) throw new UserError('notExplicit')
+    const thread = this.thread(trigger.threads[0]!), policy = this.policy()
+    const gate = policy.gate(trigger, thread, this.ticketsOnThread(thread))
+    if (policy.paused || !gate.admissible || gate.strength !== 'explicit') throw new UserError('notExplicit')
+    const at = this.now()
+    return this.decideEval(thread, { id, threadKey: thread.key, triggerIds: [], primary: triggerId,
+      strength: gate.strength, actor: trigger.actor, basis: gate.basis, policyVersion: policy.version, startedAt: at, deadline: at },
+    { kind: 'accept', name: 'release', branch: 'chore/release', title, scope: title, reason: 'Verified deployment grant', repository, releaseId: executionId })
   }
   /** Apply an outcome to an Eval of a Thread: the one in progress, or a gate-only one. */
   private decideEval(thread: Thread, evaluation: Evaluation, outcome: AssessmentOutcome): Decision {

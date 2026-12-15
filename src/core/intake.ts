@@ -51,7 +51,8 @@ export class Intake extends EnginePart {
         ...trigger.human ? { human: true } : {}, ...followed ? { context: true } : {} })
     }
     const fanout = [...reached.keys()], context = fanout.filter(id => reached.get(id)!.context)
-    const disposition = { fanout, ...context.length ? { context } : {}, at }
+    const releaseRequest = this.options.retainRelease?.(trigger, [...reached.values()].filter(item => !item.context).map(item => item.ticket))
+    const disposition = { fanout, ...context.length ? { context } : {}, ...releaseRequest ? { releaseRequest } : {}, at }
     this.repo.triggers.saveDisposition(trigger.id, disposition)
     // A person's message that no ticket decides, such as one that reached only tickets a person stopped or that follow the
     // Thread for context, and every bot's, goes to Eval.

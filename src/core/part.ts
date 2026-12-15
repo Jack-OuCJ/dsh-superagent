@@ -15,6 +15,8 @@ export interface EngineOptions {
   outbox: Outbox
   /** Explains why the original target of an already-queued candidate can no longer execute work. */
   acceptUnavailable?: (trigger: Trigger) => Reason | undefined
+  /** Records separately handled release requests in the same transaction as the input. */
+  retainRelease?: (trigger: Trigger, tickets: Ticket[]) => boolean
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   now?: () => string
   emit?: (event: DomainEvent) => void
@@ -58,6 +60,7 @@ export abstract class EnginePart {
   }
   /** Queue a Trigger on its primary Thread for the next Eval, unless it waits there already or an Eval holds it. */
   protected queueForEval(trigger: Trigger): boolean {
+    if (this.repo.triggers.disposition(trigger.id)?.releaseRequest) return false
     const primary = this.thread(trigger.threads[0]!)
     if (primary.pending.includes(trigger.id) || primary.evaluating?.triggerIds.includes(trigger.id)) return false
     primary.pending.push(trigger.id)
