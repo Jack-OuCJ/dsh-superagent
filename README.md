@@ -30,6 +30,8 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [007 Architecture](docs/007-architecture.md)
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
 
+For optional deployment after an independent review, see [release settings and executor protocol](docs/review-releases.md).
+
 ## Development
 
 `pnpm check` runs the typecheck, the tests and the build.

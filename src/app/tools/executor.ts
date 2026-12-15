@@ -13,6 +13,8 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { publishReview, reviewMergeTool, ReviewSchema } from './review.ts'
 
 export interface ExecutorToolsHost {
+  readonly release?: { beforeMerge(ticketId: string, triggerId: string): void; refresh(): void }
+  reported?(ticket: Ticket): void
   readonly engine: Pick<EngineForExecutor, 'report' | 'recordReview' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic' | 'receipts' | 'settings' | 'triggers' | 'threads'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
@@ -145,6 +147,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
+          host.reported?.(updated)
           if (args.review) {
             if (args.state !== 'ready' || report.answers) throw new UserError('notReady')
             return publishReview(host, updated, pull, ReviewSchema.parse(args.review))

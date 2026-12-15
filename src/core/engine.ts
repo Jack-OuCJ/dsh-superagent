@@ -84,6 +84,11 @@ export class Engine {
     }
   }
 
+  /** Host-only: assess a verified deployment grant, never a model-provided trigger or target. */
+  assessRelease(triggerId: string, executionId: string, repository: string, title: string, previous?: string): Decision {
+    return this.repo.atomic(() => this.evals.assessRelease(triggerId, executionId, repository, title, previous))
+  }
+
   // The main Session
 
   /** The candidate of the Eval that holds a Trigger, as its assessor sees it; undefined while no Eval holds it. */

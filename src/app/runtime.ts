@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, latestAssignment, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -25,6 +25,9 @@ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSess
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
+import { delegationWorkerId } from '../delegation-id.ts'
+import { Releases } from './releases.ts'
+import { installWorkflowEvents } from './workflow-events.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
@@ -77,6 +80,7 @@ export class Runtime extends Service implements SourceHost {
   readonly outbox: Outbox
   readonly engine: Engine
   readonly passes: Passes
+  readonly releases: Releases
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
@@ -170,11 +174,32 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+      const info = (ticket?: Ticket) => {
+        const segment = ticket && latestAssignment(ticket)
+        if (!ticket?.execution || !segment || ticket.releaseId) return
+        return { ticket: ticket.id, segment: segment.id, directory: ticket.execution.directory,
+          dispatchedAt: segment.createdAt, ...segment.startedAt && { startedAt: segment.startedAt } }
+      }
+      const workflow = installWorkflowEvents(ctx, session => {
+        const id = ticketOfSession(delegationWorkerId(session) ?? session)
+        return id ? info(store.tickets.get(id)) : undefined
+      })
+      this.disposers.push(() => workflow.dispose())
+      const observed = (ticket: Ticket | undefined, kind: string, fields: Record<string, string | boolean> = {}) => {
+        const target = info(ticket)
+        if (target) store.afterCommit(() => workflow.record(target, kind, fields))
+      }
+      const pausedWorkers = new Set<string>()
+      this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
+        const id = ticketOfSession(agent.id)
+        if (status === 'running' && id && pausedWorkers.delete(id)) observed(store.tickets.get(id), 'ticket.resumed')
+      }))
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+        release: ticket => this.releases.run(ticket),
         target: ticket => {
           const origin = store.triggers.get(ticket.origin.triggerId)
           if (!origin || !githubOrigin(origin)) {
@@ -205,7 +230,17 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, acceptUnavailable: trigger => githubReady(trigger) ? undefined : { code: 'githubRepositoryUnavailable' },
+        retainRelease: (trigger, tickets) => this.releases.retain(trigger, tickets),
         prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+          this.releases.event(event)
+          if (event.type === 'ticket.resumed' || event.type === 'ticket.ended' || event.type === 'assignment.started') {
+            const ticket = store.tickets.get(event.data.ticketId)
+            if (event.type !== 'assignment.started') {
+              observed(ticket, event.type === 'ticket.resumed' ? 'ticket.reopened' : 'ticket.ended', { at: event.at })
+            } else if (ticket && latestAssignment(ticket)?.startedAt === event.at) {
+              observed(ticket, 'ticket.active', { at: event.at })
+            }
+          }
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -248,7 +283,17 @@ export class Runtime extends Service implements SourceHost {
           }
           return true
         } }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+      this.releases = new Releases({ store, engine, signal: this.lifetime, paused: () => this.paused(),
+        get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+        record: (id, fields) => observed(store.tickets.get(id), 'release.state', fields),
+        problem: () => ctx.logger.warn('dsh-superagent: deployment evidence unavailable; reconciliation pending') }, machine.stateDir)
+      this.toolHost = { release: this.releases, reported: ticket => {
+        const report = latestAssignment(ticket)?.report
+        if (report && ['ready', 'blocked', 'failed'].includes(report.state)) {
+          if (report.state !== 'ready') store.afterCommit(() => { pausedWorkers.add(ticket.id) })
+          observed(ticket, report.state === 'ready' ? 'ticket.ready' : 'ticket.paused', { at: report.at, status: report.state })
+        }
+      }, context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
@@ -309,6 +354,7 @@ export class Runtime extends Service implements SourceHost {
     if (this.closing()) return
     this.executor.resume()
     this.passes.start()
+    this.releases.start()
     this.effects.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
@@ -412,7 +458,7 @@ export class Runtime extends Service implements SourceHost {
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
-      await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
+      await Promise.allSettled([passes, this.releases.drain(), this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()

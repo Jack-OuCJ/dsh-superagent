@@ -48,6 +48,7 @@ export class Tickets extends EnginePart {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
     }
+    if (outcome.releaseId) ticket.releaseId = outcome.releaseId
     if (outcome.reviewPr !== undefined) {
       if (mandate.strength !== 'explicit' || !primary?.human || !outcome.repository) throw new UserError('notExplicit')
       if (triggerIds.some(id => this.repo.triggers.get(id)?.actor.id !== primary.actor.id)) {
@@ -122,6 +123,9 @@ export class Tickets extends EnginePart {
     // A follow-up that reached a ticket goes elsewhere only once the workers that decide it hand it back.
     this.leftToWorkers(trigger)
     const current = this.require(ticketId)
+    if (current.releaseId || this.repo.triggers.disposition(triggerId)?.releaseRequest) {
+      throw new UserError('notAdmissible', { reason: 'Deployment operations cannot be reassigned as ordinary work' })
+    }
     if (current.ended?.by === 'human') throw new UserError('ticketStopped')
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger
