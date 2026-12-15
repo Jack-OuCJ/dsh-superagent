@@ -4,6 +4,7 @@ import { TICKET_FILTERS, type TicketFilter } from '../app/api.ts'
 import { DEFAULT_WORKER_TOOLS } from '../worker-tools.ts'
 import { LIMITS } from '../limits.ts'
 import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
+import { Cleanup } from './cleanup.tsx'
 import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
@@ -141,6 +142,7 @@ export function ExecutionSettings() {
       </Fields>
       <SaveBar {...draft} onDiscard={draft.discard} />
     </form>
+    <Cleanup />
     <ConfigHistory blocks={['executor', 'pause']} />
   </div>
 }
