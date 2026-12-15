@@ -88,6 +88,10 @@ export interface PanelServer {
   joined?: Record<string, string>; joining?: Record<string, string>
   joinError?: string
   settings: Settings; revisions: Record<string, number>
+  cleanup: ApiResponse<'GET cleanup'>
+  archives: ApiResponse<'GET cleanup/archives'>
+  archivePage: (ticket: string, before?: string) => ApiResponse<'GET cleanup/archives/:id'> | Promise<ApiResponse<'GET cleanup/archives/:id'>> | undefined
+  preview: ApiResponse<'POST cleanup/preview'>
   models?: ApiResponse<'GET models'>
   prompts: PromptsView
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
@@ -256,6 +260,9 @@ function initial(): PanelServer {
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
     settings, revisions: { policy: 3, eval: 1, executor: 0 },
+    cleanup: { settings: { enabled: false, cacheHours: 24, completedHours: 72, stoppedHours: 168, archiveHours: 168, intervalHours: 6 }, history: [] },
+    preview: { token: 'preview-1', rows: [] },
+    archives: { items: [] }, archivePage: () => undefined,
     prompts: { masterId: 'master', sections: TEAM_SECTIONS, skillName: SKILL_NAME.source, builtin: ['feishu', 'github'],
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
@@ -305,6 +312,16 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'GET sources': { answer: sourceStatuses },
   'GET settings': { answer: settingsView },
+  'GET cleanup': { answer: () => server.cleanup },
+  'GET cleanup/archives': { answer: () => server.archives },
+  'GET cleanup/archives/:id': { query: ['before'], answer: ({ params, query }) =>
+    server.archivePage(params.id, query.before) ?? refuse(404, 'Not archived') },
+  'POST cleanup/preview': { body: true, answer: () => server.preview },
+  'POST cleanup/save': { body: true, answer: ({ body }) => {
+    server.cleanup.settings = body.settings
+    return server.cleanup
+  } },
+  'POST cleanup/run': { body: true, answer: () => ({ rows: server.cleanup.history }) },
   'POST sources/:id/labels': { answer: () => {
     // Label refresh failures come from the bot CLI and are returned verbatim.
     if (server.joinError) return refuse(500, server.joinError)

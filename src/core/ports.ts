@@ -60,6 +60,12 @@ export interface Assessor {
  * commands, so each method only queues work, which reports back through the Engine's callbacks.
  */
 export interface Executor {
+  /** Keep the ticket ended and its Inputs waiting until workspace maintenance releases it. */
+  isCleaning?(ticketId: string): boolean
+  /** A removed workspace must not be recreated for a follow-up. */
+  workspaceRemoved?(ticket: Ticket): boolean
+  /** When the source exposes no reply channel, relay the notice to the main Session. */
+  notifyRemoved?(ticketId: string, triggerId: string, text: string): void
   /** Queue a pending assignment for launch; reports back through `Engine.assignmentStarted` or a `failed` report. */
   start(ticket: Ticket, assignment: Assignment): void
   /**

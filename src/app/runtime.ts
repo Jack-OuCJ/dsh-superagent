@@ -18,6 +18,8 @@ import { Engine, key, latestAssignment, reasonText, threadKey, type EngineForSet
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
+import { Cleanup } from './cleanup.ts'
+import { CleanupWorker } from './cleanup-worker.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
@@ -73,6 +75,7 @@ export class Runtime extends Service implements SourceHost {
   readonly effects: Effects
   readonly sources: SourceRegistry
   readonly commands: Commands
+  readonly cleanup: Cleanup
   readonly sessions: Sessions
   readonly settings: Settings
   readonly executor: DshExecutor
@@ -298,6 +301,11 @@ export class Runtime extends Service implements SourceHost {
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+      const worker = new CleanupWorker(ctx, store, this.executor, commands, () => !this.paused() && !this.lifetime.aborted)
+      this.cleanup = new Cleanup({ directory: machine.stateDir, tickets: () => store.tickets.list(),
+        available: () => worker.available(), process: request => worker.process(request),
+        onError: () => ctx.logger.warn('Workspace cleanup scan failed') })
+      this.disposers.push(worker.install())
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -357,12 +365,13 @@ export class Runtime extends Service implements SourceHost {
     this.passes.start()
     this.releases.start()
     this.effects.start()
+    void this.cleanup.start().catch(() => this.ctx.logger.warn('Workspace cleanup startup scan failed'))
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks,
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, ready, sourceLinks, cleanup: this.cleanup,
       get masterId() { return runtime.masterId }, rebindMaster: (id, expected) => runtime.rebindMaster(id, expected),
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
@@ -455,6 +464,7 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
+      await this.cleanup.stop()
       await this.rebinding?.catch(() => {})
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)

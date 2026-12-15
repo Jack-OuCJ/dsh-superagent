@@ -1,4 +1,5 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
+import type { CleanupSettings, Row } from './cleanup.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { MasterRebindResult } from './master-command.ts'
@@ -31,6 +32,12 @@ export interface ModelCatalog {
 
 export interface Api {
   'GET state': { response: StateView }
+  'GET cleanup': { response: { settings: CleanupSettings; history: Row[] } }
+  'GET cleanup/archives': { response: { items: { ticket: string; title: string }[] } }
+  'GET cleanup/archives/:id': { query?: { before?: number }; response: { items: { role: 'user' | 'assistant'; text: string }[]; before: number | null } }
+  'POST cleanup/preview': { body: { settings: CleanupSettings }; response: { token: string; rows: Row[] } }
+  'POST cleanup/save': { body: { settings: CleanupSettings; token?: string }; response: ApiResponse<'GET cleanup'> }
+  'POST cleanup/run': { body: { token: string }; response: { rows: Row[] } }
   'PUT main-session': { body: { sessionId: string; expectedMasterId: string }; response: MasterRebindResult }
   'GET overview': { response: OverviewView }
   'GET search': { query: { q: string }; response: SearchView }

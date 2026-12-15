@@ -64,6 +64,9 @@ export class Engine {
     this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
   }
 
+  /** Reconsider only this ticket's waiting Inputs when workspace maintenance ends. */
+  wake(ticketId: string): void { this.repo.atomic(() => this.tickets.wake(ticketId)) }
+
   // The clock
 
   /**
@@ -281,5 +284,5 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
-export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+export type EngineForExecutor = Pick<Engine, 'wake' | 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
   | 'assignmentInterrupted' | 'recordReview' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository' | 'reply'>

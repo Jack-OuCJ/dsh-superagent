@@ -30,7 +30,11 @@ import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
 
+import type { Cleanup } from './cleanup.ts'
+import { archivedWorkers, readArchivedWorker } from './cleanup-history.ts'
+
 export interface HttpHost {
+  readonly cleanup: Cleanup
   readonly store: Store
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
   readonly sourceLinks: Pick<TextCache, 'entries'>
@@ -172,12 +176,26 @@ async function dispatch(runtime: HttpHost, body: (maxBytes?: number) => Promise<
   return { trigger_id: id }
 }
 
-function routes(runtime: HttpHost): Routes {
+function routes(ctx: Context, runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
     'GET state': () => stateView(runtime),
+    'GET cleanup': () => runtime.cleanup.status(),
+    'GET cleanup/archives': () => archivedWorkers(ctx, store),
+    'GET cleanup/archives/:id': async ({ params, query }) => {
+      const record = store.tickets.get(params.id)
+      const page = record && await readArchivedWorker(ctx, record, count.optional().parse(query.before))
+      if (!page) throw new RouteError(404, 'Archived Worker not found')
+      return page
+    },
+    'POST cleanup/preview': async ({ body }) => runtime.cleanup.preview(z.object({ settings: z.unknown() }).parse(await body()).settings),
+    'POST cleanup/save': async ({ body }) => {
+      const { settings, token } = z.object({ settings: z.unknown(), token: z.string().optional() }).parse(await body())
+      return runtime.cleanup.save(settings, token)
+    },
+    'POST cleanup/run': async ({ body }) => runtime.cleanup.run(z.object({ token: z.string().min(1) }).parse(await body()).token),
     'PUT main-session': async ({ body }) => {
       const id = z.string().regex(/^[a-z0-9_-]{1,256}$/i)
       const { sessionId, expectedMasterId } = z.object({ sessionId: id, expectedMasterId: id }).strict().parse(await body(2048))
@@ -263,7 +281,7 @@ function match(table: Routes, method: string, segments: string[]) {
 export const DISPATCH_ROUTE = '/orchestrator/api/triggers'
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
-  const table = routes(runtime)
+  const table = routes(ctx, runtime)
   // DSH admits the panel's routes with a signed-in Peer; the dispatch route also admits anonymous requests, which must carry the token.
   const handler = async (req: IncomingMessage, res: ServerResponse, peer?: unknown) => {
     const url = new URL(req.url ?? '/', 'http://localhost')

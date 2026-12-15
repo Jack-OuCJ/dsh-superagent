@@ -619,6 +619,31 @@ it('relaunches running assignments after a restart with a recovery note', async 
   expect(relays(`worker-${ticket.id}`)).toEqual([{ ticket_id: ticket.id, assignment: 2 }, { text: expect.stringContaining('host restarted') }])
 })
 
+it('reads only the archived Worker transcript without launching a turn or unarchiving', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const archivedSessionIds = [sessionId]
+  const header = { id: sessionId, cwd: ticket.execution!.directory, agentPreset: 'dsh-superagent-worker' }
+  const events = [{ type: 'user/message', data: { content: [{ type: 'text', text: 'Question' }] } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'private' }, { type: 'text', text: 'Answer' }] } } }]
+  Object.assign(services.workspaceRegistry!, { archivedSessionIds, list: () => [{ path: header.cwd, sessionIds: [sessionId] }] })
+  Object.assign(services.sessionPersistence!, { stat: async () => ({ header, eventCount: events.length }),
+    open: async () => ({ header, read: async (from: number, count: number) => ({ events: events.slice(from, from + count) }), [Symbol.asyncDispose]() {} }) })
+  const path = `cleanup/archives/${ticket.id}`
+  expect((await api('GET', 'cleanup/archives')).body).toEqual({ items: [{ ticket: ticket.id, title: ticket.title }] })
+  expect((await api('GET', path)).body).toEqual({ items: [{ role: 'user', text: 'Question' }, { role: 'assistant', text: 'Answer' }], before: null })
+  expect(archivedSessionIds).toEqual([sessionId])
+  header.agentPreset = 'standard'
+  expect((await api('GET', path)).status).toBe(404)
+  archivedSessionIds.pop()
+  expect((await api('GET', 'cleanup/archives')).body).toEqual({ items: [] })
+})
+
+it('keeps workspace cleanup off until a preview is confirmed on a compatible host', async () => {
+  expect(await api('GET', 'cleanup')).toMatchObject({ status: 200, body: {
+    settings: { enabled: false, cacheHours: 24, completedHours: 72, stoppedHours: 168, archiveHours: 168, intervalHours: 6 }, history: [],
+  } })
+})
+
 it('projects read models for the management page and removes thread subscriptions from the Web surface', async () => {
   const { ticket, trigger } = await acceptedTicket()
   const threadKeyValue = `feishu:${CHAT}:om_1`

@@ -279,11 +279,25 @@ export class Tickets extends EnginePart {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket || liveTicket(ticket) || ticket.ended?.by === 'human' || !ticket.undelivered.length) return
     const policy = this.policy()
-    if (policy.paused) return
+    if (policy.paused || this.options.executor.isCleaning?.(ticketId)) return
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
     // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
     const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
     if (first?.kind !== 'trigger') return
+    if (this.options.executor.workspaceRemoved?.(ticket)) {
+      // Retain the Inputs as history, not as work to retry or send to Eval.
+      const waiting = this.triggersOf(ticket, ticket.undelivered)
+      ticket.undelivered = []
+      this.repo.tickets.save(ticket)
+      const text = '原工单的工作区已移除或不完整，无法继续执行。消息已保留，请另开工单。'
+      for (const trigger of waiting) {
+        if (!trigger.human || this.owners(trigger).length) continue
+        if (trigger.channel) this.options.outbox.send({ id: key('workspace-removed', trigger.id), channel: trigger.channel,
+          text, kind: 'notice', ticketId })
+        else this.options.executor.notifyRemoved?.(ticketId, trigger.id, text)
+      }
+      return
+    }
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
     const assignment = this.newAssignment(ticket)

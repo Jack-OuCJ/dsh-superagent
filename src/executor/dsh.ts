@@ -2,7 +2,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { mkdir, readdir, rmdir, stat } from 'node:fs/promises'
+import { readdirSync, statSync } from 'node:fs'
+import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { STATUS_CODES } from 'node:http'
 import { basename, dirname, join } from 'node:path'
 import { executionBranch, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
@@ -11,6 +12,7 @@ import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Execu
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
+import { KV } from '../kv.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
@@ -116,9 +118,9 @@ export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
-  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
+  readonly engine: Pick<EngineForExecutor, 'wake' | 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
     | 'assignmentInterrupted'>
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
@@ -303,15 +305,60 @@ export class DshExecutor implements Executor {
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
   private readonly personal = new Map<string, string>()
+  private readonly cleaning = new Set<string>()
+  private readonly inFlight = new Map<string, number>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
       () => host.store.settings().executor.maxWorkers)
     // Each launch reserves a worker slot so launches run concurrently while slots are free.
-    host.effects.handle('launch', payload => this.launchQueued(payload), { limit: () => host.paused() ? 0 : this.slots.launches(),
+    host.effects.handle('launch', payload => this.withWorker(payload.ticketId, () => this.launchQueued(payload)), { limit: () => host.paused() ? 0 : this.slots.launches(),
       retry: [5000, 300_000] })
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
-    host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
+    host.effects.handle('delivery', payload => this.withWorker(payload.ticketId, () => this.deliverQueued(payload.ticketId)), { limit: () => host.paused() ? 0 : 4, quiet: true })
+  }
+  workspaceRemoved(ticket: Ticket): boolean {
+    if (!ticket.ended || ticket.releaseId) return false
+    if (this.host.store.get(KV.cleanup.removed(ticket.id)) === ticket.ended.at) return true
+    // Only an ended ticket is checked here: a new launch has no directory yet.
+    const directory = ticket.execution?.directory
+    if (!directory) return true
+    try { return !statSync(directory, { throwIfNoEntry: false })?.isDirectory() && !this.archivedDirectory(directory) }
+    catch { return true }
+  }
+  notifyRemoved(ticketId: string, triggerId: string, text: string): void {
+    this.host.sessions.relay(key('workspace-removed', triggerId), JSON.stringify({ ticket_id: ticketId, trigger_id: triggerId, text }))
+  }
+  /** Count overlapping attempts: a cancelled launch may finish after its replacement. */
+  private async withWorker(ticketId: string, work: () => Promise<void>): Promise<void> {
+    if (this.isCleaning(ticketId)) throw new Later('Workspace cleanup is in progress')
+    this.inFlight.set(ticketId, (this.inFlight.get(ticketId) ?? 0) + 1)
+    try { await work() } finally {
+      const remaining = this.inFlight.get(ticketId)! - 1
+      if (remaining) this.inFlight.set(ticketId, remaining)
+      else this.inFlight.delete(ticketId)
+    }
+  }
+  isCleaning(ticketId: string): boolean { return this.cleaning.has(ticketId) }
+  /** The ended state excludes retries and restart recovery. In-flight effects may still outlive that state transition. */
+  cleanupBusy(ticketId: string): boolean {
+    const ticket = this.host.store.tickets.get(ticketId)
+    const agent = this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
+    return !ticket?.ended || !!ticket.undelivered.length || ticket.assignments.some(item => item.state !== 'ended')
+      || this.inFlight.has(ticketId) || !!agent && agent.status !== 'idle' || this.stopping.has(ticketId) || this.settling.has(ticketId)
+      || this.left.has(ticketId) || this.recoveries.has(ticketId)
+  }
+  /** Acquired synchronously against wake; only the holder can release, and only once. */
+  tryCleanup(ticketId: string): (() => void) | undefined {
+    if (this.isCleaning(ticketId) || this.cleanupBusy(ticketId)) return
+    this.cleaning.add(ticketId)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.cleaning.delete(ticketId)
+      if (!this.host.closing()) this.host.engine.wake(ticketId)
+    }
   }
   /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, branch, and assignment text). */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
@@ -346,29 +393,26 @@ export class DshExecutor implements Executor {
     await mkdir(directory, { recursive: true })
     await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
   }
-  /**
-   * When a legacy flat workspace (`<root>/<name>`) is missing because it was archived into `<root>/<YYYYMMDD>/<name>`,
-   * locates the unique matching dated directory, updates `ticket.execution` in Store, and returns the relocated path.
-   */
-  private async relocateArchivedDirectory(ticket: Ticket): Promise<string | undefined> {
+  /** Also used inside the synchronous wake transaction, before clearing the old end time. */
+  private archivedDirectory(directory: string): string | undefined {
+    const parent = dirname(directory)
+    if (/^\d{8}$/.test(basename(parent))) return
+    const matches = readdirSync(parent, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && /^\d{8}$/.test(entry.name))
+      .map(entry => join(parent, entry.name, basename(directory)))
+      .filter(path => statSync(path, { throwIfNoEntry: false })?.isDirectory())
+    return matches.length === 1 ? matches[0] : undefined
+  }
+  /** Rebind a legacy flat workspace to its unique dated location. */
+  private relocateArchivedDirectory(ticket: Ticket): string | undefined {
     const execution = ticket.execution
-    if (!execution?.directory) return undefined
-    const parent = dirname(execution.directory)
-    if (/^\d{8}$/.test(basename(parent))) return undefined
-    const entries = await readdir(parent, { withFileTypes: true }).catch(() => [])
-    const name = basename(execution.directory)
-    const matches: string[] = []
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !/^\d{8}$/.test(entry.name)) continue
-      const candidate = join(parent, entry.name, name)
-      const info = await stat(candidate).catch(() => undefined)
-      if (info?.isDirectory()) matches.push(candidate)
-    }
-    if (matches.length !== 1) return undefined
-    const relocated = matches[0]!
+    if (!execution?.directory) return
+    let relocated: string | undefined
+    try { relocated = this.archivedDirectory(execution.directory) } catch { return }
+    if (!relocated) return
     const stored = this.host.store.tickets.get(ticket.id)
     if (!stored?.execution || stored.execution.directory !== execution.directory) return undefined
-    this.host.store.tickets.save({ ...stored, execution: { ...stored.execution, directory: relocated, root: stored.execution.root ?? parent } })
+    this.host.store.tickets.save({ ...stored, execution: { ...stored.execution, directory: relocated, root: stored.execution.root ?? dirname(execution.directory) } })
     return relocated
   }
   /** Enqueues a `launch` effect for an accepted or resumed assignment; launches start in queue order as worker slots free up. */
@@ -590,7 +634,7 @@ export class DshExecutor implements Executor {
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed
     // and legacy flat workspaces archived under a `<YYYYMMDD>` subdirectory.
     if (!await stat(workspace).then(() => true, () => false)) {
-      const archived = await this.relocateArchivedDirectory(ticket)
+      const archived = this.relocateArchivedDirectory(ticket)
       if (!current()) return
       if (archived) {
         workspace = archived
@@ -717,7 +761,7 @@ export class DshExecutor implements Executor {
       const reason = recoveryReason(error)
       if (reason) {
         const recovery = this.schedule(ticket, assignment, agent, turn, step, reason)
-        if (recovery) { void this.background(this.resumeAfter(recovery)); return }
+        if (recovery) { void this.background(this.withWorker(ticket.id, () => this.resumeAfter(recovery))); return }
       }
       this.finish(previous, reason ? 'exhausted' : 'failed')
       void this.background(Promise.resolve().then(() => {
