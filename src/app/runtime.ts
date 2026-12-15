@@ -185,7 +185,7 @@ export class Runtime extends Service implements SourceHost {
         return id ? info(store.tickets.get(id)) : undefined
       })
       this.disposers.push(() => workflow.dispose())
-      const observed = (ticket: Ticket | undefined, kind: string, fields: Record<string, string | boolean> = {}) => {
+      const observed = (ticket: Ticket | undefined, kind: string, fields: Record<string, string | number | boolean> = {}) => {
         const target = info(ticket)
         if (target) store.afterCommit(() => workflow.record(target, kind, fields))
       }
@@ -199,6 +199,7 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+        recovery: (ticket, fields) => observed(ticket, 'worker.recovery', { ...fields }),
         release: ticket => this.releases.run(ticket),
         target: ticket => {
           const origin = store.triggers.get(ticket.origin.triggerId)

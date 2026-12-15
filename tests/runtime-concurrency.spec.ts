@@ -1,5 +1,6 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { latestAssignment, waitsForPerson, type Execution, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
@@ -192,8 +193,9 @@ it('records on the ticket that its worker Session could not be created again', a
 it('lets a worker go on after a passing provider failure, three times, before its ticket fails', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-  const fail = (error: unknown) => { h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: 1, step: 1, error } as never) }
-  const busy = Object.assign(new Error('Service Unavailable'), { status: 503 })
+  let turn = 0
+  const fail = (error: unknown) => { h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: ++turn, step: 1, error } as never) }
+  const busy = Object.assign(new Error('Service Unavailable: private detail'), { status: 503 })
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     fail(busy)
@@ -201,12 +203,15 @@ it('lets a worker go on after a passing provider failure, three times, before it
     expect(h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === one.sessionId).at(-1)!.text)
       .toContain('Your last turn failed for a passing reason')
     expect(latestAssignment(ticket())?.report).toBeUndefined()
+    // Each new turn gets a chance to run before it fails; duplicate events are not new attempts.
+    fail(busy); await vi.advanceTimersByTimeAsync(30_000)
+    fail(busy); await vi.advanceTimersByTimeAsync(60_000)
   } finally { vi.useRealTimers() }
-  fail(busy); fail(busy)
   expect(latestAssignment(ticket())?.report).toBeUndefined()
   // The fourth passing failure fails the ticket, as any other failure does at once.
   fail(busy)
   await vi.waitFor(() => expect(latestAssignment(ticket())?.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('Service Unavailable') }))
+  expect(latestAssignment(ticket())?.report?.summary).not.toContain('private detail')
 })
 describe('a worker that goes on after a passing failure', () => {
   const busy = () => Object.assign(new Error('Service Unavailable'), { status: 503 })
@@ -216,11 +221,16 @@ describe('a worker that goes on after a passing failure', () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const agent = h.agents.get(one.sessionId)!
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
-    const fail = () => { h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: busy() } as never) }
+    let turn = 0
+    const fail = () => { h.ctx.emit('agent/error', { agent, turn: ++turn, step: 1, error: busy() } as never) }
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    try { fail(); fail(); fail(); await vi.advanceTimersByTimeAsync(60_000) } finally { vi.useRealTimers() }
+    try {
+      for (const ms of [15_000, 30_000, 60_000]) { fail(); await vi.advanceTimersByTimeAsync(ms) }
+    } finally { vi.useRealTimers() }
     expect(told(one.sessionId)).toHaveLength(3)
     // Once the resumed turn ends normally, a later passing failure starts a new retry count rather than counting as the fourth in a row.
+    h.ctx.emit('session/event', h.ctx.agents.get(SessionId(one.sessionId))!.session, { type: 'assistant/message',
+      data: { turn: ++turn, step: 1, message: { source: { kind: 'model' } } } } as never)
     agent.status = 'idle'
     h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))

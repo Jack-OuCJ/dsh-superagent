@@ -186,6 +186,7 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
+    this.clearRetryRequest(ticket)
     this.endAssignment(ticket, latest, 'retried')
     this.requeueUntaken(ticket, latest)
     const assignment = this.newAssignment(ticket)
@@ -244,6 +245,11 @@ export class Tickets extends EnginePart {
     for (const id of tickets) this.emit('thread.unsubscribed', { threadKey: current.key, ticketId: id, by, ...(reason ? { reason } : {}) })
     return true
   }
+  private clearRetryRequest(ticket: Ticket): void {
+    if (!ticket.attention?.retryRequested) return
+    this.replies.withdrawAttention(ticket.attention.id)
+    delete ticket.attention
+  }
   /**
    * Add an Input once (idempotently) and ask the Executor to deliver it, or to launch again a pending Assignment whose launch
    * failed once no person is waited for: a Policy change alone does not launch it again.
@@ -251,6 +257,7 @@ export class Tickets extends EnginePart {
   addInput(ticket: Ticket, input: TicketInput): void {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
     ticket.inputs.push(input); ticket.updatedAt = this.now()
+    if (input.kind === 'trigger' && input.human && !input.context && !waitsForPerson(ticket)) this.clearRetryRequest(ticket)
     // Hold back automated inputs while the worker is waiting on a person.
     const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket)
     if (!held) ticket.undelivered.push(input.id)
