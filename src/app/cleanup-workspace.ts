@@ -9,11 +9,11 @@ import type { Store } from './store.ts'
 interface Pull { repository: string; number: number; mergedHead?: string }
 export interface WorkspaceRequest {
   ticket: string; root: string; directory: string; branch: string; action: 'cache' | 'remove'
-  preview: boolean; prs: Pull[]; removed: string[]; fingerprint?: string; workspaceRemoved?: boolean
+  preview: boolean; prs: Pull[]; removed: string[]; fingerprint?: string; workspaceRemoved?: boolean; recovery?: string
 }
 const size = z.number().int().nonnegative()
 const reply = z.object({ ok: z.boolean(), reason: z.string().optional(), bytes: size, totalBytes: size,
-  missing: z.boolean().optional(), intact: z.boolean().optional(), fingerprint: z.string().min(1).optional(), targets: z.array(z.string()),
+  recovery: z.string().min(1).optional(), recovered: z.boolean().optional(), missing: z.boolean().optional(), intact: z.boolean().optional(), fingerprint: z.string().min(1).optional(), targets: z.array(z.string()),
   removed: z.array(z.string()).optional(), done: z.boolean().optional() })
 
 /** The helper checks Git and the filesystem before requesting permission for exactly one mutation. */

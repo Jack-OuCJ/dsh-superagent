@@ -31,7 +31,7 @@ function githubKeys(repository?: string) {
 export const KV = {
   /** Prevent a launch after a worktree removal starts, including across a crash. */
   cleanup: { removed: family<string>('cleanup:removed:'), trees: family<string[], [string, string]>('cleanup:trees:'),
-    cleared: family<string>('cleanup:cleared:'), archived: family<string>('cleanup:archived:') },
+    recovery: family<string, [string, string]>('cleanup:recovery:'), cleared: family<string>('cleanup:cleared:'), archived: family<string>('cleanup:archived:') },
   /** Release requests commit with receipt of a Trigger, before the associated review can close. */
   release: { inbox: family<{ ticketId: string; triggerId: string }>('release-input:'),
     proof: family<string, [ticket: string, trigger: string]>('release-checked:') },

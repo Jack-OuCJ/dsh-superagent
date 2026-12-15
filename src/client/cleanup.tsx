@@ -1,3 +1,4 @@
+import { cleanupSettings } from '../cleanup-settings.ts'
 import { useState } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import type { CleanupSettings, Row } from '../app/cleanup.ts'
@@ -55,11 +56,8 @@ function CleanupForm({ saved, history, reload }: { saved: CleanupSettings; histo
   const { t, call, notify } = usePanel()
   const [settings, setSettings] = useState(saved)
   const changed = saved.enabled !== settings.enabled || hours.some(key => saved[key] !== settings[key])
-  const { cacheHours, completedHours, stoppedHours, archiveHours, intervalHours } = settings
-  const invalid = hours.some(key => !Number.isSafeInteger(settings[key]) || settings[key] < 1) || intervalHours > 596
-    ? t('cleanupHoursError')
-    : cacheHours > Math.min(completedHours, stoppedHours) || archiveHours < Math.max(completedHours, stoppedHours)
-      ? t('cleanupOrderError') : undefined
+  const { error } = cleanupSettings(settings)
+  const invalid = error && t(error)
   const [preview, setPreview] = useState<{ intent: Intent; token: string; rows: Row[] }>()
   const [results, setResults] = useState<Row[]>()
   const [expanded, setExpanded] = useState(false)

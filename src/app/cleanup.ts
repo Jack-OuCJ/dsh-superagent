@@ -5,9 +5,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import type { Ticket } from '../core/model.ts'
 
-const hour = 3_600_000
+import { cleanupSettings, hour, type CleanupSettings } from '../cleanup-settings.ts'
 const defaults = { enabled: false, cacheHours: 24, completedHours: 72, stoppedHours: 168, archiveHours: 168, intervalHours: 6 }
-export type CleanupSettings = typeof defaults
+export type { CleanupSettings }
 export interface Row {
   ticket: string; endedAt?: string; status: string; directory: string
   action: 'skip' | 'cache' | 'remove' | 'archive' | 'remove+archive'
@@ -34,16 +34,10 @@ function endTime(ticket: Ticket) {
   return at && z.iso.datetime({ offset: true }).safeParse(at).success ? Date.parse(at) : Infinity
 }
 
-const hours = z.int().positive()
-const schema = z.strictObject({ enabled: z.boolean(), cacheHours: hours, completedHours: hours, stoppedHours: hours,
-  archiveHours: hours, intervalHours: hours.max(Math.floor(0x7fffffff / hour)) })
 function validate(input: unknown) {
-  const result = schema.safeParse(input)
-  if (!result.success) throw new Error('清理周期应为正整数小时，扫描间隔最多 596 小时')
-  const { cacheHours, completedHours, stoppedHours, archiveHours } = result.data
-  if (cacheHours > Math.min(completedHours, stoppedHours) || archiveHours < Math.max(completedHours, stoppedHours)) {
-    throw new Error('清缓存不能晚于删除工作区，归档不能早于删除工作区')
-  }
+  const result = cleanupSettings(input)
+  if (result.error) throw new Error(result.error === 'cleanupHoursError'
+    ? '清理周期应为正整数小时，扫描间隔最多 596 小时' : '清缓存不能晚于删除工作区，归档不能早于删除工作区')
   return result.data
 }
 

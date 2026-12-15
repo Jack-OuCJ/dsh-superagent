@@ -10,8 +10,9 @@ import { vi } from 'vitest'
 import type { DshExecutor } from '../src/executor/dsh.ts'
 import { Store } from '../src/app/store.ts'
 import { Cleanup } from '../src/app/cleanup.ts'
+import { KV } from '../src/kv.ts'
 import { CleanupWorker } from '../src/app/cleanup-worker.ts'
-import { mkdtemp, writeFile, readFile } from 'node:fs/promises'
+import { mkdtemp, writeFile, readFile, rename, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { checkedPulls, invokeWorkspace } from '../src/app/cleanup-workspace.ts'
@@ -59,7 +60,7 @@ print(json.dumps(dict(ok=False,reason='protected',bytes=0,totalBytes=0,targets=[
 })
 
 // The paired Home Repo fixture creates two temporary offline repositories and their registered worktrees.
-it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'legacy'] as const)(
+it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'legacy', 'interrupted', 'changed'] as const)(
   'scans two registered worktrees and archives only after confirmed removal: %s', async scenario => {
   const fixture = resolve(process.env.SUPERAGENT_TEST_HOME_REPO!, 'scripts/fixture-workspace.py')
   const { ticket: id, branch, root, directory } = JSON.parse(execFileSync('python3', [fixture], { encoding: 'utf8' }))
@@ -87,7 +88,8 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
         if (!online) throw new Error('offline')
         archived.push(value)
       } },
-    agents: new Map(), jobs: { list: () => busy ? [{ owner: session, status: 'running' }] : [] }, subagents: {},
+    agents: new Map(), jobs: { list: () => busy ? [{ owner: 'child', status: 'running' }] : [] },
+    subagents: { listDescendants: async () => [{ id: 'child', kind: 'child', activity: 'inactive' }] },
     sessionPersistence: { stat: async (value: string) => value === session ? { header } : undefined,
       open: async () => ({ header, read: async (offset: number) => ({ events: offset ? [] : [{ type: 'turn/end' }] }), [Symbol.asyncDispose]() {} }) },
   }
@@ -114,7 +116,29 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
     expect(await run()).toMatchObject({ action: 'cache', result: 'done' })
     expect(existsSync(cache)).toBe(false)
     hours = 72
-    if (scenario === 'legacy') {
+    if (scenario === 'interrupted' || scenario === 'changed') {
+      // A disposable helper simulates the two windows around the final filesystem operation.
+      const helper = join(base, 'scripts', 'cleanup-workspace.py'), original = helper + '.original'
+      const source = await readFile(helper, 'utf8')
+      await rename(helper, original)
+      const modified = scenario === 'interrupted'
+        ? source.replace('    ws.rmdir()', '    ws.rmdir()\n    os._exit(71)')
+        : source.replace('        guard.verify()\n    except (OSError, Protected, RuntimeError)',
+          "        (ws / 'evidence.csv').touch()\n        guard.verify()\n    except (OSError, Protected, RuntimeError)")
+      expect(modified).not.toEqual(source)
+      await writeFile(helper, modified)
+      expect((await run())?.result).toBe('failed')
+      await unlink(helper); await rename(original, helper)
+      if (scenario === 'changed') {
+        expect(existsSync(join(directory, 'evidence.csv'))).toBe(true)
+        expect(store.get(KV.cleanup.removed(id))).toBeUndefined()
+        return
+      }
+      expect(existsSync(directory)).toBe(false)
+      await cleanup.stop()
+      cleanup = create()
+      expect(await run()).toMatchObject({ action: 'remove', result: 'done', bytes: 0 })
+    } else if (scenario === 'legacy') {
       expect(realpathSync(directory)).toBe(join(temp, 'home', 'work/20261215/task-ab12ab12ab12'))
       for (const repo of ['one', 'two']) execFileSync('git', ['-C', join(temp, repo), 'worktree', 'remove', join(directory, repo)])
       rmSync(directory, { recursive: true })

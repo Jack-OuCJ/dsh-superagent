@@ -97,6 +97,15 @@ export class CleanupWorker {
       offset += events.length
     }
   }
+  private async treeIdle(id: SessionId) {
+    const trees = this.ctx.get('subagents') as { listDescendants(root: SessionId): Promise<{
+      kind: string; id: SessionId; activity?: string
+    }[]> }
+    for (const child of await trees.listDescendants(id)) {
+      if (child.kind !== 'child' || child.activity !== 'inactive' || !this.idle(child.id)) return false
+    }
+    return this.quiet(id)
+  }
   private async worker(ticket: Ticket, id: SessionId) {
     const record = await this.ctx.sessionPersistence.stat(id)
     const header = record?.header
@@ -107,8 +116,8 @@ export class CleanupWorker {
     if (workspaces.length !== 1 || workspace?.path !== header.cwd || !workspace?.sessionIds.includes(id)
       || workspace.sessionIds.some(other => other !== id)) return false
     const delegate = delegationSessionId(id) as SessionId
-    if ((this.ctx.agents.get(delegate) || await this.ctx.sessionPersistence.stat(delegate)) && !await this.quiet(delegate)) return false
-    return this.quiet(id)
+    if ((this.ctx.agents.get(delegate) || await this.ctx.sessionPersistence.stat(delegate)) && !await this.treeIdle(delegate)) return false
+    return this.treeIdle(id)
   }
   async process(request: CleanupRequest): Promise<Row> {
     const { ticket, row, preview } = request
@@ -143,7 +152,12 @@ export class CleanupWorker {
     const action = row.action === 'cache' ? 'cache' : 'remove'
     const unchanged = () => this.current(ticket) && this.idle(id) && this.idle(delegationSessionId(id) as SessionId)
     const allowed = () => request.allowed() && unchanged()
-    const cleared = KV.cleanup.cleared(ticket.id)
+    const cleared = KV.cleanup.cleared(ticket.id), recovery = KV.cleanup.recovery(ticket.id, ended)
+    const complete = (names: string[]) => this.store.atomic(() => {
+      this.store.set(cleared, ended)
+      this.store.set(trees, [...new Set(names)])
+      this.store.delete(recovery)
+    })
     let first = true, workspaceRemoved = row.action === 'archive' || this.store.get(cleared) === ended
     let remaining: Set<string> | undefined
     for (;;) {
@@ -151,16 +165,25 @@ export class CleanupWorker {
       const prs = await checkedPulls(ticket, this.store, this.commands).catch(() => undefined)
       if (!prs) return skip('关联 PR 未关闭或远端无法核实')
       const input: WorkspaceRequest = { ticket: ticket.id, directory, root: root!, branch: branch!, action, preview: true,
-        prs, removed: this.store.get(trees) ?? [], workspaceRemoved }
+        prs, removed: this.store.get(trees) ?? [], workspaceRemoved, recovery: this.store.get(recovery) }
       const plan = await invokeWorkspace(this.script, input, () => false)
       if (!plan.ok || !plan.fingerprint) return { ...skip(plan.reason ?? '无法确认工作区归属'), totalBytes: plan.totalBytes }
       if (!unchanged()) return skip('工单或会话状态已变化')
-      const next = plan.missing ? 'archive' : action === 'cache' ? 'cache' : row.action
-      if (plan.missing && !wantsArchive) return skip('目录不存在，尚未满足归档条件')
+      const next = plan.missing && wantsArchive ? 'archive' : action === 'cache' ? 'cache' : row.action
+      if (plan.missing && !wantsArchive && !plan.recovered) return skip('目录不存在，尚未满足归档条件')
       if (!plan.missing && workspaceRemoved) return skip('已清理路径重新出现')
       if (first && expected && (next !== expected.action || plan.fingerprint !== expected.fingerprint)) return skip('清理范围已变化，请重新预览')
       const proposed = { ...row, action: next, bytes: plan.bytes, totalBytes: plan.totalBytes, fingerprint: plan.fingerprint } satisfies Row
       if (plan.missing) {
+        if (plan.recovered && input.recovery) {
+          if (preview) return proposed
+          if (!allowed()) return skip('清理已取消')
+          complete([...input.removed, ...plan.removed ?? []])
+          const step = { action: 'remove', target: directory, result: 'done', bytes: 0 } as const
+          if (!wantsArchive) return { ...row, ...step }
+          audit(step)
+          workspaceRemoved = true
+        }
         if (!workspaceRemoved && this.store.get(removed) === ended) return skip('清理曾中断，缺少完整移除记录')
         if (registry.archivedSessionIds.includes(id) || this.store.get(archived) === ended) {
           if (!preview && allowed()) this.store.set(archived, ended)
@@ -178,17 +201,26 @@ export class CleanupWorker {
       let started = false
       const step = await invokeWorkspace(this.script, { ...input, preview: false, fingerprint: plan.fingerprint }, () => {
         if (!allowed()) return false
-        if (action === 'remove') this.store.set(removed, ended)
+        if (action === 'remove') {
+          if (target === directory && !plan.recovery) return false
+          this.store.atomic(() => {
+            this.store.set(removed, ended)
+            if (target === directory) this.store.set(recovery, plan.recovery!)
+          })
+        }
         started = true
         return true
       }).catch(() => undefined)
       if (!step?.ok || !started) {
-        if (started && step?.intact && action === 'remove' && !input.removed.length) this.store.delete(removed)
+        if (started && step?.intact && action === 'remove' && !input.removed.length) this.store.atomic(() => {
+          this.store.delete(removed)
+          this.store.delete(recovery)
+        })
         const reason = step?.reason ?? '清理未完成，保留剩余文件'
         return { ...row, action, result: 'failed', target, reason, bytes: 0 }
       }
-      if (step.removed?.length) this.store.set(trees, [...new Set([...input.removed, ...step.removed])])
-      if (step.done && action === 'remove') this.store.set(cleared, ended)
+      if (step.done && action === 'remove') complete([...input.removed, ...step.removed ?? []])
+      else if (step.removed?.length) this.store.set(trees, [...new Set([...input.removed, ...step.removed])])
       if (!step.done || action === 'remove' && wantsArchive) audit({ action, target, result: 'done', bytes: step.bytes })
       if (step.done && (action === 'cache' || !wantsArchive)) return { ...row, action, result: 'done', target, bytes: step.bytes }
       workspaceRemoved = !!step.done
