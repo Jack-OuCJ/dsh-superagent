@@ -248,7 +248,9 @@ export class Tickets extends EnginePart {
   private clearRetryRequest(ticket: Ticket): void {
     if (!ticket.attention?.retryRequested) return
     this.replies.withdrawAttention(ticket.attention.id)
-    delete ticket.attention
+    if (ticket.deferredAttention) ticket.attention = ticket.deferredAttention
+    else delete ticket.attention
+    delete ticket.deferredAttention
   }
   /**
    * Add an Input once (idempotently) and ask the Executor to deliver it, or to launch again a pending Assignment whose launch
@@ -377,7 +379,7 @@ export class Tickets extends EnginePart {
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
     // An end dated earlier, such as a PR's merge, does not move the ticket's last change back.
     ticket.ended = { at, by, outcome, ...why }; ticket.undelivered = []; ticket.updatedAt = this.now()
-    delete ticket.attention; delete ticket.delivery
+    delete ticket.attention; delete ticket.deferredAttention; delete ticket.delivery
     // The Assignments the end stops end with it; the ticket's end says why.
     for (const assignment of stopping) { assignment.state = 'ended'; assignment.endedAt = at }
     this.repo.tickets.save(ticket)

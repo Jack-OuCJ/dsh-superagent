@@ -137,6 +137,22 @@ it.each(['handoff', 'stop', 'another input'] as const)('does not wake a worker a
   if (change === 'handoff') expect(current().attention?.question).toBe('OK?')
 })
 
+it.each(['blocked', 'delivery failure'])('hands off idle background work after %s during backoff', async change => {
+  const { agent, current, fail } = await worker()
+  const child = h.subagents.spawn(agent.id)
+  const job = h.jobs.run(agent.id, 'preview')
+  fail(1)
+  await vi.advanceTimersByTimeAsync(100)
+  if (change === 'blocked') h.runtime.engine.report(current().id, { state: 'blocked', summary: 'Need approval' })
+  else h.controller.resolveAgent.mockRejectedValueOnce(new Error('Session unavailable'))
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(latestAssignment(current())?.report?.state).toBe(change === 'blocked' ? 'blocked' : 'failed')
+  expect(h.subagents.live(child)).toBe(false)
+  expect(h.jobs.service.kill).not.toHaveBeenCalled()
+  expect(h.jobs.service.wait).toHaveBeenCalledWith(job, expect.any(Number), agent.id, expect.anything())
+  h.jobs.end(job)
+})
+
 it('drops a wake when queued input starts another turn without an idle transition', async () => {
   const { fail, event, deliveries } = await worker()
   fail(1)
@@ -161,6 +177,39 @@ it('starts a fresh budget and a distinct wake after a model response, not after 
   await vi.advanceTimersByTimeAsync(15_000)
   expect(deliveries()).toHaveLength(4)
   expect(deliveries()[3]!.id).not.toEqual(deliveries()[1]!.id)
+})
+
+it('recovers the first step of a manually retried assignment with an older open question', async () => {
+  const { current, request } = await worker()
+  vi.useRealTimers()
+  h.runtime.engine.report(current().id, { state: 'blocked', summary: 'Need approval', question: 'OK?' })
+  h.runtime.engine.retryTicket(current().id)
+  await h.runtime.idle()
+  expect(current().attention?.question).toBe('OK?')
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const decision = request()
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(await decision).toEqual({ kind: 'retry' })
+})
+
+it('asks for a retry after new input, then restores the earlier question and its route', async () => {
+  const { current, fail } = await worker()
+  vi.useRealTimers()
+  const id = current().id
+  const previous = h.runtime.engine.report(id, { state: 'blocked', summary: 'Decision', question: 'OK?', askedBy: current().origin.triggerId }).attention
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 1000 })
+  h.runtime.receive(feishu('2', 'new input', { root_id: 'om_1', mentions: [] }))
+  await h.runtime.idle()
+  vi.useRealTimers()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: Date.now() + 2000 })
+  for (const [turn, delay] of [15_000, 30_000, 60_000, 0].entries()) {
+    fail(turn + 1)
+    await vi.advanceTimersByTimeAsync(delay)
+  }
+  vi.useRealTimers()
+  await h.runtime.idle()
+  expect(h.relays(h.runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_attention', ticket: { attention: { question: expect.stringMatching(/连接.*重试/) } } })
+  expect(h.runtime.engine.retryTicket(id).attention).toEqual(previous)
 })
 
 it('does not replace an attention question that arrived before exhaustion was reported', async () => {

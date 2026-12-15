@@ -67,7 +67,9 @@ function failureStatus(error: unknown): number | undefined {
   const status = outer?.failure?.status ?? outer?.status
   return typeof status === 'number' ? status : undefined
 }
-function recoveryReason(error: unknown): string | undefined {
+const RETRYABLE_CLOSE_CODES = ['1001', '1006', '1011', '1012', '1013', '1014'] as const
+type RecoveryReason = 'transient' | `websocket_${typeof RETRYABLE_CLOSE_CODES[number]}`
+function recoveryReason(error: unknown): RecoveryReason | undefined {
   const outer = error as ProviderError | undefined
   const status = failureStatus(error)
   const code = outer?.failure?.code ?? outer?.code ?? ''
@@ -76,7 +78,10 @@ function recoveryReason(error: unknown): string | undefined {
   const message = outer?.message ?? String(error)
   const close = /\bWebSocket closed (\d+)\b/i.exec(message)?.[1]
   // A close reason is arbitrary text; never let it override a normal, policy or protocol close.
-  if (close) return /^(1001|1006|101[1234])$/.test(close) ? `websocket_${close}` : undefined
+  if (close) {
+    const allowed = RETRYABLE_CLOSE_CODES.find(code => code === close)
+    return allowed && `websocket_${allowed}`
+  }
   if (typeof status === 'number' || PASSING.test(`${outer?.name ?? ''} ${message} ${code}`)) return 'transient'
 }
 /** Whether the provider or connection failure can be retried. */
@@ -89,7 +94,7 @@ interface Recovery {
   agent: Agent
   turn: number
   step: number
-  reason: string
+  reason: RecoveryReason
   ordinal: number
   plannedMs: number
   pending: boolean
@@ -123,7 +128,7 @@ export interface ExecutorHost {
   /** Revalidate a ticket's origin before execution; an added repository also needs a matching checkout, if prepared. */
   target?(ticket: Ticket): GithubRepositoryNames | undefined
   release?(ticket: Ticket): Promise<void>
-  recovery?(ticket: Ticket, fields: { status: RecoveryStatus; reason: string; ordinal: number; plannedMs?: number }): void
+  recovery?(ticket: Ticket, fields: { status: RecoveryStatus; reason: RecoveryReason; ordinal: number; plannedMs?: number }): void
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'> & Partial<Pick<Sessions, 'delegation'>>
   closing(): boolean
@@ -718,7 +723,7 @@ export class DshExecutor implements Executor {
       void this.background(Promise.resolve().then(() => {
         if (!this.authorized(agent, assignment.id)) return
         if (!reason) return this.failed(ticket.id, String(error))
-        const question = this.ticketOf(agent)?.attention ? undefined : '请检查模型服务和网络连接，恢复后重试此工单。'
+        const question = '请检查模型服务和网络连接，恢复后重试此工单。'
         const status = failureStatus(error)
         const detail = status ? `HTTP ${status} ${STATUS_CODES[status] ?? ''}` : reason
         this.failed(ticket.id, `Worker recovery exhausted after ${TRANSIENT_TRIES} attempts: ${detail}`, question)
@@ -766,7 +771,7 @@ export class DshExecutor implements Executor {
     this.transient.set(key, tries + 1)
     return true
   }
-  private schedule(ticket: Ticket, assignment: Assignment, agent: Agent, turn: number, step: number, reason: string): Recovery | undefined {
+  private schedule(ticket: Ticket, assignment: Assignment, agent: Agent, turn: number, step: number, reason: RecoveryReason): Recovery | undefined {
     const previous = this.recoveries.get(ticket.id)
     const ordinal = (previous?.ordinal ?? 0) + 1
     if (previous?.pending || ordinal > TRANSIENT_TRIES) return
@@ -785,7 +790,8 @@ export class DshExecutor implements Executor {
   private handedOff(ticket: Ticket): boolean {
     const assignment = runningAssignment(ticket), report = assignment?.report
     const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at
-    return ((report?.state === 'ready' || !!ticket.attention) && !since) || waitsForPerson(ticket)
+    // A manual retry may keep a question from an earlier assignment.
+    return (!!report && (report.state === 'ready' || !!ticket.attention) && !since) || waitsForPerson(ticket)
   }
   private authorized(agent: Agent, assignmentId: string): boolean {
     if (this.host.closing() || this.host.context.agents.get(agent.id) !== agent) return false
@@ -800,6 +806,15 @@ export class DshExecutor implements Executor {
   /** A failed turn can only be resumed with a new message; never replay the assignment or its inputs. */
   private async resumeAfter(recovery: Recovery): Promise<void> {
     const { ticket, assignmentId, ordinal, agent, stop } = recovery
+    // Idle skipped handoff while the wake was pending. A rejected wake has no new turn to emit idle.
+    const settle = (status: 'cancelled' | 'failed') => {
+      if (this.recoveries.get(ticket.id) !== recovery) return
+      this.finish(recovery, status)
+      if (this.host.closing() || agent.status !== 'idle' || this.host.context.agents.get(agent.id) !== agent) return
+      const stored = this.ticketOf(agent)
+      const assignment = stored && runningAssignment(stored)
+      if (stored && assignment?.id === assignmentId && this.handedOff(stored)) return this.workerIdle(stored, assignment, agent)
+    }
     const text = 'Your last turn failed for a passing reason. Check the Session, workspace and external state before continuing where you stopped. Do not repeat completed actions.'
     await delay(recovery.plannedMs, stop.signal)
     while (this.current(recovery)) {
@@ -816,14 +831,14 @@ export class DshExecutor implements Executor {
           recovery.pending = false
         })
       } catch (error) {
-        if (!this.current(recovery)) return this.finish(recovery, 'cancelled')
+        if (!this.current(recovery)) return settle('cancelled')
         if (error instanceof Later) continue
-        this.finish(recovery, 'failed')
         this.failed(ticket.id, String(error))
+        return settle('failed')
       } finally { if (waking) this.slots.free(ticket.id) }
       return
     }
-    this.finish(recovery, 'cancelled')
+    return settle('cancelled')
   }
   /**
    * A worker that handed off to a person frees its slot: its subagents stop, and its shell jobs, such as a server for the

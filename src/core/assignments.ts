@@ -116,8 +116,11 @@ export class Assignments extends EnginePart {
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question,
       ...report.retryRequested ? { retryRequested: true as const } : {}, ...report.askedBy ? { triggerId: report.askedBy } : {} })
-    const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
+    const replace = report.question !== previous?.question || !!report.retryRequested !== !!previous?.retryRequested
+    const asked = report.question && replace ? ask(report.question) : previous
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
+    if (!attention?.retryRequested) delete ticket.deferredAttention
+    else if (previous && !previous.retryRequested) ticket.deferredAttention = previous
     if (attention) ticket.attention = attention
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
