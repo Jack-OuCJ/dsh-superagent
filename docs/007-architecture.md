@@ -318,6 +318,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/memory.ts` | `MemoryRepositories`: the Store's repositories in memory, in the Store's order and with its nested rollback, for domain tests |
 | `src/core/index.ts` | The core's exports |
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
+| `src/cleanup-settings.ts` | Retention and scan interval validation shared by the panel and Runtime |
+| `src/app/cleanup.ts` | Schedules scans, binds one-use confirmations to previews and records each cleanup step by Ticket and end time |
+| `src/app/cleanup-worker.ts`, `cleanup-workspace.ts` | Check Worker ownership, activity and pull requests before authorizing one workspace operation at a time |
+| `src/app/cleanup-history.ts` | Reads archived Worker conversations without starting an Agent or recreating a workspace |
+| `src/client/cleanup.tsx` | Cleanup settings, previews, confirmations, audit history and the archived Worker reader |
 | `src/app/releases.ts`, `release-ledger.ts` | Verified review replies, reconciliation against the merged commit, local grants and deployment execution receipts |
 | `src/app/workflow-events.ts`, `workflow-events-model.ts`, `workflow-events-tools.ts` | Ticket-scoped Debug events for model attempts, tools, jobs and worker lifecycles |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
@@ -448,6 +453,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/host-reads.spec.ts` | Authorization before host reads, fallback to legacy APIs only when current APIs are absent, and raw event offsets in filtered transcripts |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
+| `tests/cleanup.spec.ts`, `cleanup-worker.spec.ts`, `cleanup-wake.spec.ts` | Scan timing, confirmation scope, worktree removal, recovery, archive and follow-up delivery |
+| `tests/panel-cleanup.spec.tsx` | Preview and confirmation controls, retention validation and read-only access to archived Workers |
 | `tests/master-rebind.spec.ts` | Changes the main Session without disturbing Feishu, active Tickets, or queued deliveries |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |

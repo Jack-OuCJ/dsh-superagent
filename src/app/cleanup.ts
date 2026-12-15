@@ -43,6 +43,7 @@ function validate(input: unknown) {
 
 type Scope = Map<string, { identity: string; expected: Row }>
 
+/** Serializes scheduled and confirmed scans and keeps their audit history separate from Ticket state. */
 export class Cleanup {
   private db?: DatabaseSync
   private settings = defaults
