@@ -186,6 +186,7 @@ it('recovers the first step of a manually retried assignment with an older open 
   h.runtime.engine.retryTicket(current().id)
   await h.runtime.idle()
   expect(current().attention?.question).toBe('OK?')
+  h.runtime.engine.report(current().id, { state: 'progress', summary: 'Continuing' })
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const decision = request()
   await vi.advanceTimersByTimeAsync(15_000)
@@ -202,6 +203,7 @@ it('asks for a retry after new input, then restores the earlier question and its
   await h.runtime.idle()
   vi.useRealTimers()
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: Date.now() + 2000 })
+  h.runtime.engine.report(id, { state: 'progress', summary: 'Received new input' })
   for (const [turn, delay] of [15_000, 30_000, 60_000, 0].entries()) {
     fail(turn + 1)
     await vi.advanceTimersByTimeAsync(delay)

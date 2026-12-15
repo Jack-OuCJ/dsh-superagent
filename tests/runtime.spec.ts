@@ -766,6 +766,26 @@ it('retires a retry request when a person retries or sends a new input', async (
   expect(runtime.store.tickets.get(ticket.id)!.attention).toBeUndefined()
 })
 
+it.each([false, true])('delivers an earlier question once across recovery exhaustion (pending=%s)', async pending => {
+  const { ticket, trigger } = await acceptedTicket()
+  const sent: string[] = []
+  vi.spyOn(runtime.sources, 'send').mockImplementation(async message => { sent.push(message.id); return 'sent' })
+  if (pending) await runtime.settings.pause(true, 'panel')
+  const question = 'Which build?'
+  const reply = { purpose: 'attention' as const, question, ticketId: ticket.id, text: question }
+  runtime.engine.report(ticket.id, { state: 'progress', summary: 'Decision', question, askedBy: trigger.id })
+  const { id } = runtime.engine.reply(reply)
+  await runtime.sendReplies()
+  runtime.engine.report(ticket.id, { state: 'failed', summary: 'Offline', question: 'Retry?', retryRequested: true })
+  runtime.engine.retryTicket(ticket.id)
+  expect(runtime.store.receipts.get(id)).toMatchObject({ status: pending ? 'pending' : 'sent', channel: trigger.channel, text: question })
+  if (pending) await runtime.settings.pause(false, 'panel')
+  await runtime.sendReplies()
+  expect(runtime.engine.reply(reply).status).toBe('sent')
+  await runtime.sendReplies()
+  expect(sent.filter(item => item === id)).toHaveLength(1)
+})
+
 it('keeps an unrelated open question when a person retries', async () => {
   const { ticket } = await acceptedTicket()
   runtime.engine.report(ticket.id, { state: 'blocked', summary: 'Need a decision', question: 'Desktop too?' })

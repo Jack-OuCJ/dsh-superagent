@@ -790,8 +790,7 @@ export class DshExecutor implements Executor {
   private handedOff(ticket: Ticket): boolean {
     const assignment = runningAssignment(ticket), report = assignment?.report
     const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at
-    // A manual retry may keep a question from an earlier assignment.
-    return (!!report && (report.state === 'ready' || !!ticket.attention) && !since) || waitsForPerson(ticket)
+    return (report?.state === 'ready' && !since) || !!assignment?.questionHandoff || waitsForPerson(ticket)
   }
   private authorized(agent: Agent, assignmentId: string): boolean {
     if (this.host.closing() || this.host.context.agents.get(agent.id) !== agent) return false
