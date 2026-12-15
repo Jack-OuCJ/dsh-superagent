@@ -175,7 +175,11 @@ Sources poll subscribed Threads while a live Ticket subscribes, and for two week
 
 When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input.
 
-A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again.
+A launch retries a transient provider or network failure up to three times with increasing delays. It never retries a failed prepare command.
+
+For a Worker, the host gets the first chance to handle a failed model request. If it leaves a temporary WebSocket closure (1001, 1006, 1011–1014) unclassified, the Executor retries the request in the same step, keeping completed tool results. If the turn has already failed with a transient error, the Executor asks the same Session to check progress and continue instead of sending the Assignment again.
+
+Both paths share three recovery attempts after 15, 30 and 60 seconds. A successful model response resets the budget. Exhaustion records a failed Report and requests human attention through the main Session. With Debug enabled, `worker.recovery` records the reason category, scheduled delay and outcome without the provider's error text.
 
 Once failed, CI and bot messages are recorded on it, but they are not delivered and do not wake the Session.
 
@@ -183,12 +187,12 @@ Its tools stay available, so a person can continue in the Session directly.
 
 A launch that failed is not tried again on its own.
 
-A person's message, a later Report that is neither `blocked` nor `failed`, or a retry ends the hold.
+A person's message, a later Report that is neither `blocked` nor `failed`, or a retry ends the hold. Retrying or sending a new human Input clears the Executor's request to retry, not unrelated questions.
 
 It is worked out from the stored Reports and Inputs, so a restart keeps it.
 ### Retry
 
-Available while an open Ticket is in `person / delivery`, `person / blocked` or `person / failed`: a new Assignment, which starts its worker again and takes the Inputs that wait, is the remedy for each.
+Retry is available on an open Ticket with a delivery failure or a `blocked` or `failed` Report still waiting for a person, including when the Ticket shows a question after recovery attempts ran out. A new Assignment starts its Worker again and takes the Inputs that wait.
 
 Once a person's message reached a blocked or failed Ticket, the Executor has the message, so the Ticket shows as working, or as queued when a failed launch starts again, and offers no retry, unless delivering that message failed.
 

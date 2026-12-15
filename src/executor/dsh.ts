@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, readdir, rmdir, stat } from 'node:fs/promises'
+import { STATUS_CODES } from 'node:http'
 import { basename, dirname, join } from 'node:path'
 import { executionBranch, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
@@ -15,7 +16,7 @@ import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { BranchSchema, WorktreeNameSchema } from '../app/assessment.ts'
-import { resultRelay } from '../app/notices.ts'
+import { reportRelay, resultRelay } from '../app/notices.ts'
 import { matchesGithubRepository, type GithubRepositoryNames } from '../sources/github-trigger.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
@@ -43,17 +44,61 @@ const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ?
  * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
  */
 class PrepareFailed extends Error {}
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise(resolve => {
+    const timer = setTimeout(done, ms)
+    timer.unref?.()
+    function done() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
   'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b'].join('|'), 'i')
-/**
- * True when an error represents a transient network or model-provider failure: an HTTP 408, 429, or 5xx status, or a
- * connection that was refused, reset, timed out, or could not resolve its host.
- */
-export function transient(error: unknown): boolean {
-  const status = (error as { status?: unknown } | undefined)?.status
-  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
-  const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
-  return PASSING.test(text)
+/** The adapter's failure facts survive on LlmError.failure when a request closes its turn. */
+type ProviderError = { name?: string; code?: string; status?: number; message?: string; failure?: { status?: number; code?: string } }
+function failureStatus(error: unknown): number | undefined {
+  const outer = error as ProviderError | undefined
+  const status = outer?.failure?.status ?? outer?.status
+  return typeof status === 'number' ? status : undefined
+}
+const RETRYABLE_CLOSE_CODES = ['1001', '1006', '1011', '1012', '1013', '1014'] as const
+type RecoveryReason = 'transient' | `websocket_${typeof RETRYABLE_CLOSE_CODES[number]}`
+function recoveryReason(error: unknown): RecoveryReason | undefined {
+  const outer = error as ProviderError | undefined
+  const status = failureStatus(error)
+  const code = outer?.failure?.code ?? outer?.code ?? ''
+  if (outer?.name === 'AbortError' || /AUTH|CREDENTIAL|ABORT|CANCEL|QUOTA|FORBIDDEN|PERMISSION/i.test(code)) return
+  if (typeof status === 'number' && status !== 408 && status !== 429 && (status < 500 || status >= 600)) return
+  const message = outer?.message ?? String(error)
+  const close = /\bWebSocket closed (\d+)\b/i.exec(message)?.[1]
+  // A close reason is arbitrary text; never let it override a normal, policy or protocol close.
+  if (close) {
+    const allowed = RETRYABLE_CLOSE_CODES.find(code => code === close)
+    return allowed && `websocket_${allowed}`
+  }
+  if (typeof status === 'number' || PASSING.test(`${outer?.name ?? ''} ${message} ${code}`)) return 'transient'
+}
+/** Whether the provider or connection failure can be retried. */
+export function transient(error: unknown): boolean { return recoveryReason(error) !== undefined }
+
+type RecoveryStatus = 'scheduled' | 'recovered' | 'exhausted' | 'cancelled' | 'failed'
+interface Recovery {
+  ticket: Ticket
+  assignmentId: string
+  agent: Agent
+  turn: number
+  step: number
+  reason: RecoveryReason
+  ordinal: number
+  plannedMs: number
+  pending: boolean
+  stop: AbortController
 }
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (short: string, id: string): string => `${short}-${id.slice(0, 12)}`
@@ -83,6 +128,7 @@ export interface ExecutorHost {
   /** Revalidate a ticket's origin before execution; an added repository also needs a matching checkout, if prepared. */
   target?(ticket: Ticket): GithubRepositoryNames | undefined
   release?(ticket: Ticket): Promise<void>
+  recovery?(ticket: Ticket, fields: { status: RecoveryStatus; reason: RecoveryReason; ordinal: number; plannedMs?: number }): void
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'> & Partial<Pick<Sessions, 'delegation'>>
   closing(): boolean
@@ -240,10 +286,12 @@ export class WorkerSlots {
 export class DshExecutor implements Executor {
   private readonly disposers: (() => void)[] = []
   private readonly slots: WorkerSlots
-  /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
+  /** Launch failures have a separate budget from the worker's model requests. */
   private readonly transient = new Map<string, number>()
-  /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
-  private readonly resuming = new Set<string>()
+  /** One consecutive failure streak per ticket, shared by open-step retries and Session wakes. */
+  private readonly recoveries = new Map<string, Recovery>()
+  /** DSH can emit more than one terminal error for a turn, including while closing it. */
+  private readonly failedTurn = new WeakMap<Agent, number>()
   /**
    * The looks at background work of workers that went idle, by ticket, which hold their slots; a look ends when its worker
    * runs again or its Assignment ends.
@@ -255,8 +303,6 @@ export class DshExecutor implements Executor {
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
   private readonly personal = new Map<string, string>()
-  /** The timers of workers that go on after a passing failure, which dispose clears. */
-  private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
@@ -424,12 +470,14 @@ export class DshExecutor implements Executor {
    * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
-    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
+      this.transient.delete(`launch:${assignment.id}`)
+      const recovery = this.recoveries.get(ticket.id)
+      if (recovery?.assignmentId === assignment.id) this.finish(recovery, 'cancelled')
       this.settling.get(ticket.id)?.abort()
       if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
@@ -495,10 +543,11 @@ export class DshExecutor implements Executor {
     this.failed(ticketId, String(error))
   }
   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
-  private failed(ticketId: string, summary: string): void {
+  private failed(ticketId: string, summary: string, retryQuestion?: string): void {
     this.host.store.atomic(() => {
-      const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
-      this.relay(resultRelay(updated, 'failed', summary))
+      const report = { state: 'failed' as const, summary, ...retryQuestion ? { question: retryQuestion, retryRequested: true } : {} }
+      const updated = this.host.engine.report(ticketId, report)
+      this.relay(reportRelay(updated, report)!)
     })
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
@@ -595,7 +644,14 @@ export class DshExecutor implements Executor {
     const ctx = this.host.context
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
       // A turn that starts ends the look at its worker's background work; the turn's own idle looks afresh.
-      if (status === 'running') { this.settling.get(ticketOfSession(agent.id) ?? '')?.abort(); return }
+      if (status === 'running') {
+        const id = ticketOfSession(agent.id) ?? ''
+        this.settling.get(id)?.abort()
+        // Another input got there first. Our own wake clears pending at the delivery boundary.
+        const recovery = this.recoveries.get(id)
+        if (recovery?.pending) this.finish(recovery, 'cancelled')
+        return
+      }
       // The turn a stop of the worker's subagents woke and cancelled is no turn of the worker's.
       if (status !== 'idle' || cancelled.delete(agent) || this.host.closing()) return
       const ticket = this.ticketOf(agent)
@@ -611,7 +667,18 @@ export class DshExecutor implements Executor {
     // history: a step that claimed it may be cancelled or fail before, which drops it.
     this.disposers.push(ctx.on('session/event', (session, event) => {
       const ticketId = ticketOfSession(session.id)
-      if (event.type !== 'user/message' || ticketId === undefined || event.data.source.kind !== 'dsh-superagent' || this.host.closing()) return
+      if (ticketId === undefined || this.host.closing()) return
+      const recovery = this.recoveries.get(ticketId)
+      if (recovery?.agent.session === session) {
+        // DSH can start the next queued turn without an intervening idle/running pair.
+        if (event.type === 'turn/start' && recovery.pending && event.data.turn > recovery.turn) this.finish(recovery, 'cancelled')
+        if (event.type === 'turn/end' && event.data.reason.kind === 'aborted') this.finish(recovery, 'cancelled')
+        if (event.type === 'assistant/message' && !event.data.interrupted && event.data.message.source.kind === 'model'
+          && (event.data.turn > recovery.turn || event.data.turn === recovery.turn && event.data.step === recovery.step)) {
+          this.finish(recovery, 'recovered')
+        }
+      }
+      if (event.type !== 'user/message' || event.data.source.kind !== 'dsh-superagent') return
       const message = event.data
       void this.background(Promise.resolve().then(() => {
         const read = this.host.store.tickets.get(ticketId)?.inputs.filter(input => input.kind === 'trigger' && !input.readAt
@@ -619,19 +686,54 @@ export class DshExecutor implements Executor {
         if (read.length) this.host.engine.inputsRead(ticketId, read)
       }))
     }))
-    this.disposers.push(ctx.on('agent/error', ({ agent, error }) => {
+    this.disposers.push(ctx.on('agent/request-error', async ({ agent, turn, step, failure, signal }, next) => {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
-      if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
-      if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
-      void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
+      const decision = await next()
+      if (decision || !ticket || !assignment || signal.aborted || !this.authorized(agent, assignment.id)) return decision
+      const reason = recoveryReason(failure)
+      if (!['PI_AI_ERROR', 'UNKNOWN'].includes(failure.code) || !reason || reason === 'transient') return
+      const recovery = this.schedule(ticket, assignment, agent, turn, step, reason)
+      // No decision closes this step. DSH then emits agent/error, which owns the single failure report.
+      if (!recovery) return
+      const stop = AbortSignal.any([signal, recovery.stop.signal, this.host.lifetime])
+      await delay(recovery.plannedMs, stop)
+      while (!stop.aborted && this.current(recovery) && this.host.paused()) await delay(SLOT_WAIT_MS, stop)
+      if (stop.aborted || !this.current(recovery)) return this.finish(recovery, 'cancelled')
+      recovery.pending = false
+      return { kind: 'retry' }
+    }, { prepend: true }))
+    this.disposers.push(ctx.on('agent/error', ({ agent, turn, step, error }) => {
+      const ticket = this.ticketOf(agent)
+      const assignment = ticket && runningAssignment(ticket)
+      if (!ticket || !assignment || !this.authorized(agent, assignment.id)) return
+      if ((this.failedTurn.get(agent) ?? -1) >= turn) return
+      this.failedTurn.set(agent, turn)
+      const previous = this.recoveries.get(ticket.id)
+      if (previous?.pending) {
+        if (turn <= previous.turn) return
+        this.finish(previous, 'cancelled')
+      }
+      const reason = recoveryReason(error)
+      if (reason) {
+        const recovery = this.schedule(ticket, assignment, agent, turn, step, reason)
+        if (recovery) { void this.background(this.resumeAfter(recovery)); return }
+      }
+      this.finish(previous, reason ? 'exhausted' : 'failed')
+      void this.background(Promise.resolve().then(() => {
+        if (!this.authorized(agent, assignment.id)) return
+        if (!reason) return this.failed(ticket.id, String(error))
+        const question = '请检查模型服务和网络连接，恢复后重试此工单。'
+        const status = failureStatus(error)
+        const detail = status ? `HTTP ${status} ${STATUS_CODES[status] ?? ''}` : reason
+        this.failed(ticket.id, `Worker recovery exhausted after ${TRANSIENT_TRIES} attempts: ${detail}`, question)
+      }))
     }))
   }
   /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
   dispose(): void {
     for (const dispose of this.disposers.splice(0)) dispose()
-    for (const timer of this.timers) clearTimeout(timer)
-    this.timers.clear()
+    for (const recovery of this.recoveries.values()) this.finish(recovery, 'cancelled')
   }
   /**
    * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
@@ -669,34 +771,73 @@ export class DshExecutor implements Executor {
     this.transient.set(key, tries + 1)
     return true
   }
-  /** Schedules a worker turn retry with exponential backoff after a transient provider or network error. */
-  private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {
-    const tries = this.transient.get(assignmentId)!
-    const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
-    this.resuming.add(assignmentId)
-    const go = () => {
-      if (this.host.closing()) return
-      const ticket = this.host.store.tickets.get(ticketId)
-      if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
-      // Wait while processing is paused or no wake slot is free.
-      if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
-      const sessionId = workerSessionId(ticketId)
-      const waking = !this.running(ticket)
-      try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
-        if (!(failure instanceof Later)) throw failure
-        this.after(SLOT_WAIT_MS, go); return
-      }
-      const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
-      void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
-        .catch(failure => { this.failed(ticketId, String(failure)) }))
-    }
-    this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
+  private schedule(ticket: Ticket, assignment: Assignment, agent: Agent, turn: number, step: number, reason: RecoveryReason): Recovery | undefined {
+    const previous = this.recoveries.get(ticket.id)
+    const ordinal = (previous?.ordinal ?? 0) + 1
+    if (previous?.pending || ordinal > TRANSIENT_TRIES) return
+    const plannedMs = TRANSIENT_BACKOFF_MS * 2 ** (ordinal - 1)
+    const recovery = { ticket, assignmentId: assignment.id, agent, turn, step, reason, ordinal, plannedMs, pending: true, stop: new AbortController() }
+    this.recoveries.set(ticket.id, recovery)
+    this.host.recovery?.(ticket, { status: 'scheduled', reason, ordinal, plannedMs })
+    return recovery
   }
-  /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
-  private after(ms: number, then: () => void): void {
-    const timer = setTimeout(() => { this.timers.delete(timer); then() }, ms)
-    timer.unref?.()
-    this.timers.add(timer)
+  private finish(recovery: Recovery | undefined, status: Exclude<RecoveryStatus, 'scheduled'>): undefined {
+    if (!recovery || this.recoveries.get(recovery.ticket.id) !== recovery) return
+    this.recoveries.delete(recovery.ticket.id)
+    recovery.stop.abort()
+    this.host.recovery?.(recovery.ticket, { status, reason: recovery.reason, ordinal: recovery.ordinal })
+  }
+  private handedOff(ticket: Ticket): boolean {
+    const assignment = runningAssignment(ticket), report = assignment?.report
+    const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at
+    return (report?.state === 'ready' && !since) || !!assignment?.questionHandoff || waitsForPerson(ticket)
+  }
+  private authorized(agent: Agent, assignmentId: string): boolean {
+    if (this.host.closing() || this.host.context.agents.get(agent.id) !== agent) return false
+    const ticket = this.ticketOf(agent)
+    if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId || this.stopping.has(ticket.id)
+      || this.handedOff(ticket)) return false
+    try { this.executionTarget(ticket); return true } catch { return false }
+  }
+  private current(recovery: Recovery): boolean {
+    return this.recoveries.get(recovery.ticket.id) === recovery && this.authorized(recovery.agent, recovery.assignmentId)
+  }
+  /** A failed turn can only be resumed with a new message; never replay the assignment or its inputs. */
+  private async resumeAfter(recovery: Recovery): Promise<void> {
+    const { ticket, assignmentId, ordinal, agent, stop } = recovery
+    // Idle skipped handoff while the wake was pending. A rejected wake has no new turn to emit idle.
+    const settle = (status: 'cancelled' | 'failed') => {
+      if (this.recoveries.get(ticket.id) !== recovery) return
+      this.finish(recovery, status)
+      if (this.host.closing() || agent.status !== 'idle' || this.host.context.agents.get(agent.id) !== agent) return
+      const stored = this.ticketOf(agent)
+      const assignment = stored && runningAssignment(stored)
+      if (stored && assignment?.id === assignmentId && this.handedOff(stored)) return this.workerIdle(stored, assignment, agent)
+    }
+    const text = 'Your last turn failed for a passing reason. Check the Session, workspace and external state before continuing where you stopped. Do not repeat completed actions.'
+    await delay(recovery.plannedMs, stop.signal)
+    while (this.current(recovery)) {
+      if (this.host.paused()) { await delay(SLOT_WAIT_MS, stop.signal); continue }
+      const waking = !this.running(ticket)
+      try { if (waking) this.slots.reserve(ticket.id, 'wake') } catch (failure) {
+        if (!(failure instanceof Later)) throw failure
+        await delay(SLOT_WAIT_MS, stop.signal); continue
+      }
+      try {
+        await this.host.sessions.prompt(agent.id, `retry:${assignmentId}:${recovery.turn}:${ordinal}`, text, 'queue', () => {
+          if (!this.current(recovery)) throw new Error('Worker recovery authorization changed before delivery')
+          if (this.host.paused()) throw new Later('Processing is paused')
+          recovery.pending = false
+        })
+      } catch (error) {
+        if (!this.current(recovery)) return settle('cancelled')
+        if (error instanceof Later) continue
+        this.failed(ticket.id, String(error))
+        return settle('failed')
+      } finally { if (waking) this.slots.free(ticket.id) }
+      return
+    }
+    return settle('cancelled')
   }
   /**
    * A worker that handed off to a person frees its slot: its subagents stop, and its shell jobs, such as a server for the
@@ -719,27 +860,21 @@ export class DshExecutor implements Executor {
   private async workerIdle(ticket: Ticket, idle: Assignment, agent: Agent): Promise<void> {
     await agent.whenIdle()
     // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
-    if (this.resuming.has(idle.id) || agent.status !== 'idle') return
-    // A turn that ended as turns do starts the count of passing failures again.
-    this.transient.delete(idle.id)
+    if (this.recoveries.get(ticket.id)?.pending || agent.status !== 'idle') return
+    // A turn ending without a committed model response is not a successful recovery.
+    const recovery = this.recoveries.get(ticket.id)
+    if (recovery?.assignmentId === idle.id) this.finish(recovery, 'cancelled')
     // The ticket while the Assignment that went idle runs it.
     const live = () => {
       const stored = this.host.store.tickets.get(ticket.id)
       return stored && liveTicket(stored) && runningAssignment(stored)?.id === idle.id ? stored : undefined
-    }
-    // A worker whose last word was its result, a question for a person, or a blocked or failed report handed off to a person;
-    // an Input delivered after its result or question is new work.
-    const handedOff = (stored: Ticket) => {
-      const assignment = runningAssignment(stored), report = assignment?.report
-      const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at
-      return ((report?.state === 'ready' || !!stored.attention) && !since) || waitsForPerson(stored)
     }
     const before = live()
     if (!before || this.host.closing()) return
     // A turn a person started in the Session is the person's work, which goes on in the background as any turn's does.
     const report = runningAssignment(before)?.report, person = this.personal.get(ticket.id)
     // The worker read what reached it before a turn that ended: one it handed off with, or one whose background work ended.
-    if (handedOff(before) && !(report && person && person > report.at)) {
+    if (this.handedOff(before) && !(report && person && person > report.at)) {
       this.host.engine.turnEnded(ticket.id, idle.id)
       this.handOff(ticket.id, agent)
       return
@@ -756,7 +891,7 @@ export class DshExecutor implements Executor {
     try { quiet = await untilQuiet(this.host.context, agent, AbortSignal.any([this.host.lifetime, look.signal, limit.signal]), left, this.host.sessions.delegation) }
     finally { clearTimeout(timer); if (this.settling.get(ticket.id) === look) this.settling.delete(ticket.id) }
     const current = live()
-    if (this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
+    if (this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.recoveries.get(ticket.id)?.pending) return
     if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
     let stopped = ''
     if (!quiet) {
@@ -773,7 +908,7 @@ export class DshExecutor implements Executor {
         : `Subagents still ran ${minutes} minutes after the worker's turn ended.`
     }
     // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
-    if (handedOff(current)) return
+    if (this.handedOff(current)) return
     const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
     const text = last?.type === 'assistant/message'
       ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''

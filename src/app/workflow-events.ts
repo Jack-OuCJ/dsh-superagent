@@ -23,6 +23,7 @@ const publicFields = new Set([
   'id', 'at', 'type', 'path', 'level', 'workflowVersion', 'releaseId', 'executionId', 'triggerId', 'commit',
   'mergedAt', 'discoveredAt', 'queuedAt', 'startedAt', 'status', 'reason', 'healthy', 'available',
   'reportStatus', 'authorizedAt', 'receivedAt', 'persistedAt', 'checkedAt', 'reportedAt', 'workerFree', 'resourceFree',
+  'ordinal', 'plannedMs',
 ])
 
 function grant(dir: string, ticket: string) {

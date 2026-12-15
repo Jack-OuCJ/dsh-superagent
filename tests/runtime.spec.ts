@@ -751,6 +751,47 @@ it('records an admission table change in the Policy history as one line for its 
   expect(policyHistory(runtime.store, runtime.sources, policyVersion(runtime.store.settings())).items[0]!.changes).toEqual([{ code: 'sourceAdmission', source: 'feishu', part: true }])
 })
 
+it('retires a retry request when a person retries or sends a new input', async () => {
+  const { ticket } = await acceptedTicket()
+  const failure = { state: 'failed' as const, summary: 'Connection unavailable', question: 'Retry?', retryRequested: true as const }
+  runtime.engine.report(ticket.id, failure)
+  expect(runtime.engine.retryTicket(ticket.id).attention).toBeUndefined()
+  await runtime.idle()
+  runtime.engine.report(ticket.id, failure)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(Date.now() + 1000)
+    await receive(feishu('2', '请继续', { mentions: [], root_id: 'om_1' }))
+  } finally { vi.useRealTimers() }
+  expect(runtime.store.tickets.get(ticket.id)!.attention).toBeUndefined()
+})
+
+it.each([false, true])('delivers an earlier question once across recovery exhaustion (pending=%s)', async pending => {
+  const { ticket, trigger } = await acceptedTicket()
+  const sent: string[] = []
+  vi.spyOn(runtime.sources, 'send').mockImplementation(async message => { sent.push(message.id); return 'sent' })
+  if (pending) await runtime.settings.pause(true, 'panel')
+  const question = 'Which build?'
+  const reply = { purpose: 'attention' as const, question, ticketId: ticket.id, text: question }
+  runtime.engine.report(ticket.id, { state: 'progress', summary: 'Decision', question, askedBy: trigger.id })
+  const { id } = runtime.engine.reply(reply)
+  await runtime.sendReplies()
+  runtime.engine.report(ticket.id, { state: 'failed', summary: 'Offline', question: 'Retry?', retryRequested: true })
+  runtime.engine.retryTicket(ticket.id)
+  expect(runtime.store.receipts.get(id)).toMatchObject({ status: pending ? 'pending' : 'sent', channel: trigger.channel, text: question })
+  if (pending) await runtime.settings.pause(false, 'panel')
+  await runtime.sendReplies()
+  expect(runtime.engine.reply(reply).status).toBe('sent')
+  await runtime.sendReplies()
+  expect(sent.filter(item => item === id)).toHaveLength(1)
+})
+
+it('keeps an unrelated open question when a person retries', async () => {
+  const { ticket } = await acceptedTicket()
+  runtime.engine.report(ticket.id, { state: 'blocked', summary: 'Need a decision', question: 'Desktop too?' })
+  expect(runtime.engine.retryTicket(ticket.id).attention?.question).toBe('Desktop too?')
+})
+
 it('retries only a failed, blocked or undelivered ticket with a new assignment, and finds tickets by title in search, and reports unavailable Evals as a problem', async () => {
   const { ticket } = await acceptedTicket()
   expect(() => runtime.engine.retryTicket(ticket.id)).toThrow(new UserError('notRetryable'))

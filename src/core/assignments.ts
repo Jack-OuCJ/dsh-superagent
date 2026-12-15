@@ -13,6 +13,8 @@ export interface WorkerReport {
   summary: string
   /** Open question for a person: a string asks it, `null` clears an open one, and `undefined` keeps the current one. */
   question?: string | null
+  /** An Executor request for a manual retry expires when a person resumes work. */
+  retryRequested?: boolean
   /** The person's message whose request raised the question; routes the question to the channel where it was written. */
   askedBy?: string
   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
@@ -49,7 +51,9 @@ export class Assignments extends EnginePart {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
     ticket.undelivered = ticket.undelivered.filter(id => !inputIds.includes(id)); ticket.updatedAt = this.now()
-    runningAssignment(ticket)!.deliveredAt = ticket.updatedAt
+    const assignment = runningAssignment(ticket)!
+    assignment.deliveredAt = ticket.updatedAt
+    delete assignment.questionHandoff
     for (const input of ticket.inputs) {
       if (input.kind === 'trigger' && inputIds.includes(input.id)) { input.readAt ??= null; input.deliveredTo = assignmentId }
     }
@@ -112,13 +116,24 @@ export class Assignments extends EnginePart {
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
     const at = this.now()
     const previous = ticket.attention
-    const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
-    const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
+    const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question,
+      ...report.retryRequested ? { retryRequested: true as const } : {}, ...report.askedBy ? { triggerId: report.askedBy } : {} })
+    const replace = report.question !== previous?.question || !!report.retryRequested !== !!previous?.retryRequested
+    const asked = report.question && replace ? ask(report.question) : previous
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
+    if (attention?.retryRequested) {
+      // Keep the old question's delivery receipt and position in the source queue.
+      if (previous && !previous.retryRequested) ticket.deferredAttention = previous
+    } else if (ticket.deferredAttention) {
+      this.replies.withdrawAttention(ticket.deferredAttention.id)
+      delete ticket.deferredAttention
+    }
+    if (!attention) delete assignment.questionHandoff
+    else if (report.question) assignment.questionHandoff = true
     if (attention) ticket.attention = attention
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
-    if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
+    if (previous && previous.id !== attention?.id && previous.id !== ticket.deferredAttention?.id) this.replies.withdrawAttention(previous.id)
     assignment.report = { state: report.state, summary: report.summary, at }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
