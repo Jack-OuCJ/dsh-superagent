@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { executionBranch, type Execution } from '../core/model.ts'
-import { runAsWorker } from '../infra/environment.ts'
+import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 
 export interface Repository {
   name: string
@@ -56,7 +56,7 @@ async function checkLocal(cwd: string): Promise<void> {
 }
 
 /** Re-read on every lookup, including after prepare-workspace add, cold resume and relocation. */
-export async function repositories(ctx: Context, execution: Execution, signal: AbortSignal): Promise<Repository[]> {
+export async function repositories(ctx: Context, execution: Execution, signal: AbortSignal, environment: () => NodeJS.ProcessEnv): Promise<Repository[]> {
   const root = await realpath(execution.directory)
   if (!await hasRegistry(root)) throw new Error(`No regular .repos.tsv in ${root}; check the ticket workspace`)
   const rows = await readFile(join(root, '.repos.tsv'), { encoding: 'utf8', signal })
@@ -84,27 +84,29 @@ export async function repositories(ctx: Context, execution: Execution, signal: A
       if (source && await realpath(source) !== cwd) throw new Error(`Local directory differs from the Home index for ${name}`)
     } else {
       const git = await runAsWorker(ctx.subprocess, ['git', 'rev-parse', '--show-toplevel', '--absolute-git-dir', '--path-format=absolute', '--git-common-dir', '--abbrev-ref', 'HEAD'], cwd,
-        AbortSignal.any([signal, AbortSignal.timeout(10_000)]))
+        AbortSignal.any([signal, AbortSignal.timeout(10_000)]), environment())
       const [top, gitDir, common, current] = git.trimEnd().split(/\r?\n/)
       if (!gitDir || !common || top !== cwd || current !== branch || !(await entry(join(cwd, '.git')))?.isFile()) {
         throw new Error(`Expected a worktree at ${cwd} on ${branch}; found ${top} on ${current}`)
       }
       if (source) {
         const expected = await runAsWorker(ctx.subprocess, ['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], source,
-          AbortSignal.any([signal, AbortSignal.timeout(10_000)]))
+          AbortSignal.any([signal, AbortSignal.timeout(10_000)]), environment())
         if (await realpath(common) !== await realpath(expected.trimEnd())) throw new Error(`Worktree differs from the Home index for ${name}`)
       }
       const backlink = await readFile(join(gitDir, 'gitdir'), { encoding: 'utf8', signal })
       if (resolve(gitDir, backlink.trimEnd()) !== join(cwd, '.git')) throw new Error(`Git worktree registration does not point back to ${cwd}`)
+      // A multi-project ticket root need not have a Git config of its own.
+      await verifyDirectory(cwd, ctx.subprocess, signal, environment())
     }
     result.push({ name, cwd, delivery, branch: local ? null : branch })
   }
   return result
 }
 
-export async function delegatedRepository(ctx: Context, execution: Execution, cwd: string, signal: AbortSignal): Promise<Repository> {
+export async function delegatedRepository(ctx: Context, execution: Execution, cwd: string, signal: AbortSignal, environment: () => NodeJS.ProcessEnv): Promise<Repository> {
   const target = await realpath(cwd)
-  const repo = (await repositories(ctx, execution, signal)).find(item => item.cwd === target)
+  const repo = (await repositories(ctx, execution, signal, environment)).find(item => item.cwd === target)
   if (!repo) throw new Error(`Not a registered repository root: ${cwd}. Use repository_context to check the ticket's directories.`)
   return repo
 }

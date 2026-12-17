@@ -10,6 +10,8 @@ It is also a way of working with an agent: **take as little human attention as p
 
 ## Setup
 
+Use a DSH build with [per-Session execution policies](docs/006-deployment.md#prerequisites). Upgrade the Host first. Personal Sessions keep their usual CLI and Git configuration, even in a Worker directory.
+
 Setup has many steps, so an agent does it with you. Ask your coding agent:
 
 > Read SETUP.md in this repository and set up dsh-superagent with me.

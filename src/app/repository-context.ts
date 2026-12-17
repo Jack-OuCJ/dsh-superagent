@@ -34,11 +34,11 @@ export function sharedSkills(skills: Context['skills'], agent: Agent, home: stri
   }
 }
 
-export function registerRepositoryContext(ctx: Context, register: RegisterTool, agent: Agent, execution: () => Execution): void {
+export function registerRepositoryContext(ctx: Context, register: RegisterTool, agent: Agent, execution: () => Execution, environment: () => NodeJS.ProcessEnv): void {
   register('repository_context',
     'List ticket roots. Pass repository for rules and skills; add skill to load it. Delegate project work with the returned cwd.',
     z.object({ repository: z.string().min(1).optional(), skill: z.string().min(1).optional() }).strict(), async (args, signal) => {
-      const attached = await repositories(ctx, execution(), signal)
+      const attached = await repositories(ctx, execution(), signal, environment)
       if (!args.repository && !args.skill) return { repositories: attached }
       const repo = attached.find(item => item.name === args.repository)
       if (!repo) throw new Error('Choose a registered repository by name from repository_context')

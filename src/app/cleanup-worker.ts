@@ -166,7 +166,8 @@ export class CleanupWorker {
       if (!prs) return skip('关联 PR 未关闭或远端无法核实')
       const input: WorkspaceRequest = { ticket: ticket.id, directory, root: root!, branch: branch!, action, preview: true,
         prs, removed: this.store.get(trees) ?? [], workspaceRemoved, recovery: this.store.get(recovery) }
-      const plan = await invokeWorkspace(this.script, input, () => false)
+      const { stateDir } = this.commands.deployment
+      const plan = await invokeWorkspace(this.script, input, stateDir, () => false)
       if (!plan.ok || !plan.fingerprint) return { ...skip(plan.reason ?? '无法确认工作区归属'), totalBytes: plan.totalBytes }
       if (!unchanged()) return skip('工单或会话状态已变化')
       const next = plan.missing && wantsArchive ? 'archive' : action === 'cache' ? 'cache' : row.action
@@ -199,7 +200,7 @@ export class CleanupWorker {
       if (!remaining.delete(target) || plan.targets.slice(1).some(path => !remaining!.has(path))) return skip('清理目标发生变化')
       if (!allowed() || !await this.worker(ticket, id)) return skip('清理已取消或会话仍有活动')
       let started = false
-      const step = await invokeWorkspace(this.script, { ...input, preview: false, fingerprint: plan.fingerprint }, () => {
+      const step = await invokeWorkspace(this.script, { ...input, preview: false, fingerprint: plan.fingerprint }, stateDir, () => {
         if (!allowed()) return false
         if (action === 'remove') {
           if (target === directory && !plan.recovery) return false

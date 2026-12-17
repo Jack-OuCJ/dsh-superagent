@@ -9,6 +9,9 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
+import { shellEnvRegistry } from './fixtures/shell-env.ts'
+import { localSubprocess } from './fixtures/local-subprocess.ts'
+import { execFileSync } from 'node:child_process'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions, ticketDateSegment } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
@@ -86,7 +89,7 @@ const OTHER = () => join(directory, 'other-gh')
 const BOT = () => join(directory, 'lark-bot')
 const HELPERS = 'git config -z --show-origin --get-all credential.https://github.com.helper'
 const SCOPED = 'git config -z --show-scope --get-regexp ^(credential\\..*|http\\..*extraheader)$'
-const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
+const subprocess = { supportsLocalExecutionEnv: true, spawn: vi.fn((spec: { argv: readonly string[]; env?: NodeJS.ProcessEnv }) => {
   // Strip leading `env` and `KEY=VALUE` arguments before looking up the command response.
   const argv = [...spec.argv]
   while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
@@ -136,6 +139,7 @@ async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归'), tit
   return { trigger, ticket, sessionId: `worker-${ticket.id}` }
 }
 beforeEach(async () => {
+  subprocess.spawn.mockClear()
   directory = mkdtempSync(join(tmpdir(), 'orchestrator-runtime-'))
   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : args[1]?.includes('/pulls/') ? { state: 'open', user: { login: 'agent-bot' }, html_url: 'https://github.com/acme/widgets/pull/' + args[1].split('/').at(-1), head: { ref: String(runtime.store.tickets.list()[0]?.execution?.branch), sha: 'head-1', repo: { full_name: 'acme/widgets' } } } : { default_branch: 'master', permissions: { push: true } })
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
@@ -217,7 +221,7 @@ beforeEach(async () => {
     return workspace
   })
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: createWorkspace }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { kind: string; handler: HttpHandler }) => { if (route.kind === 'prefix') http = route.handler; return () => {} } }, jobs: jobs.service }
+  services = { agents, shellEnv: shellEnvRegistry(), llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { stat: async (id: string) => ['someone-else', 'other'].includes(id) ? { header: { id } } : undefined, flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: createWorkspace }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { kind: string; handler: HttpHandler }) => { if (route.kind === 'prefix') http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
@@ -990,6 +994,15 @@ it('waits for setup without the agent\'s GitHub CLI: the panel works, and nothin
   await vi.waitFor(() => expect(restarts).toHaveBeenCalledTimes(2))
 })
 
+it('does not send even the first account probe to an unknown subprocess backend', async () => {
+  const spawn = vi.fn()
+  services.subprocess = { spawn }
+  const next = await restart()
+  await next.ready
+  expect(spawn).not.toHaveBeenCalled()
+  expect(next.setupProblem).toMatchObject({ code: 'environmentFailed', detail: expect.stringContaining('local subprocess') })
+})
+
 it('reports each setup problem where the operator fixes it, and checks the agent CLI the way worker shells run it', async () => {
   const needs = async (place: string, code: string, values: Record<string, string>, accounts: Accounts = {}) => {
     const next = await restart({}, accounts)
@@ -1000,10 +1013,9 @@ it('reports each setup problem where the operator fixes it, and checks the agent
   await needs('github', 'repositoryReadOnly', { account: 'agent-bot', repository: 'acme/widgets' })
   answers[`${AGENT()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`] = '{"name":"acme/widgets","push":true}\n'
   // The agent CLI runs in the workers' environment: without the shims on PATH.
-  const check = subprocess.spawn.mock.calls.map(([spec]) => spec.argv).find(argv => argv.includes(AGENT()))!
-  expect(check[0]).toBe('env')
-  expect(check[1]!.startsWith('PATH=')).toBe(true)
-  expect(check[1]!.slice('PATH='.length).split(':')).not.toContain(join(directory, 'worker-bin'))
+  const check = subprocess.spawn.mock.calls.find(([spec]) => spec.argv.includes(AGENT()))![0]
+  expect(check.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_TERMINAL_PROMPT: '0' })
+  expect(check.env!.PATH!.split(':')).not.toContain(join(directory, 'worker-bin'))
   const valid = { ...answers }
   // git older than 2.32 ignores GIT_CONFIG_GLOBAL and reads the operator's configuration.
   answers = { ...valid, [HELPERS]: 'file:/home/me/.gitconfig\0!gh auth git-credential\0' }
@@ -1041,7 +1053,8 @@ it('reports a failure to write the agent environment as environmentFailed and le
   await next.ready
   expect(next.setupProblem).toMatchObject({ place: 'deployment', code: 'environmentFailed',
     values: { output: expect.stringContaining('EEXIST') } })
-  expect(process.env).toEqual(environment)
+  // Report only the names of changed variables on failure, never the Host environment.
+  expect(Object.keys({ ...environment, ...process.env }).filter(key => process.env[key] !== environment[key])).toEqual([])
 })
 
 it('checks only the account a Source save changes, so a problem setup has elsewhere does not refuse it', async () => {
@@ -1117,7 +1130,14 @@ it('pauses and resumes processing as its own action, a setting outside every blo
   expect(runtime.store.settings().paused).toBe(false)
 })
 
-it('runs setup again while the Feishu bot check failed, and restores the process environment when git fails its check', async () => {
+it('runs setup again while the Feishu bot check failed, without touching the host even during a failed git check', async () => {
+  const before = process.env.GIT_CONFIG_GLOBAL
+  const spawn = subprocess.spawn.getMockImplementation()!
+  const observed: boolean[] = []
+  subprocess.spawn.mockImplementation(spec => {
+    observed.push(process.env.GIT_CONFIG_GLOBAL === before)
+    return spawn(spec)
+  })
   answers[`${BOT()} config strict-mode`] = 'strict-mode: off (source: profile)'
   const next = await restart()
   await next.ready
@@ -1129,11 +1149,13 @@ it('runs setup again while the Feishu bot check failed, and restores the process
   const broken = await restart()
   await broken.ready
   expect(broken.setupProblem).toMatchObject({ place: 'deployment', code: 'gitTooOld' })
-  expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
-  expect(process.env.PATH?.split(':')).not.toContain(join(directory, 'worker-bin'))
+  subprocess.spawn.mockImplementation(spawn)
+  expect(observed.length).toBeGreaterThan(0)
+  expect(observed.every(Boolean)).toBe(true)
+  expect(process.env.GIT_CONFIG_GLOBAL).toBe(before)
 })
 
-it('writes worker shims and the agent environment from the configuration only, and restores the environment on stop', async () => {
+it('writes worker shims without changing the host at startup, restart or stop', async () => {
   const bin = join(directory, 'worker-bin')
   expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain(`exec '${BOT()}'`)
@@ -1145,11 +1167,11 @@ it('writes worker shims and the agent environment from the configuration only, a
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
   expect(readFileSync(join(bin, 'gh'), 'utf8')).toContain(`exec '${AGENT()}'`)
   expect(readFileSync(workerGitConfig(directory), 'utf8')).toContain(`[credential "https://github.com"]\n\thelper = "${credentialHelper(AGENT())}"`)
-  expect(process.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_CONFIG_NOSYSTEM: '1' })
-  expect(process.env.GIT_AUTHOR_NAME).toBeUndefined()
-  expect(process.env.PATH?.split(':')[0]).toBe(bin)
+  const check = subprocess.spawn.mock.calls.find(([spec]) => spec.argv.join(' ') === HELPERS && spec.env?.GIT_CONFIG_GLOBAL === workerGitConfig(directory))
+  expect(check?.[0].env?.PATH?.split(':')[0]).toBe(bin)
+  expect(process.env.GIT_CONFIG_GLOBAL).not.toBe(workerGitConfig(directory))
+  expect(process.env.PATH?.split(':')).not.toContain(bin)
   await next.stop()
-  expect(process.env.GIT_CONFIG_GLOBAL).toBeUndefined()
   expect(process.env.PATH?.split(':')).not.toContain(bin)
 })
 
@@ -1239,6 +1261,84 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
   expect(runtime.prompts.preview(runtime.prompts.current().config).worker).not.toContain('gh-merge')
 })
 
+it('keeps refusing a repository credential override when an existing workspace is retried', async () => {
+  answers[SCOPED] = 'local\0credential.helper\noperator-helper\0'
+  const { ticket, sessionId } = await acceptedTicket()
+  const rejected = () => expect(runtime.store.tickets.get(ticket.id)?.assignments.at(-1)?.report).toMatchObject({
+    state: 'failed', summary: expect.stringContaining('sets credential.helper'),
+  })
+  rejected()
+  await runtime.engine.retryTicket(ticket.id)
+  await runtime.idle()
+  rejected()
+  expect(agents.has(sessionId)).toBe(false)
+})
+
+it('prepares and delivers a sample using the worker CLI and Git helper, not the host identity', async ({ onTestFinished }) => {
+  onTestFinished(() => { vi.unstubAllEnvs() })
+  const program = (file: string, body: string) => writeFileSync(file, `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 })
+  const config = join(directory, 'personal.gitconfig')
+  writeFileSync(config, '[credential]\n\thelper = !touch "$HOME/personal-used"\n')
+  program(join(directory, 'gh'), 'touch "$HOME/personal-used"; exit 1')
+  program(join(directory, 'personal-tool'), 'touch "$HOME/personal-used"')
+  program(BOT(), `case "$1" in
+    auth) echo '{"appId":"cli_bot","identities":{"bot":{"status":"ready"}}}' ;;
+    config) echo strict-mode: bot ;;
+    api) echo '{"bot":{"open_id":"ou_bot"}}' ;;
+  esac`)
+  program(AGENT(), `
+    test -z "\${GH_TOKEN+x}\${GIT_DIR+x}\${GIT_AUTHOR_NAME+x}\${GIT_CONFIG+x}\${GIT_CONFIG_COUNT+x}\${GIT_CONFIG_VALUE_0+x}"
+    test "$GIT_CONFIG_GLOBAL" = "$HOME/worker-gitconfig"
+    case "$1 $2" in
+      'api user') echo '{"login":"agent-bot","id":7}' ;;
+      'api repos/acme/widgets') echo '{"name":"acme/widgets","push":true}' ;;
+      'api repos/acme/widgets/contents/package.json') echo private:agent-bot >> "$HOME/calls" ;;
+      'auth git-credential') test "$3" = get; echo helper:agent-bot >> "$HOME/calls"; printf 'username=agent-bot\\npassword=fixture\\n' ;;
+      'pr create') echo "pr:agent-bot:$4" >> "$HOME/calls" ;;
+      *) exit 1 ;;
+    esac`)
+  const prepare = `set -eu
+    test "$TEST_PROXY" = enabled
+    if personal-tool; then exit 1; fi
+    gh api repos/acme/widgets/contents/package.json
+    git init -q --bare "$HOME/offline.git"
+    git init -q -b "$DSH_SUPERAGENT_BRANCH" "$DSH_SUPERAGENT_DIR"
+    cd "$DSH_SUPERAGENT_DIR"
+    sample-build
+    node sample.js
+    printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill >/dev/null
+    git add sample.js
+    git -c user.name=Contributor -c user.email=author@example.invalid commit -qm sample
+    git push -q "$HOME/offline.git" HEAD
+    gh pr create --head "$DSH_SUPERAGENT_BRANCH"`
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, prepare, blockedCommands: ['personal-tool'] } })
+  const path = `${directory}:${dirname(process.execPath)}:/usr/bin:/bin`
+  for (const [name, value] of Object.entries({ HOME: directory, PATH: path, TEST_PROXY: 'enabled', GIT_ALLOW_PROTOCOL: 'file',
+    GIT_CONFIG: config, GIT_CONFIG_GLOBAL: config, GIT_DIR: join(directory, 'wrong'), GIT_AUTHOR_NAME: 'Operator', GH_TOKEN: 'fixture',
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '!touch "$HOME/personal-used"' })) vi.stubEnv(name, value)
+  services.subprocess = localSubprocess
+  await restart()
+  await runtime.ready
+  expect(runtime.setupProblem).toBeUndefined()
+  expect(runtime.deployment.github.login).toBe('agent-bot')
+  runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+  // PATH entries added after startup are inherited without a separate Worker tool list.
+  const tools = join(directory, 'extra-tools')
+  mkdirSync(tools)
+  program(join(tools, 'sample-build'), `echo 'if (6 * 7 !== 42) process.exit(1)' > sample.js`)
+  vi.stubEnv('PATH', `${tools}:${path}`)
+  const { ticket } = await acceptedTicket()
+  // A real prepare can straddle the periodic pass; the acceptance snapshot may still be pending.
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)?.assignments.at(-1)).toMatchObject({ state: 'running' }), { timeout: 15_000 })
+  const author = execFileSync('git', ['-C', join(directory, 'offline.git'), 'log', '-1', '--format=%an <%ae>', 'fix/regression'],
+    { encoding: 'utf8', env: { HOME: directory, PATH: path, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } })
+  expect(author.trim()).toBe('Contributor <author@example.invalid>')
+  expect(readFileSync(join(directory, 'calls'), 'utf8').trim().split('\n')).toEqual(['private:agent-bot', 'helper:agent-bot', 'pr:agent-bot:fix/regression'])
+  expect(existsSync(join(directory, 'personal-used'))).toBe(false)
+  expect(process.env.GIT_CONFIG_GLOBAL).toBe(config)
+}, 30_000)
+
 it('runs the prepare command once for a new ticket, under the execution root with the ticket\'s environment, and fails the ticket with its output', async () => {
   const prepare = (command: string) => runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: command } })
   const runs = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> }).filter(spec => spec.argv[0] === 'sh')
@@ -1246,6 +1346,10 @@ it('runs the prepare command once for a new ticket, under the execution root wit
   const { ticket } = await acceptedTicket()
   expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "$DSH_SUPERAGENT_BRANCH"'], cwd: join(directory, 'work'),
     env: expect.objectContaining({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_BRANCH: ticket.execution!.branch, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_FEISHU_CHAT: CHAT }) })])
+  for (const invocation of [runs()[0], subprocess.spawn.mock.calls.find(([spec]) => spec.argv.join(' ') === SCOPED)?.[0]]) {
+    expect(invocation?.env).toMatchObject({ GIT_CONFIG_GLOBAL: workerGitConfig(directory), GIT_TERMINAL_PROMPT: '0' })
+    expect(invocation?.env?.PATH?.split(':')[0]).toBe(join(directory, 'worker-bin'))
+  }
   // A retry reuses the prepared directory.
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'offline' })
   await runtime.engine.retryTicket(ticket.id)
@@ -1321,7 +1425,7 @@ it('keeps the shared dated parent directory when one concurrent prepare fails be
   const entered: string[] = []
   const baseSpawn = subprocess.spawn.getMockImplementation()!
   const textReader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
-  subprocess.spawn.mockImplementation((spec: { argv: readonly string[]; cwd?: string; env?: Record<string, string> }) => {
+  subprocess.spawn.mockImplementation((spec: { argv: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }) => {
     if (spec.argv[0] === 'sh' && spec.argv[2] === 'prepare-concurrent') {
       const target = spec.env?.DSH_SUPERAGENT_DIR ?? ''
       entered.push(target)

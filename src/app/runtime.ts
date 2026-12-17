@@ -51,6 +51,7 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions, WORKER_PRESET } from './sessions.ts'
+import { executionHost } from './worker-execution.ts'
 import { isMasterCommand, MASTER_EFFECTS, MasterRebindError, type MasterRebindResult } from './master-command.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -94,6 +95,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []
+  private readonly releaseExecution: () => Promise<void>
   private releaseLock?: () => Promise<void>
   private closingFlag = false
   private stopping?: Promise<void>
@@ -101,7 +103,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
+  constructor(ctx: Context, readonly machine: Machine, restart: () => void, shellEnv = executionHost(ctx)) {
     super(ctx, 'orchestrator')
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
@@ -148,7 +150,7 @@ export class Runtime extends Service implements SourceHost {
       this.activeMasterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       this.adoptedMaster = store.get(KV.runtime.masterAdopted) ?? false
       store.set(KV.runtime.masterId, this.masterId)
-      const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
+      const commands = this.commands = new Commands(() => setup.deployment, () => setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
@@ -174,7 +176,7 @@ export class Runtime extends Service implements SourceHost {
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'),
         get masterId() { return runtime.masterId }, get masterAdopted() { return runtime.adoptedMaster },
-        lifetime: this.lifetime,
+        lifetime: this.lifetime, shellEnv, get workerEnvironment() { return setup.workerEnvironment },
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const info = (ticket?: Ticket) => {
@@ -202,6 +204,7 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
+        get workerEnvironment() { return setup.workerEnvironment },
         recovery: (ticket, fields) => observed(ticket, 'worker.recovery', { ...fields }),
         release: ticket => this.releases.run(ticket),
         target: ticket => {
@@ -237,6 +240,10 @@ export class Runtime extends Service implements SourceHost {
         retainRelease: (trigger, tickets) => this.releases.retain(trigger, tickets),
         prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           this.releases.event(event)
+          if (event.type === 'ticket.created') {
+            const ticket = store.tickets.get(event.data.ticketId)
+            if (ticket) store.afterCommit(() => sessions.requireWorker(ticket))
+          }
           if (event.type === 'ticket.resumed' || event.type === 'ticket.ended' || event.type === 'assignment.started') {
             const ticket = store.tickets.get(event.data.ticketId)
             if (event.type !== 'assignment.started') {
@@ -306,6 +313,7 @@ export class Runtime extends Service implements SourceHost {
         available: () => worker.available(), process: request => worker.process(request),
         onError: () => ctx.logger.warn('Workspace cleanup scan failed') })
       this.disposers.push(worker.install())
+      this.releaseExecution = sessions.protectWorkers()
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -352,11 +360,14 @@ export class Runtime extends Service implements SourceHost {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
     }
+    if (this.lifetime.aborted) return
     this.sessions.install()
     this.executor.install()
     if (this.adoptedMaster) await this.sessions.restoreMaster()
     else await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    if (this.lifetime.aborted) return
     await this.sessions.attachWorkers()
+    if (this.lifetime.aborted) return
     this.installMasterCommand()
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
@@ -477,9 +488,12 @@ export class Runtime extends Service implements SourceHost {
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()
     } finally {
-      // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.
-      this.setup.restore()
-      try { this.store.close() } finally {
+      // No old setup write may overwrite a replacement's shims. Finish lineage reads before closing the database.
+      try {
+        const results = await Promise.allSettled([this.setup.drainWrites(), this.releaseExecution()])
+        for (const result of results) if (result.status === 'rejected') this.ctx.logger.warn('SuperAgent execution environment cleanup failed')
+        this.store.close()
+      } finally {
         const unreleased = (error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release its state directory lock: %s',
           String(error)) }
         await this.releaseLock?.().catch(unreleased)

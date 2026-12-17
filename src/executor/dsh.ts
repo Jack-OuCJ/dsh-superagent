@@ -126,6 +126,7 @@ export interface ExecutorHost {
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir'>
+  readonly workerEnvironment: NodeJS.ProcessEnv
   readonly lifetime: AbortSignal
   /** Revalidate a ticket's origin before execution; an added repository also needs a matching checkout, if prepared. */
   target?(ticket: Ticket): GithubRepositoryNames | undefined
@@ -369,7 +370,7 @@ export class DshExecutor implements Executor {
   /**
    * Runs the configured `executor.prepare` command for a new ticket workspace in the ticket's execution root (falling back
    * to the workspace's parent directory for legacy tickets without `execution.root`) with the ticket's execution environment
-   * variables, ensuring the dated parent directory exists first, then verifies the directory as the worker sees it.
+   * variables, ensuring the dated parent directory exists first. Launch verifies even an already prepared directory.
    * A failed prepare command throws `PrepareFailed`, which is not retried automatically; an empty workspace directory it left
    * is removed, while the shared dated parent directory is kept so concurrent launches on the same date cannot race on it.
    * @throws PrepareFailed with the command's output when the prepare command fails.
@@ -384,14 +385,13 @@ export class DshExecutor implements Executor {
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], root, signal, env)
+    if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], root, signal, { ...env, ...this.host.workerEnvironment })
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
         await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
         throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
       })
     await mkdir(directory, { recursive: true })
-    await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
   }
   /** Also used inside the synchronous wake transaction, before clearing the old end time. */
   private archivedDirectory(directory: string): string | undefined {
@@ -602,7 +602,7 @@ export class DshExecutor implements Executor {
   /** A prepare script written for the old single-repository setup must not silently launch a worker in the wrong checkout. */
   private async verifyRepository(directory: string, target: GithubRepositoryNames): Promise<void> {
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(30_000)])
-    const git = (...args: string[]) => runAsWorker(this.host.context.subprocess, ['git', ...args], directory, signal)
+    const git = (...args: string[]) => runAsWorker(this.host.context.subprocess, ['git', ...args], directory, signal, this.host.workerEnvironment)
     const root = await git('rev-parse', '--show-toplevel').catch((error: unknown) => {
       if (String(error).includes('not a git repository')) return ''
       throw error
@@ -643,6 +643,9 @@ export class DshExecutor implements Executor {
         if (!current()) return
       }
     }
+    if (!current()) return
+    // A rejected or previously prepared checkout can still be present on retry.
+    await verifyDirectory(workspace, this.host.context.subprocess, this.host.lifetime, this.host.workerEnvironment)
     if (!current()) return
     if (target) await this.verifyRepository(workspace, target)
     if (!current()) return

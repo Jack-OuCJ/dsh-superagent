@@ -5,6 +5,7 @@ import { existsSync, realpathSync, rmSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
 import type { Ticket } from '../src/core/model.ts'
 import { Commands } from '../src/infra/commands.ts'
+import { writeEnvironment } from '../src/infra/environment.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { vi } from 'vitest'
 import type { DshExecutor } from '../src/executor/dsh.ts'
@@ -41,21 +42,26 @@ it('rejects the whole ticket when a secondary pull reopened after a squash', asy
 })
 
 describe('cleanup helper admission', () => {
-  it('withdraws permission when a message arrives during preflight', async () => {
+  it('uses Worker credentials and withdraws permission when a message arrives during preflight', async ({ onTestFinished }) => {
     const home = await mkdtemp(join(tmpdir(), 'cleanup-admission-'))
+    onTestFinished(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true }) })
+    vi.stubEnv('GIT_DIR', 'operator'); vi.stubEnv('GH_TOKEN', 'fixture'); vi.stubEnv('HOME', home)
+    await writeEnvironment(testDeployment({ stateDir: home }), [])
     const script = join(home, 'probe.py')
-    await writeFile(script, `import sys, json
+    await writeFile(script, `import sys, json, os, shutil
 request=json.loads(sys.stdin.readline())
+assert os.environ.get('GIT_CONFIG_GLOBAL') == os.path.join(os.environ['HOME'], 'worker-gitconfig')
+assert 'GIT_DIR' not in os.environ and 'GH_TOKEN' not in os.environ
+assert shutil.which('gh') == os.path.join(os.environ['HOME'], 'worker-bin', 'gh')
 print('READY', flush=True)
 if sys.stdin.readline() == 'GO\\n': open('deleted','w').close()
 print(json.dumps(dict(ok=False,reason='protected',bytes=0,totalBytes=0,targets=[])))`)
     const request = { ticket: 'a'.repeat(32), root: join(home, 'work'), directory: join(home, 'work', 'test'),
       branch: 'test', preview: false, action: 'remove' as const, prs: [], removed: [], fingerprint: 'test' }
-    await invokeWorkspace(script, request, () => false)
+    await invokeWorkspace(script, request, home, () => false)
     await expect(readFile(join(home, 'deleted'))).rejects.toMatchObject({ code: 'ENOENT' })
-    await invokeWorkspace(script, request, () => true)
+    await invokeWorkspace(script, request, home, () => true)
     expect(await readFile(join(home, 'deleted'), 'utf8')).toBe('')
-    rmSync(home, { recursive: true })
   })
 })
 
@@ -95,7 +101,9 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
   }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   const executor = { cleanupBusy: () => false, tryCleanup: () => () => {} } as Partial<DshExecutor>
-  const worker = new CleanupWorker(ctx, store, executor as DshExecutor, {} as Commands, () => true, base)
+  const deployment = testDeployment({ stateDir: temp })
+  await writeEnvironment(deployment, [])
+  const worker = new CleanupWorker(ctx, store, executor as DshExecutor, new Commands(() => deployment, {}, new AbortController().signal), () => true, base)
   const release = worker.install()
   const create = () => new Cleanup({ directory: temp, now: () => Date.parse(at) + hours * 3600_000,
     tickets: () => store.tickets.list(), process: request => worker.process(request) })
