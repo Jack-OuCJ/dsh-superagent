@@ -150,12 +150,15 @@
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
               sampleOverCapGlobResults: false
-          # A wait for a job ends after 5 s too; the job's end wakes the worker with its result.
+          # Only hosts that interrupt waits on ticket relays can extend the five-second cap.
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
             config:
               waitTimeoutMs: 5000
               maxWaitTimeoutMs: 5000
+              relayWait:
+                source: dsh-superagent
+                maxTimeoutMs: 300000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill
@@ -202,7 +205,7 @@
             config:
               fetch: false
               searchTimeoutMs: 60000
-    # The agent preset of the main Session (ROUTER_PRESET in src/app/sessions.ts). The worker's 5-second shell and job waits, so a command or a wait does not hold back the next candidates, and
+    # The agent preset of the main Session (ROUTER_PRESET in src/app/sessions.ts). Both shell and job waits are capped at 5 seconds to avoid delaying candidates. It includes
     # only what the main Session uses: no subagents, web, file search or writes, todo list, questions to a person, presenting,
     # plan mode, plugin manager, scheduling, goals or workflows. No persona: the main Session's prompt is complete, so it has
     # no other section.

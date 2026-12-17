@@ -30,7 +30,9 @@ The Superagent panel keeps the full Ticket title. Upgrades and resumes leave exi
 
 Executor Sessions run commands without approval as the operator's OS user. Their `dsh-superagent-worker` preset contains the tools needed for work and moves foreground shell commands to background jobs after 5 seconds. This lets a worker receive new messages at the next step instead of waiting for a long command to finish.
 
-The main Session uses `dsh-superagent-router`, with the same 5-second shell and job-wait limits and a smaller tool set for routing. Sessions retain the preset selected at creation. Worker subagents use DeepSeek Harness's `standard` preset.
+Worker `job_output` waits default to 5 seconds. On hosts supporting `relayWait`, an explicit `timeout_ms` can extend a wait to 300 seconds. A ticket relay in the worker's next-step inbox releases the wait without stopping the job. Output and background notices do not. Update the host before enabling the worker patch: the fallback cap is 5 seconds and older hosts may reject the extra setting.
+
+The main Session uses `dsh-superagent-router`, with 5-second shell and job-wait limits and a smaller tool set for routing. Sessions retain the preset selected at creation. Worker subagents use DeepSeek Harness's `standard` preset.
 
 ### Background work and worker slots
 

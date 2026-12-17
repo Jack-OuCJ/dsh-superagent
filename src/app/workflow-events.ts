@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { WorkflowTools } from './workflow-events-tools.ts'
+import { type JobWait, WorkflowTools } from './workflow-events-tools.ts'
 import { WorkflowModel } from './workflow-events-model.ts'
 
 export interface WorkflowInfo {
@@ -137,18 +137,22 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
     } catch { console.warn('SuperAgent: workflow signal unavailable') }
   }
 
-  // Optional host plugin; not part of SuperAgent's peer dependencies.
+  // Optional host plugins; not part of SuperAgent's peer dependencies.
   interface Activation { id: string; runId: string; parentSessionId: string; stopReason?: string }
-  const subagents = ctx as unknown as { on(name: string, listener: (run: Activation) => void): () => void }
+  interface Signals { 'subagent/start': Activation; 'subagent/end': Activation; 'tool-jobs/wait': JobWait }
+  const signals = ctx as unknown as { on<K extends keyof Signals>(name: K, listener: (event: Signals[K]) => void): () => void }
   const hooks = [
-    subagents.on('subagent/start', ({ parentSessionId: parent, id: session, runId }) => {
+    signals.on('tool-jobs/wait', event => {
+      observe(event.sessionId, ({ tools }, emit) => tools.wait(event, emit))
+    }),
+    signals.on('subagent/start', ({ parentSessionId: parent, id: session, runId }) => {
       if (!runId || !session) return
       observe(parent, (_, emit) => {
         children.set(session, { root: children.get(parent)?.root ?? parent, runId })
         emit('agent.start', { session, parent, runId, id: `start:${runId}`, main: false, role: 'child' })
       })
     }),
-    subagents.on('subagent/end', ({ parentSessionId: parent, id: session, runId, stopReason }) => {
+    signals.on('subagent/end', ({ parentSessionId: parent, id: session, runId, stopReason }) => {
       if (children.get(session)?.runId !== runId || !runId) return
       observe(session, (_, emit) => emit('agent.end', { parent, runId, id: `end:${runId}`, status: stopReason }))
       children.delete(session)
