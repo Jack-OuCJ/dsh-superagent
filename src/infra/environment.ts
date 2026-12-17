@@ -4,8 +4,8 @@
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
 import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
-import { realpathSync } from 'node:fs'
-import { delimiter, join, resolve } from 'node:path'
+import { accessSync, constants, lstatSync, realpathSync } from 'node:fs'
+import { basename, delimiter, join, resolve } from 'node:path'
 import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { Deployment } from '../deployment.ts'
 import { SetupError } from '../setup.ts'
@@ -49,7 +49,8 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
     ...Object.fromEntries(GIT_LOCATION.map(name => [name, undefined])),
     GIT_CONFIG_GLOBAL: workerGitConfig(stateDir), GIT_CONFIG_NOSYSTEM: '1',
     // Clear environment git config overrides; configuration passed through the environment would otherwise reach every git command the agent runs.
-    GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined,
+    GIT_CONFIG: undefined, GIT_CONFIG_COUNT: undefined, GIT_CONFIG_PARAMETERS: undefined,
+    ...Object.fromEntries(Object.keys(process.env).filter(key => /^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key)).map(key => [key, undefined])),
     // When the credential helper has no answer, git must fail rather than prompt; `GIT_ASKPASS: ''` also overrides `core.askPass` and `SSH_ASKPASS`.
     GIT_ASKPASS: '', SSH_ASKPASS: undefined, GIT_TERMINAL_PROMPT: '0',
     // Clear operator commit identity variables; prompts specify commit identity and operator env vars would override what a worker sets.
@@ -115,30 +116,52 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   ].join('\n') + '\n')
 }
 
-/** Applies environment overrides and prepends worker shims to `process.env.PATH`, returning a restore callback. */
-export function applyEnvironment(variables: Record<string, string | undefined>, stateDir: string, path: string): () => void {
-  const values = { ...variables, PATH: [workerBin(stateDir), path].join(delimiter) }
-  const previous = Object.fromEntries(Object.keys(values).map(name => [name, process.env[name]]))
-  const apply = (env: Record<string, string | undefined>): void => { for (const [name, value] of Object.entries(env)) { if (value === undefined) delete process.env[name]; else process.env[name] = value } }
-  apply(values)
-  return () => { apply(previous) }
+/** Explicit account CLIs can themselves look up gh or lark-cli by name. Never send them through the shims. */
+export function commandEnvironment(stateDir: string) {
+  return { ...agentVariables(stateDir), PATH: withoutDirectory(process.env.PATH ?? '', workerBin(stateDir)) }
+}
+
+/** A fresh overlay, not a copy of the parent: DSH still owns ambient credential filtering. */
+export function workerEnvironment(stateDir: string, blocked: readonly string[] = []) {
+  const env = commandEnvironment(stateDir)
+  const bin = workerBin(stateDir)
+  // A missing or non-executable shim would silently select the next program on PATH.
+  try {
+    if (bin.includes(delimiter) || !lstatSync(workerGitConfig(stateDir)).isFile()) throw new Error()
+    accessSync(workerGitConfig(stateDir), constants.R_OK)
+    for (const name of ['gh', 'lark-cli', ...blocked]) {
+      const file = join(bin, name)
+      if (!lstatSync(file).isFile()) throw new Error()
+      accessSync(file, constants.X_OK)
+    }
+  } catch { throw new Error('SuperAgent worker environment is unavailable; check the command shims and Git configuration') }
+  return { ...env, PATH: env.PATH ? `${bin}${delimiter}${env.PATH}` : bin }
+}
+
+/** Host state paths are meaningless (and private) outside this local execution world. */
+export function requireLocalSubprocess(subprocess: SubprocessRuntime): void {
+  if ((subprocess as SubprocessRuntime & { supportsLocalExecutionEnv?: boolean })?.supportsLocalExecutionEnv !== true) {
+    throw new SetupError('environmentFailed', { output: 'SuperAgent requires a local subprocess provider with execution environment support.' })
+  }
 }
 
 /** Spawns a command through the DSH subprocess runtime, which strips credential-shaped environment variables. */
-export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, env?: Record<string, string>): Promise<string> {
-  const handle = subprocess.spawn({ argv, cwd, graceMs: 2000, signal, ...env ? { env } : {}, stdio: { stdin: 'ignore', stdout: { maxBytes: 1 << 20 }, stderr: { maxBytes: 1 << 16 } } })
+export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, env: NodeJS.ProcessEnv): Promise<string> {
+  requireLocalSubprocess(subprocess)
+  const handle = subprocess.spawn({ argv, cwd, graceMs: 2000, signal, env, stdio: { stdin: 'ignore', stdout: { maxBytes: 1 << 20 }, stderr: { maxBytes: 1 << 16 } } })
   const { exitCode } = await handle.done
   const read = (reader: SubprocessOutputReader | undefined): string => reader?.readFrom(0).text ?? ''
   if (exitCode === 0) return read(handle.collected.stdout)
   const ended = exitCode === null ? 'was stopped before it finished' : `exited with ${exitCode}`
-  throw new CliError(read(handle.collected.stderr).trim() || `${argv.join(' ')} ${ended}`, undefined, exitCode ?? undefined)
+  throw new CliError(read(handle.collected.stderr).trim() || `${basename(argv[0]!)} ${ended}`, undefined, exitCode ?? undefined)
 }
 
 /** Verifies that worker git invocations resolve the deployment's GitHub credential helper. */
 export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 'stateDir'>, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
   const { github, stateDir } = deployment
   // `-z` separates fields with NUL and never quotes paths.
-  const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
+  const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper'], stateDir,
+    AbortSignal.any([signal, AbortSignal.timeout(60_000)]), workerEnvironment(stateDir)).catch(() => '')).split('\0')
   if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, credentialHelper(github.cli), ''].join('\0')) throw new SetupError('gitTooOld')
 }
 
@@ -146,10 +169,10 @@ export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 
  * Verifies that a ticket directory's local or worktree git config defines no custom `credential.*` or `http.*extraheader`
  * keys, which the agent's git would read from the repository's own config and act on.
  */
-export async function verifyDirectory(directory: string, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
+export async function verifyDirectory(directory: string, subprocess: SubprocessRuntime, signal: AbortSignal, env: NodeJS.ProcessEnv): Promise<void> {
   const keys = ['git', 'config', '-z', '--show-scope', '--get-regexp', '^(credential\\..*|http\\..*extraheader)$']
   // `git config --get-regexp` exits with code 1 when no keys match.
-  const output = await runAsWorker(subprocess, keys, directory, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+  const output = await runAsWorker(subprocess, keys, directory, AbortSignal.any([signal, AbortSignal.timeout(60_000)]), env)
     .catch((error: unknown) => { if (error instanceof CliError && error.exitCode === 1) return ''; throw error })
   const scoped = output.split('\0')
   const local = scoped.flatMap((scope, index) => index % 2 === 0 && (scope === 'local' || scope === 'worktree') ? [scoped[index + 1]!.split('\n')[0]!] : [])

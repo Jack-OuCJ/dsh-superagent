@@ -5,6 +5,9 @@ import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, fe
 import { KV } from '../src/kv.ts'
 import { apply as applyFeishu, pollThreads as pollFeishuThreads } from '../src/sources/feishu.ts'
 import { runFeishu } from '../src/sources/feishu-loops.ts'
+import { commandEnvironment } from '../src/infra/environment.ts'
+import { sendFeishu } from '../src/sources/feishu-channel.ts'
+import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { ciTrigger, commentTrigger, githubAddress, githubChannel, issueTrigger, primaryGithubScope, type GithubComment, type GithubIssue } from '../src/sources/github-trigger.ts'
 import { claimPull, observePull, pullEndNotices, pullOf, ticketBranch, type Pull } from '../src/sources/github-pull.ts'
 import { ciCounts, ciFact, ciSummary } from '../src/sources/github-read.ts'
@@ -1191,12 +1194,41 @@ describe('feishu event consumer', () => {
     const engine = new Engine({ repo: store, scope: sources, policy, assessor, executor, outbox })
     const deployment = testDeployment({ feishu: { ...testDeployment().feishu!, cli: path } })
     const health = board.all
-    const commands = new Commands(() => deployment, {}, controller.signal)
+    const commands = new Commands(() => deployment, () => commandEnvironment(dir), controller.signal)
     const deps: SourceContextDeps = { store, engine, outbox: { send: () => {} }, commands, sources, deployment, ready: Promise.resolve(), configured: () => true,
       receive: (trigger: Trigger) => engine.receive(trigger) }
     const turnOff = () => store.saveSettings(SettingsSchema.parse({ sources: { feishu: { enabled: false, config: { chats: [] } } } }))
     return { ctx: sourceContextOf(deps, feishuKind), health, store, turnOff }
   }
+
+  it('uses only the bot for the event stream, replies and reads, including permission errors', async ({ onTestFinished }) => {
+    onTestFinished(() => { vi.unstubAllEnvs() })
+    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', `${dir}:/usr/bin:/bin`)
+    vi.stubEnv('GIT_AUTHOR_NAME', 'Operator'); vi.stubEnv('GH_TOKEN', 'fixture'); vi.stubEnv('DSH_SUPERAGENT_TICKET', 'unrelated')
+    writeFileSync(join(dir, 'lark-cli'), '#!/bin/sh\ntouch "$HOME/personal-used"; exit 1\n', { mode: 0o755 })
+    const bot = join(dir, 'lark-bot')
+    writeFileSync(join(dir, 'isolated'), '')
+    writeFileSync(bot, `#!/bin/sh
+      case " $* " in *' --as bot '*) ;; *) exit 2 ;; esac
+      if [ "$GIT_CONFIG_GLOBAL" = "$HOME/worker-gitconfig" ] && [ -z "\${GIT_AUTHOR_NAME+x}\${GH_TOKEN+x}\${DSH_SUPERAGENT_TICKET+x}" ]; then
+        echo "$1 $2" >> "$HOME/isolated"
+      fi
+      case "$1 $2" in
+        'event consume') echo '[event] ready' >&2; exec sleep 60 ;;
+        'docs denied') echo '{"error":{"code":403,"message":"access denied"}}' >&2; exit 1 ;;
+        *) echo '{"ok":true,"data":{"as":"bot"}}' ;;
+      esac`, { mode: 0o755 })
+    const { ctx, health, store } = consumerSource(bot)
+    running = runFeishu(ctx, controller.signal)
+    try {
+      await vi.waitFor(() => expect(health.feishu?.state).toBe('ready'), until)
+      expect(await sendFeishu(ctx, { id: 'op', channel: feishuChannel('oc_1', 'om_1'), kind: 'reply', text: 'ok' })).toBe('sent')
+      await expect(ctx.commands.lark(['docs', 'read'])).resolves.toEqual({ as: 'bot' })
+      await expect(ctx.commands.lark(['docs', 'denied'])).rejects.toMatchObject({ code: 403 })
+      expect(existsSync(join(dir, 'personal-used'))).toBe(false)
+      expect(readFileSync(join(dir, 'isolated'), 'utf8').split('\n')).toEqual(expect.arrayContaining(['event consume', 'im +messages-reply', 'docs read', 'docs denied']))
+    } finally { controller.abort(); await running; store.close() }
+  }, 20_000)
 
   /** A message event line as `event consume` prints it; a group message mentions the bot. */
   const event = (id: string, chat: string, type: 'group' | 'p2p') => JSON.stringify({ message_id: id, chat_id: chat, chat_type: type,

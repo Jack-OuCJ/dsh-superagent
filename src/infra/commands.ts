@@ -2,6 +2,7 @@
 import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
+import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
 import { githubRepositoryScope } from '../sources/github-trigger.ts'
@@ -60,10 +61,15 @@ function membership(error: unknown): unknown {
 export class Commands {
   /**
    * @param resolved - returns the resolved deployment setup, or throws while setup is still pending.
-   * @param environment - variables overriding `process.env` for every command (such as isolated git settings).
+   * @param environment - account overlay or provider, resolved again at each launch to pick up PATH changes.
    */
-  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>,
+  constructor(private readonly resolved: () => Deployment, private readonly environment: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv),
     private readonly signal: AbortSignal, private readonly target?: string) {}
+  /** Shared by short-lived Source commands and the long-lived Feishu event consumer. */
+  get childEnvironment(): NodeJS.ProcessEnv {
+    const overlay = typeof this.environment === 'function' ? this.environment() : this.environment
+    return { ...scrubbedParentEnv(), ...overlay, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' }
+  }
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.target ?? this.deployment.repository }
   /** Scope API paths to one repository verified during GitHub Source setup. */
@@ -78,7 +84,7 @@ export class Commands {
   async run(program: string, args: string[], cwd?: string): Promise<string> {
     try {
       const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+        env: this.childEnvironment })
       return stdout
     } catch (error) { throw commandError(error, program) }
   }

@@ -2,7 +2,9 @@ import { execFile } from 'node:child_process'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import type { Ticket } from '../core/index.ts'
+import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import type { Commands } from '../infra/commands.ts'
+import { workerEnvironment } from '../infra/environment.ts'
 import { githubThreadTarget } from '../sources/github-channel.ts'
 import type { Store } from './store.ts'
 
@@ -17,11 +19,11 @@ const reply = z.object({ ok: z.boolean(), reason: z.string().optional(), bytes: 
   removed: z.array(z.string()).optional(), done: z.boolean().optional() })
 
 /** The helper checks Git and the filesystem before requesting permission for exactly one mutation. */
-export function invokeWorkspace(script: string, request: WorkspaceRequest, allow: () => boolean): Promise<z.infer<typeof reply>> {
+export function invokeWorkspace(script: string, request: WorkspaceRequest, stateDir: string, allow: () => boolean): Promise<z.infer<typeof reply>> {
   return new Promise((resolve, reject) => {
     let ready = false, approved = false, prefix = ''
     const child = execFile('python3', ['-E', '-s', '-B', script], { cwd: dirname(script), timeout: 180_000, maxBuffer: 1024 * 1024,
-      env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } }, (error, output) => {
+      env: { ...scrubbedParentEnv(), ...workerEnvironment(stateDir), GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' } }, (error, output) => {
       if (error) return reject(new Error('Workspace inspection unavailable'))
       try {
         const result = reply.parse(JSON.parse(ready ? output.slice('READY\n'.length) : output))

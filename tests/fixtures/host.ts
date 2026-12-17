@@ -17,6 +17,7 @@ import { Commands } from '../../src/infra/commands.ts'
 import { credentialHelper, workerGitConfig } from '../../src/infra/environment.ts'
 import type { Trigger } from '../../src/core/index.ts'
 import { testMachine } from './deployment.ts'
+import { shellEnvRegistry } from './shell-env.ts'
 
 export const MEMBER = 'ou_alice'
 export const CHAT = 'oc_team'
@@ -164,7 +165,7 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
     /** Override stdout for selected worker commands; undefined uses the fixture's defaults. */
     stdout?: (argv: readonly string[], spec: WorkerCommand) => string | undefined
   } = {}
-  const subprocess = { spawn: vi.fn((spec: WorkerCommand) => {
+  const subprocess = { supportsLocalExecutionEnv: true, spawn: vi.fn((spec: WorkerCommand) => {
     const argv = [...spec.argv]
     while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
     let stdout = hooks.stdout?.(argv, spec) ?? answers[argv.join(' ')] ?? '', stderr = ''
@@ -226,7 +227,7 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
         turn++
         take(true)
       })
-      const session = { id: sessionId, header: { agentPreset, cwd: directory }, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
+      const session = { id: sessionId, header: { id: sessionId, agentPreset, cwd: directory }, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
@@ -254,7 +255,8 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { kind: string; handler: HttpHandler }) => { if (route.kind === 'prefix') http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
-  const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
+  const shellEnv = shellEnvRegistry()
+  const services = { agents, shellEnv, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
     jobs: jobs.service, subagents: subagents.service }
   let ctx: Context, runtime: Runtime
@@ -326,6 +328,6 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
   return { get runtime() { return runtime }, get ctx() { return ctx }, directory, agents, tools, deliveries, relays, candidates, runTool, route,
-    acceptedTicket, api, controller, subprocess, hooks, resolveDefault, restart, stop, jobs, subagents, step, claim }
+    acceptedTicket, api, controller, subprocess, hooks, resolveDefault, restart, stop, jobs, subagents, step, claim, shellEnv, openRuntime }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

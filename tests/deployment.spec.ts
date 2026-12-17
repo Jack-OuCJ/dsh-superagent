@@ -1,11 +1,15 @@
 import { execFile } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Config, executable, machineOf, resolveDeployment, resolveFeishuBot, verifyGithubAliases, type Machine, type Probe } from '../src/deployment.ts'
 import { gitEnv } from './fixtures/git.ts'
+import { Setup, type SetupHost } from '../src/app/setup.ts'
+import { SettingsSchema } from '../src/policy.ts'
+import { localSubprocess } from './fixtures/local-subprocess.ts'
+import { workerBin } from '../src/infra/environment.ts'
 
 const exec = promisify(execFile)
 let dir: string
@@ -39,6 +43,96 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 // Setup spawns CLI subprocesses that can take several seconds when tests run in parallel.
 vi.setConfig({ testTimeout: 30_000 })
 
+describe('shared-host setup', () => {
+  const ready = { appId: 'cli_bot', identities: { bot: { status: 'ready' } } }
+  const state = () => join(dir, 'isolated')
+  const native = () => join(dir, 'native')
+  const botCli = () => join(dir, 'lark-bot')
+  const warn = vi.fn()
+  const host = (): SetupHost => ({ machine: machine({ stateDir: state() }), restart: vi.fn(), lifetime: new AbortController().signal,
+    context: { subprocess: localSubprocess, logger: { warn } } as unknown as SetupHost['context'] })
+  const settings = (cli = botCli()) => SettingsSchema.parse({ sources: {
+    github: { enabled: true, config: { repository: 'acme/widgets', cli: join(dir, 'bin', 'gh') } },
+    feishu: { enabled: true, config: { cli } },
+  } })
+  beforeEach(() => {
+    warn.mockClear()
+    mkdirSync(state()); mkdirSync(native())
+    program(botCli(), lark(ready) + '\nif [ "$1" = whoami ]; then echo bot; fi')
+    // Exclude every real CLI directory even on hosts where /usr/bin contains gh.
+    for (const tool of ['git', 'env']) symlinkSync(executable(tool, process.env.PATH ?? ''), join(native(), tool))
+    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', native())
+  })
+  afterEach(() => { vi.unstubAllEnvs() })
+
+  it.each([
+    ['unset', undefined], ['off', 'feishuUserIdentity'], ['bot-user', 'feishuUserIdentity'], ['expired', 'feishuBotNotReady'],
+  ] as const)('blocks personal fallback when the bot is %s and keeps the GitHub account', async (mode, problem) => {
+    const personal = join(dir, 'personal-called')
+    program(join(native(), 'lark-cli'), `: > '${personal}'; echo user`)
+    program(botCli(), mode === 'expired' ? lark({ ...ready, identities: { bot: { status: 'expired' } } }) : lark(ready, mode))
+    const setup = new Setup(host())
+    expect(() => setup.workerEnvironment).toThrow('unavailable')
+    expect(await setup.run(settings(mode === 'unset' ? '' : botCli()))).toBe(true)
+    expect(setup.feishuProblem?.code).toBe(problem)
+    expect(setup.deployment.feishu).toBeUndefined()
+    const env = setup.workerEnvironment
+    await expect(exec('lark-cli', ['whoami'], { env })).rejects.toMatchObject({ stderr: expect.stringContaining('no Feishu bot') })
+    expect(JSON.parse((await exec('gh', ['api', 'user'], { env })).stdout)).toMatchObject({ login: 'Agent-Bot' })
+    expect(existsSync(personal)).toBe(false)
+  })
+
+  it('serializes overlapping settings writes and does not overwrite the next deployment after stop', async () => {
+    const stopped = new AbortController()
+    const setup = new Setup({ ...host(), lifetime: stopped.signal })
+    expect(await setup.run(settings())).toBe(true)
+    await Promise.all([setup.blockCommands(['first-tool']), setup.blockCommands(['second-tool'])])
+    expect(existsSync(join(workerBin(state()), 'first-tool'))).toBe(false)
+    expect(existsSync(join(workerBin(state()), 'second-tool'))).toBe(true)
+    const writing = setup.blockCommands(['old-tool']).catch(() => {})
+    stopped.abort()
+    await setup.drainWrites()
+    const next = new Setup(host())
+    expect(await next.run(settings())).toBe(true)
+    await writing
+    await expect(setup.blockCommands(['old-tool'])).rejects.toThrow('unavailable')
+    expect(existsSync(join(workerBin(state()), 'old-tool'))).toBe(false)
+    expect(() => setup.workerEnvironment).toThrow('unavailable')
+  })
+
+  it('refuses damaged worker shims instead of searching the host PATH', async () => {
+    const setup = new Setup(host())
+    expect(await setup.run(settings())).toBe(true)
+    await setup.blockCommands(['personal-tool'])
+    unlinkSync(join(workerBin(state()), 'personal-tool'))
+    expect(() => setup.workerEnvironment).toThrow('unavailable')
+    await setup.blockCommands([])
+    expect(setup.workerEnvironment.PATH).toBeDefined()
+    chmodSync(join(workerBin(state()), 'lark-cli'), 0o644)
+    expect(() => setup.workerEnvironment).toThrow('unavailable')
+  })
+
+  it('diagnoses missing ordinary CLIs without invoking a personal account or failing an independently configured bot', async () => {
+    const setup = new Setup(host())
+    expect(await setup.run(settings())).toBe(true)
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('lark-cli is not visible on the host PATH'))
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('gh is not visible on the host PATH'))
+    expect(setup.deployment.feishu?.botId).toBe('ou_bot')
+    program(join(native(), 'gh'), 'exit 1')
+    program(join(native(), 'lark-cli'), 'echo user')
+    warn.mockClear()
+    const reloaded = new Setup(host())
+    expect(await reloaded.run(settings())).toBe(true)
+    expect(warn).not.toHaveBeenCalled()
+    expect((await exec('lark-cli', ['whoami'])).stdout.trim()).toBe('user')
+    const bin = workerBin(state())
+    vi.stubEnv('PATH', `${bin}:${native()}:${bin}/:/usr/bin:/bin`)
+    const env = reloaded.workerEnvironment
+    expect(env.PATH).toBe(`${bin}:${native()}:/usr/bin:/bin`)
+    expect((await exec('lark-cli', ['whoami'], { env })).stdout.trim()).toBe('bot')
+  })
+})
+
 describe('configuration schema', () => {
   it('requires only the state directory and reads the editable fields through references', () => {
     expect(() => Config({})).toThrow('stateDir')
@@ -65,6 +159,12 @@ describe('setup', () => {
     // A renamed repository is still resolved by its old name; notifications carry GitHub's current full_name.
     expect(await resolveDeployment(machine(), { repository: 'acme/gadgets', cli: 'gh' }, probe, path))
       .toMatchObject({ repository: 'acme/widgets', repositoryAliases: ['acme/gadgets'] })
+  })
+  it('rejects absolute and symlinked aliases of a shim as account CLIs', () => {
+    const bin = workerBin(machine().stateDir)
+    const shim = join(bin, 'gh')
+    symlinkSync(shim, join(dir, 'bin', 'agent-alias'))
+    for (const name of [shim, 'agent-alias']) expect(() => executable(name, path, bin)).toThrow('not an executable file')
   })
   it('verifies retained aliases after settings switch to the new canonical name, without accepting a reused or inaccessible slug', async () => {
     const current = await resolveDeployment(machine(), { repository: 'acme/widgets', cli: 'gh' }, probe, path)
