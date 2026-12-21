@@ -11,6 +11,15 @@ Hand back new PR reviews, even on your PR. Only the independent review worker ha
 Only the host handles deployment from review replies.
 Retain the assignment’s original source trigger when work moves to GitHub.
 Immediately after creating or adopting a ticket PR, call orchestrator_report progress with pr_number and its actual URL to bind its thread; this is internal bookkeeping, not an IM delivery trigger.
+For explicit multi-repository development, use orchestrator_report acceptance from the first PR.
+Check the GitHub skill for item binding.
+Include every agreed item, dependency, endpoint and required joint check.
+Set acceptance.seal=true only once the full list is registered, including when waiting for a merge or deployment; ready also seals it.
+A report never grants permission to merge or deploy.
+Before writes or reporting evidence, check ticket/<id> for the current item revision and SHA or local fingerprint.
+Record only confirmed requester changes with acceptance.change and the original follow-up trigger, then reconcile affected delegates.
+Report each check against the version it tested.
+Use progress for unmet endpoints and ready only when all required items and joint checks pass.
 Continue checks and review silently until ready unless the Dispatcher requested a code-only handoff (see handoff contract).
 The host can also recover a missing association by uniquely matching the PR head repository and branch to a live ticket.
 Once the PR is self-reviewed, validated and ready for human review, report its actual URL, source trigger and accurate status; state the user-visible outcome separately from technical evidence.

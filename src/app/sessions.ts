@@ -65,6 +65,7 @@ interface SessionBinding {
   scope?: Context
   skills?: { revision: number; dispose: () => void }
   subagent?: string
+  pendingRequirement?: string
   work?: ReturnType<typeof workerPermissions>
   executionReady?: boolean
 }
@@ -162,6 +163,7 @@ export class Sessions {
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
+      if (binding?.pendingRequirement && event.type === 'user/message' && event.data.id === binding.pendingRequirement) delete binding.pendingRequirement
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
@@ -170,6 +172,9 @@ export class Sessions {
     // Covers the Worker's delegation proxy and native calls by its descendants, including resumed Sessions.
     ctx.on('tools/pre-execute', async (exec, next) => {
       const { agent, arguments: args } = exec
+      if (agent && this.bindings.get(agent)?.pendingRequirement && ['bash', 'edit', 'write', 'subagent', 'run_code', 'cua_run_code'].includes(exec.name)) {
+        return { kind: 'deny', reason: 'Requirements changed. Read the pending revision before further writes or delegation; return to the Worker if unavailable.' }
+      }
       if (exec.name !== 'subagent' || !agent || !args || typeof args !== 'object' || !('cwd' in args)) return next()
       const binding = this.bindings.get(agent)
       const id = binding?.subagent ?? ticketOfSession(agent.id)
@@ -295,6 +300,24 @@ export class Sessions {
   }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
+  /** Steering is scoped to live descendants. Do not wake a finished delegate to announce a revision. */
+  requirementsChanged(ticket: Ticket) {
+    const plan = ticket.acceptance, change = plan?.changes.at(-1)
+    if (!plan || !change) return
+    const affected = plan.items.filter(item => item.revision === plan.revision).map(({ id, repository }) => ({ id, repository }))
+    const text = 'Confirmed requirement revision ' + plan.revision + '. Reconcile affected work before writing or returning evidence to the Worker. '
+      + JSON.stringify({ affected, modules: change.modules, requirement: change.requirement })
+    for (const [agent, binding] of this.bindings) {
+      if (binding.subagent !== ticket.id || agent.status !== 'running') continue
+      const id = key('requirement', ticket.id, agent.id, String(plan.revision))
+      binding.pendingRequirement = messageId(id)
+      void this.agentDelivery.send(agent, id, text, 'steer', this.host.lifetime, () => {
+        if (agent.status !== 'running' || binding.pendingRequirement !== messageId(id)) throw new Error('Delegate changed')
+      }).catch(() => {
+        if (binding.pendingRequirement === messageId(id)) this.ctx.logger.warn('Delegate missed requirement revision; writes remain suspended')
+      })
+    }
+  }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
   relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */

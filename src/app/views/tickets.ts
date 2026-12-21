@@ -1,4 +1,5 @@
 /** Ticket list, ticket detail, mandate basis formatting, and executor load views. */
+import { requiredIds } from '../../core/acceptance.ts'
 import { liveTicket, threadKey, ticketStage, type AcceptMode, type AdmissionCell, type MandateBasis, type Ticket,
   type TicketStage } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
@@ -79,7 +80,9 @@ export function ticketDetail(host: ViewHost, id: string) {
   }
   // Pass `human = false` for bot-originated mandates so the Source kind still labels the actor as a bot if removed from the policy list.
   const human = ticket.mandate.basis.via !== 'bot'
-  return { ...ticketLine(view, ticket), mandate: { ...ticket.mandate, actor: view.actor(ticket.mandate.actor, human) },
+  return { ...ticketLine(view, ticket), ...ticket.checkpoint && { checkpoint: ticket.checkpoint },
+    ...ticket.acceptance && { acceptance: ticket.acceptance, effectiveRequiredIds: [...requiredIds(ticket.acceptance)] },
+    mandate: { ...ticket.mandate, actor: view.actor(ticket.mandate.actor, human) },
     basis: basisFacts(ticket.mandate.basis, view.rule), paused: store.settings().paused,
     channels: ticket.channels.map(channel => channelLink(view, channel)),
     ...opening && url ? { opening: { source: opening.source, url } } : {},

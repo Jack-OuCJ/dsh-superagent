@@ -1,6 +1,25 @@
 import { threadKey, type ChannelRef, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { allowedSender, listedBot, type Settings } from '../policy.ts'
-import { reviewConfirmation } from './github-trigger.ts'
+import { githubThreadTarget } from './github-channel.ts'
+import { githubRepositoryScope, githubThread, reviewConfirmation } from './github-trigger.ts'
+import type { SourceContext } from './host.ts'
+
+/** An isolated conversation still fences both manual operations in source and intake order. */
+export function afterReviewConflict(ticket: Ticket, input: Trigger): boolean {
+  const review = ticket.review
+  if (!review?.conflictAt) return true
+  return input.at > review.conflictAt && ticket.inputs.findIndex(i => i.kind === 'trigger' && i.triggerId === input.id) >= (review.confirmationFloor ?? 0)
+}
+
+/** Recheck the pinned PR against the current repository mapping; a release may outlive its PR. */
+export function reviewTarget(github: Pick<SourceContext, 'deployment' | 'threads'>, ticket: Ticket, operation: 'merge' | 'deploy') {
+  const review = ticket.review, scope = review && githubRepositoryScope(github.deployment, review.repository)
+  if (!review || review.invalidated || !scope) return
+  const key = threadKey(githubThread(review.number, scope)), thread = github.threads.get(key)
+  if (!thread || !ticket.follows?.some(f => f.thread === key && !f.own && (operation === 'deploy' || !f.closed))) return
+  const target = githubThreadTarget(key, github.deployment, thread)
+  if (target?.number === review.number && target.repository === scope.repository) return scope.repository
+}
 
 /** Parsed syntax is a request, never proof of authority. An empty deploy target needs resolution by policy. */
 export interface ReviewIntent {

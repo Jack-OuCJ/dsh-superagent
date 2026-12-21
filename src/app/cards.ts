@@ -29,6 +29,7 @@ export function ticketCard(ticket: Ticket) {
   const pull = pullAddressOf(ticket)
   return { ticket_id: ticket.id, title: ticket.title, state: cardState(ticket), strength: ticket.mandate.strength,
     ...(pull ? { pr_number: pull.number, ...pull.repository ? { pr_repository: pull.repository } : {} } : {}), ...(ended ? { ended } : {}),
+    ...ticket.acceptance ? { acceptance_status: ticket.acceptance.status, partial: ticket.acceptance.partial } : {},
     ...ticket.review ? { review_pr_number: ticket.review.number, pr_repository: ticket.review.repository } : {},
     ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     preview: preview(latestReport(ticket)?.summary ?? ''), read: `ticket/${ticket.id}` }
@@ -62,7 +63,7 @@ export interface TicketThread { thread: string; context?: true; bound?: true }
 export function ticketDetails(ticket: Ticket, threads: TicketThread[], batch: readonly Trigger[], worker = false) {
   // Drop card preview because the latest report's preview is already shown on the first assignment entry.
   const { preview: _preview, ...card } = ticketCard(ticket)
-  return { ...card, trigger_id: ticket.origin.triggerId, ...batch.length ? { batch: batch.map(batchLine) } : {},
+  return { ...card, ...ticket.checkpoint && { checkpoint: ticket.checkpoint }, ...ticket.acceptance ? { acceptance: ticket.acceptance } : {}, trigger_id: ticket.origin.triggerId, ...batch.length ? { batch: batch.map(batchLine) } : {},
     ...worker ? {} : { decision_id: ticket.decisionId }, threads, directory: ticket.execution?.directory,
     ...ticket.execution?.repository ? { repository: ticket.execution.repository } : {},
     scope: ticket.mandate.scope, requested_by: ticket.mandate.actor.id,

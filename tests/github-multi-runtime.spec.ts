@@ -1,10 +1,13 @@
-import { mkdirSync } from 'node:fs'
+import { registerWorktrees } from './fixtures/delivery.ts'
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { key, type Trigger } from '../src/core/index.ts'
 import { githubKind, githubRepositoryContexts, pollRound, watchGithub } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
-import { apply as applyLocal, LOCAL } from '../src/sources/local.ts'
+import { apply as applyLocal, LOCAL, localReply } from '../src/sources/local.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 const PRIMARY = 'acme/widgets', SECONDARY = 'acme/docs', OUTSIDE = 'outside/private'
@@ -68,9 +71,9 @@ function fakeGithub() {
         return list(items)
       }
       if (path === 'commits/main') return JSON.stringify({ sha: HEAD })
-      if (path === `commits/${HEAD}/check-runs`) return JSON.stringify([{ check_runs: [{ name: `${repo}-checks`, status: 'completed',
+      if (/^commits\/[a-f0-9]+\/check-runs$/.test(path)) return JSON.stringify([{ check_runs: [{ name: `${repo}-checks`, status: 'completed',
         conclusion: checks.get(repo) ?? 'success' }] }])
-      if (path === `commits/${HEAD}/statuses`) return list([])
+      if (/^commits\/[a-f0-9]+\/statuses$/.test(path)) return list([])
     }
     unexpected.push(args.join(' '))
     throw new Error(`Unexpected gh command: ${args.join(' ')}`)
@@ -146,7 +149,248 @@ async function localDispatch(h: Host) {
 const repositoryOf = (h: Host, id: string) =>
   h.runtime.ticketEnvironment(h.runtime.store.tickets.get(id)!).find(item => item.key === 'DSH_SUPERAGENT_GITHUB_REPOSITORY')?.value
 
+async function deliveryFixture() {
+  const gh = fakeGithub(), h = await start(gh), dispatch = await localDispatch(h)
+  const trigger = await dispatch('Update widgets and docs together')
+  const { ticket: card } = await h.route(acceptArgs(trigger, 'pair')) as { ticket: { ticket_id: string } }
+  await h.runtime.idle()
+  const id = card.ticket_id, session = `worker-${id}`
+  const execution = h.runtime.store.tickets.get(id)!.execution!
+  const { branch } = execution
+  for (const repository of REPOSITORIES) {
+    const pr = pull(repository, 42, 'agent-bot', branch)
+    pr.head.sha = 'a'.repeat(40)
+    gh.details.set(`${repository}/pulls/42`, pr)
+    gh.details.set(`${repository}/issues/42`, { ...pr, pull_request: { url: pr.html_url } })
+  }
+  const register = () => registerWorktrees(h, execution, REPOSITORIES)
+  const submit = (acceptance: object, pr_number?: number, state = 'progress') => h.runTool(session, 'orchestrator_report',
+    { state, summary: 'Update deliveries', acceptance, pr_number })
+  const bind = (repository: string) => submit({ item: { id: basename(repository), repository, criterion: 'updated', endpoint: 'merged' },
+    evidence: { id: basename(repository), version: 'a'.repeat(40), revision: 1, kind: 'verification', receipt: 'passed' } }, 42)
+  const read = () => h.runTool(session, 'orchestrator_read', { resource: `ticket/${id}` })
+  return { gh, h, id, register, submit, bind, read, session, trigger }
+}
+
 describe('GitHub multi-repository Runtime', () => {
+  it('rehashes a registered local artifact before accepting ready', async () => {
+    const { h, id, session, submit } = await deliveryFixture()
+    const local = join(realpathSync(h.directory), 'local-artifacts')
+    mkdirSync(local)
+    const root = h.runtime.store.tickets.get(id)!.execution!.directory
+    writeFileSync(join(root, '.repos.tsv'), `manual\t本地目录，直接修改\t${local}\t—\t—\n`)
+    const path = join(local, 'guide.txt')
+    writeFileSync(path, 'reviewed')
+    const fingerprint = createHash('sha256').update('reviewed').digest('hex')
+    await submit({ item: { id: 'guide', repository: 'manual', criterion: 'reviewed', endpoint: 'artifact', artifact: 'guide.txt', fingerprint },
+      evidence: { id: 'guide', revision: 1, version: fingerprint, kind: 'verification', receipt: 'tested' } })
+    const ready = () => h.runTool(session, 'orchestrator_report', { state: 'ready', summary: 'Ready' })
+    await submit({ seal: true })
+    const row = `manual\t本地目录，直接修改\t${local}\t—\t—\n`
+    writeFileSync(join(root, '.repos.tsv'), row + 'another\tPR\tanother\tmain\torigin/main')
+    await expect(ready()).rejects.toThrow(/branch/)
+    expect((await h.api('GET', `tickets/${id}`)).body).toMatchObject({ acceptance: { items: [{ revision: 1, evidence: [{ receipt: 'tested' }] }] } })
+    writeFileSync(join(root, '.repos.tsv'), row)
+    writeFileSync(path, 'changed')
+    await expect(ready()).rejects.toThrow(/fingerprint/i)
+    expect((await h.api('GET', `tickets/${id}`)).body).toMatchObject({ acceptance: { status: 'pending', items: [{ evidence: [], revision: 2 }] } })
+    writeFileSync(path, 'reviewed')
+    await expect(ready()).rejects.toThrow(/incomplete/)
+    await submit({ evidence: { id: 'guide', revision: 2, version: fingerprint, kind: 'verification', receipt: 'retested' } })
+    expect(await ready()).toMatchObject({ acceptance: { status: 'met' } })
+  })
+
+  it('allows a checkpoint without opting a lightweight ticket into delivery gates', async () => {
+    const { h, id, session, submit, read } = await deliveryFixture()
+    const checkpoint = { summary: 'verified', verifiedAt: now() }
+    await submit({ checkpoint })
+    expect(await read()).toMatchObject({ checkpoint })
+    expect(await h.runTool(session, 'orchestrator_report', { state: 'ready', summary: 'done' })).toMatchObject({ reported: true })
+    expect((await h.api('GET', `tickets/${id}`)).body).toMatchObject({ checkpoint })
+  })
+
+  it('does not end before all planned deliveries are registered', async () => {
+    const { h, register, bind, gh, read } = await deliveryFixture()
+    register(); await bind(PRIMARY)
+    advance()
+    const path = `${PRIMARY}/pulls/42`
+    gh.details.set(path, { ...gh.details.get(path)!, state: 'closed', closed_at: now(), merged: true })
+    await poll(h)
+    expect(await read()).toMatchObject({ acceptance: { status: 'pending', sealed: false } })
+    await bind(SECONDARY)
+  })
+
+  it('rejects missing registration, a different branch and unconfigured PRs without binding or moving the ticket', async () => {
+    const { h, gh, id, register, bind, read } = await deliveryFixture()
+    await expect(bind(SECONDARY)).rejects.toThrow(/repos.tsv/)
+    register()
+    await expect(bind(OUTSIDE)).rejects.toThrow(/not a configured/)
+    await expect(h.runTool(`worker-${id}`, 'orchestrator_report', { state: 'progress', summary: 'local',
+      acceptance: { item: { id: 'docs', repository: SECONDARY, criterion: 'local', endpoint: 'artifact', artifact: 'guide.txt', fingerprint: 'd'.repeat(64) } } })).rejects.toThrow(/local/i)
+    gh.details.get(`${SECONDARY}/pulls/42`)!.head.ref = 'unrelated'
+    await expect(bind(SECONDARY)).rejects.toThrow(/does not belong/)
+    expect(await read()).not.toHaveProperty('acceptance')
+    expect(repositoryOf(h, id)).toBe(PRIMARY)
+  })
+
+  it('reads only the registered PR outside the execution repository', async () => {
+    const { h, session, register, bind } = await deliveryFixture()
+    const read = (n: number) => h.runTool(session, 'orchestrator_read', { resource: `github/repos/${SECONDARY}/pulls/${n}` })
+    register()
+    await expect(read(42)).rejects.toThrow(/different repository/)
+    await bind(SECONDARY)
+    expect(JSON.parse(String((await read(42)).text))).toMatchObject({ url: url(SECONDARY, 42) })
+    await expect(read(43)).rejects.toThrow(/different repository/)
+  })
+
+  it('withdraws result eligibility when a previously ready PR changes', async () => {
+    const { h, id, register, submit, gh } = await deliveryFixture()
+    register()
+    await submit({ item: { id: 'widgets', repository: PRIMARY, criterion: 'ready', endpoint: 'reviewable' },
+      evidence: { id: 'widgets', revision: 1, version: 'a'.repeat(40), kind: 'verification', receipt: 'tested' } }, 42, 'ready')
+    gh.details.get(`${PRIMARY}/pulls/42`)!.head.sha = 'b'.repeat(40)
+    advance(); await poll(h)
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'result', ticket_id: id, text: 'Ready' })).rejects.toThrow(/ready/i)
+    expect(await h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: `ticket/${id}` })).not.toMatchObject({ state: 'person/review' })
+  })
+
+  it('does not require unrelated optional PRs to be available to report ready', async () => {
+    const { gh, h, session, register, submit } = await deliveryFixture()
+    register()
+    await submit({ item: { id: 'docs', required: false, repository: SECONDARY, criterion: 'optional', endpoint: 'merged' } }, 42)
+    await submit({ item: { id: 'widgets', repository: PRIMARY, criterion: 'ready', endpoint: 'reviewable' },
+      evidence: { id: 'widgets', revision: 1, version: 'a'.repeat(40), kind: 'verification', receipt: 'tested' } }, 42)
+    gh.details.delete(`${SECONDARY}/pulls/42`)
+    expect(await h.runTool(session, 'orchestrator_report', { state: 'ready', summary: 'Ready' })).toMatchObject({ acceptance: { status: 'met' } })
+    expect(gh.unexpected).toEqual([])
+  })
+
+  it('does not turn an accepted delivery into a failure because an optional PR closed last', async () => {
+    const { h, id, register, bind, submit, gh } = await deliveryFixture()
+    register(); await bind(PRIMARY)
+    await submit({ item: { id: 'docs', required: false, repository: SECONDARY, criterion: 'optional', endpoint: 'merged' }, seal: true }, 42)
+    for (const repo of REPOSITORIES) {
+      advance()
+      const path = `${repo}/pulls/42`
+      gh.details.set(path, { ...gh.details.get(path)!, state: 'closed', closed_at: now(), merged: repo === PRIMARY })
+      await poll(h)
+    }
+    expect(await h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: `ticket/${id}` })).toMatchObject({ state: 'completed', acceptance: { status: 'met' } })
+    const notices = vi.mocked(h.agents.get(h.runtime.masterId)!.inject).mock.calls.map(args => JSON.stringify(args))
+    expect(notices.filter(text => text.includes('Required deliveries accepted') && text.includes('acme/widgets#42'))).toHaveLength(1)
+  })
+
+  it('retains a remote version change even if the stale report is refused', async () => {
+    const { gh, register, submit, read, bind } = await deliveryFixture()
+    register(); await bind(PRIMARY)
+    gh.details.get(`${PRIMARY}/pulls/42`)!.head.sha = 'c'.repeat(40)
+    await expect(submit({ evidence: { id: 'widgets', revision: 1, version: 'a'.repeat(40), kind: 'verification', receipt: 'old' } })).rejects.toThrow(/stale|changed/i)
+    expect(await read()).toMatchObject({ acceptance: { items: [{ pull: { sha: 'c'.repeat(40) }, evidence: [] }] } })
+  })
+
+  it('refreshes current heads before ready and keeps the unrelated verification across a replacement', async () => {
+    const { h, gh, register, submit, read, session } = await deliveryFixture()
+    register()
+    const a = 'a'.repeat(40), b = 'b'.repeat(40)
+    const verify = (id: string, version: string) => ({ id, revision: 1, version, kind: 'verification', receipt: 'tested' })
+    for (const repository of REPOSITORIES) {
+      const id = basename(repository)
+      await submit({ item: { id, repository, criterion: 'ready for review', endpoint: 'reviewable' }, evidence: verify(id, a), integrationRequired: true }, 42)
+    }
+    const docs = gh.details.get(`${SECONDARY}/pulls/42`)!
+    const replacement = pull(SECONDARY, 43, 'agent-bot', docs.head.ref)
+    replacement.head.sha = a
+    gh.details.set(`${SECONDARY}/pulls/43`, replacement)
+    await submit({ item: { id: 'new-docs', replaces: 'docs', repository: SECONDARY, criterion: 'ready for review', endpoint: 'reviewable' },
+      evidence: verify('new-docs', a) }, 43)
+    const joint = (version: string) => ({ integration: { versions: [{ id: 'widgets', revision: 1, version: a }, { id: 'new-docs', revision: 1, version }], receipt: 'tested together' } })
+    await submit(joint(a))
+    const ready = () => h.runTool(session, 'orchestrator_report', { state: 'ready', summary: 'Ready for review' })
+    replacement.head.sha = b
+    await expect(ready()).rejects.toThrow(/incomplete|changed/)
+    expect(await read()).toMatchObject({ acceptance: { status: 'pending', items: [{ status: 'met' }, { status: 'replaced' }, { status: 'pending' }] } })
+    await submit({ evidence: verify('new-docs', b) })
+    await expect(ready()).rejects.toThrow(/incomplete/)
+    await submit(joint(b))
+    expect(await ready()).toMatchObject({ acceptance: { status: 'met' } })
+  })
+
+  it('notifies an active delegate and rejects stale evidence after a confirmed change', async () => {
+    const { h, trigger, session, register, bind, submit, read } = await deliveryFixture()
+    register(); await bind(PRIMARY); await bind(SECONDARY)
+    await h.controller.create({ sessionId: 'delegate' })
+    const agent = h.agents.get('delegate')!
+    Object.assign((agent as unknown as { session: object }).session, { header: { parentSession: session } })
+    agent.status = 'running'
+    await h.ctx.parallel('agent/created', { agent } as never)
+    const gate = () => h.ctx.waterfall('tools/pre-execute', { agent, name: 'edit', arguments: {},
+      signal: new AbortController().signal } as never, async () => ({ kind: 'allow' as const }))
+    expect(await gate()).toMatchObject({ kind: 'allow' })
+    const origin = h.runtime.store.triggers.get(trigger)!
+    advance()
+    const history = localReply('Old request', origin.threads[0]!.id, '', new Date(Date.parse(origin.at) - 1000).toISOString(), 'history')
+    h.runtime.receive(history); await h.runtime.idle(); h.step(session)
+    await expect(submit({ change: { trigger: history.id, revision: 1, items: ['widgets'], modules: ['color'], requirement: history.text } })).rejects.toThrow(/stale/i)
+    const reply = localReply('Only change widget color', origin.threads[0]!.id, '', now(), 'new-color')
+    h.runtime.receive(reply); await h.runtime.idle()
+    await expect(submit({ seal: true })).rejects.toThrow(/unread/i)
+    await expect(submit({ evidence: { id: 'widgets', revision: 1, version: 'a'.repeat(40), kind: 'verification', receipt: 'too early' } })).rejects.toThrow(/unread/i)
+    h.step(session)
+    const change = { trigger: reply.id, revision: 1, items: ['widgets'], modules: ['color'], requirement: reply.text }
+    await expect(submit({ change: { ...change, trigger } })).rejects.toThrow(/follow-up/)
+    await expect(submit({ change: { ...change, requirement: 'Deploy now' } })).rejects.toThrow(/follow-up/)
+    await expect(submit({ change: { ...change, requirement: 'change widget color' } })).rejects.toThrow(/follow-up/)
+    await submit({ change })
+    expect(await gate()).toMatchObject({ kind: 'deny' })
+    await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'delegate',
+      text: expect.stringContaining('Only change widget color') })))
+    h.step('delegate')
+    expect(await gate()).toMatchObject({ kind: 'allow' })
+    const older = localReply('Earlier choice', origin.threads[0]!.id, '', new Date(Date.parse(reply.at) - 100).toISOString(), 'backfilled')
+    h.runtime.receive(older); await h.runtime.idle(); h.step(session)
+    await expect(submit({ change: { ...change, revision: 2, trigger: older.id, requirement: older.text } })).rejects.toThrow(/stale/i)
+    await expect(submit({ evidence: { id: 'widgets', revision: 1, version: 'a'.repeat(40), kind: 'verification', receipt: 'old' } })).rejects.toThrow(/stale/i)
+    expect(await read()).toMatchObject({ acceptance: { items: [{ revision: 2, evidence: [] }, { revision: 1, evidence: [{ receipt: 'passed' }] }] } })
+  })
+
+  it('only removes a required closure from the decision after the requester withdraws that obligation', async () => {
+    const { gh, h, register, bind, submit, trigger, session, read } = await deliveryFixture()
+    register(); await bind(PRIMARY); await bind(SECONDARY)
+    await submit({ seal: true })
+    for (const repo of REPOSITORIES) {
+      const path = `${repo}/pulls/42`
+      gh.details.set(path, { ...gh.details.get(path)!, state: 'closed', closed_at: now(), merged: repo === PRIMARY })
+    }
+    await poll(h)
+    expect(await read()).toMatchObject({ acceptance: { status: 'decision' } })
+    const original = h.runtime.store.triggers.get(trigger)!
+    advance()
+    const reply = localReply('Docs are optional now', original.threads[0]!.id, '', now(), 'optional')
+    h.runtime.receive(reply); await h.runtime.idle(); h.step(session)
+    await submit({ change: { trigger: reply.id, revision: 1, items: ['docs'], modules: ['guide'], requirement: reply.text,
+      amendments: [{ id: 'docs', required: false }] } })
+    expect(await read()).toMatchObject({ acceptance: { status: 'met', items: [{ status: 'met' }, { required: false, revision: 2 }] } })
+  })
+
+  it.each(REPOSITORIES)('keeps a single partial delivery pending decision when %s closes first', async first => {
+    const { gh, h, id, register, bind, read } = await deliveryFixture()
+    register()
+    await bind(PRIMARY); await bind(SECONDARY)
+    await poll(h)
+    for (const repo of [first, first === PRIMARY ? SECONDARY : PRIMARY]) {
+      advance()
+      const path = `${repo}/pulls/42`
+      gh.details.set(path, { ...gh.details.get(path)!, state: 'closed', closed_at: now(), merged: repo === PRIMARY })
+      await poll(h)
+    }
+    expect(h.runtime.store.tickets.list()).toHaveLength(1)
+    const acceptance = { status: 'decision', partial: true, items: [
+      { repository: PRIMARY, pull: { state: 'merged' } }, { repository: SECONDARY, pull: { state: 'closed' } }] }
+    expect(await read()).toMatchObject({ acceptance })
+    expect((await h.api('GET', `tickets/${id}`)).body).toMatchObject({ acceptance, effectiveRequiredIds: ['widgets', 'docs'] })
+    const notices = vi.mocked(h.agents.get(h.runtime.masterId)!.inject).mock.calls.map(args => JSON.stringify(args))
+    expect(notices.filter(text => text.includes('acme/docs#42') && text.includes('replacement'))).toHaveLength(1)
+  })
   it('isolates two #42 requests, workers, reads, replies, PR reviews, CI and closure while rejecting other input', async () => {
     const gh = fakeGithub(), h = await start(gh), { runtime } = h
     for (const repo of REPOSITORIES) {
