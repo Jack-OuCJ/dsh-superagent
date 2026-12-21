@@ -1,8 +1,8 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { UserError, liveTicket, threadKey, type EngineForExecutor, type Ticket } from '../../core/index.ts'
-import { IM_WORDS, sameName } from '../../infra/text.ts'
-import { chooseExecutionRepository, claimPull, readPull, threadInScope, ticketScopeOf } from '../../sources/github-pull.ts'
+import { UserError, followupOwners, key, liveTicket, threadKey, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { checkedImText, IM_WORDS, sameName } from '../../infra/text.ts'
+import { chooseExecutionRepository, claimPull, readPull, threadInScope, ticketScopeOf, type Pull } from '../../sources/github-pull.ts'
 import { githubThreadAddress, SOURCE } from '../../sources/github-trigger.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
@@ -56,6 +56,35 @@ function withRepository(ticket: Ticket, repository: string | undefined): Ticket 
   const { repository: _old, ...execution } = ticket.execution
   return { ...ticket, execution: repository ? { ...execution, repository } : execution }
 }
+const HandoffSchema = z.strictObject({
+  trigger_id: z.string().min(1).describe('Original Dispatcher request or follow-up explicitly asking to stop at a code-only draft.'),
+  verified: z.string().trim().min(1).max(500).describe('Short public description of actual checks and results.'),
+  unverified: z.string().trim().min(1).max(500).describe('Short public description of checks not performed.'),
+})
+
+/** The host, not a second model turn, addresses and formats the one requested draft receipt. */
+function draftReceipt(host: ExecutorToolsHost, ticket: Ticket, pull: Pull | undefined, input: z.infer<typeof HandoffSchema>) {
+  const origin = host.store.triggers.get(ticket.origin.triggerId), request = host.store.triggers.get(input.trigger_id)
+  const channel = origin?.channel
+  if (ticket.review || ticket.mandate.strength !== 'explicit' || channel?.source !== 'local' || !channel.address.session
+    || !request?.human || request.channel?.thread !== channel.thread || request.channel.address.session !== channel.address.session
+    || (request.meta.targetTicket && request.meta.targetTicket !== ticket.id)
+    || (request.id !== origin?.id && !followupOwners(request, host.store).includes(ticket.id))) {
+    throw new Error('Handoff requires an explicit request in this ticket’s original Dispatcher conversation')
+  }
+  if (ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context
+    && (ticket.undelivered.includes(input.id) || input.readAt === null))) {
+    throw new Error('Read pending human messages before submitting a Dispatcher draft')
+  }
+  if (pull?.state !== 'open' || !pull.draft || pull.merged) throw new Error('Handoff requires pr_number for an open draft PR')
+  const link = `[PR #${pull.number}](${pull.html_url})`
+  const text = /\p{Script=Han}/u.test(request.text)
+    ? `已按约提交草稿 ${link}，仅供查看代码。已验证：${input.verified}。未验证：${input.unverified}。`
+    : `Draft ${link} submitted for code inspection only. Verified: ${input.verified}. Not verified: ${input.unverified}.`
+  return { id: key('draft-handoff', ticket.id, request.id), channel, ticketId: ticket.id, kind: 'reply' as const,
+    sourceOnly: true as const, text: checkedImText(text) }
+}
+
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
   return [
@@ -118,9 +147,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
+      description: 'Report progress, ready, blocked, failed or dropped. Only for an explicitly requested Dispatcher code-only draft, use handoff with pr_number and verification details.',
       schema: z.object({
-        state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
+        state: z.enum(['progress', 'handoff', 'ready', 'blocked', 'failed', 'dropped']),
+        handoff: HandoffSchema.optional(),
         summary: z.string().min(1),
         ...ticket.review ? { review: ReviewSchema.optional().describe('Publish an independent review with state=ready and pr_number. Keep the full report and JSON in summary.') } : {},
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
@@ -132,12 +162,18 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        if ((args.state === 'handoff') !== !!args.handoff || (args.handoff && (args.human_action || args.reply_to_trigger_id || args.question_for_trigger_id))) {
+          throw new Error('Use handoff only with state=handoff, separately from questions and answers')
+        }
         const change = args.repository !== undefined ? repositoryChange(host.github, current, args.repository) : undefined
         const target = change ? withRepository(current, change.repository) : current
         const github = args.pr_number != null ? executionGithub(host.github, target) : undefined
         const pull = github && args.pr_number != null ? await readPull(github, args.pr_number, signal) : undefined
         // Record the repository, claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
+          const receipt = args.handoff && draftReceipt(host, host.store.tickets.get(ticketId)!, pull, args.handoff)
+          const previous = receipt && host.store.replyStatus(receipt.id)
+          if (previous) return { reported: true, notification: 'source', status: previous, reused: true }
           // The ticket may have followed a PR while the PR was read: check the move again.
           const moved = args.repository !== undefined ? repositoryChange(host.github, host.store.tickets.get(ticketId) ?? current, args.repository) : undefined
           if (moved) host.engine.executionRepository(ticketId, moved.repository)
@@ -148,6 +184,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
           host.reported?.(updated)
+          if (receipt) {
+            host.github.notify(receipt)
+            return { reported: true, notification: 'source', status: host.store.replyStatus(receipt.id) }
+          }
           if (args.review) {
             if (args.state !== 'ready' || report.answers) throw new UserError('notReady')
             return publishReview(host, updated, pull, ReviewSchema.parse(args.review))

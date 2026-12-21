@@ -1,7 +1,7 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
+import { holdsAutomatic, latestAssignment, liveTicket, runningAssignment } from './model.ts'
 import type { ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -81,7 +81,7 @@ export class Assignments extends EnginePart {
   }
   /**
    * Handles a running assignment interrupted by a host restart: restarts it with a recovery note unless its latest report is
-   * `waiting`, `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its
+   * `waiting`, `handoff`, `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its
    * session and flushes any waiting undelivered inputs.
    */
   interrupted(ticketId: string, assignmentId: string): void {
@@ -90,7 +90,7 @@ export class Assignments extends EnginePart {
     if (!ticket || !running) return
     const report = running.report
     const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
-    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
+    const settled = !!report && ['waiting', 'handoff', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
     if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
   }
@@ -103,7 +103,8 @@ export class Assignments extends EnginePart {
   report(ticketId: string, report: WorkerReport): Ticket {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
-    if (report.question && (report.state === 'ready' || report.answers)) throw new UserError('questionWithResult')
+    const result = report.state === 'ready' || report.state === 'handoff'
+    if (report.question && (result || report.answers)) throw new UserError('questionWithResult')
     if (report.askedBy && !report.question) throw new UserError('askerWithoutQuestion')
     const person = (id: string, channel: boolean) => {
       const trigger = this.repo.triggers.get(id)
@@ -120,7 +121,7 @@ export class Assignments extends EnginePart {
       ...report.retryRequested ? { retryRequested: true as const } : {}, ...report.askedBy ? { triggerId: report.askedBy } : {} })
     const replace = report.question !== previous?.question || !!report.retryRequested !== !!previous?.retryRequested
     const asked = report.question && replace ? ask(report.question) : previous
-    const attention = report.question === null || report.state === 'ready' ? undefined : asked
+    const attention = report.question === null || result ? undefined : asked
     if (attention?.retryRequested) {
       // Keep the old question's delivery receipt and position in the source queue.
       if (previous && !previous.retryRequested) ticket.deferredAttention = previous
@@ -138,7 +139,7 @@ export class Assignments extends EnginePart {
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
-    if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
+    if (holdsAutomatic(report.state)) ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome

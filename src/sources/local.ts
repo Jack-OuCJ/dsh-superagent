@@ -9,7 +9,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { key, liveTicket, type ChannelRef, type OutboundMessage, type Ticket, type Trigger } from '../core/index.ts'
+import { key, liveTicket, ticketStage, type ChannelRef, type OutboundMessage, type Ticket, type Trigger } from '../core/index.ts'
 import { family } from '../kv.ts'
 import { sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
@@ -110,7 +110,7 @@ export interface DispatcherThread {
   thread: string
   title: string
   trigger_id: string
-  tickets: { ticket_id: string; title: string; state: 'open' | 'ended'; question?: string }[]
+  tickets: { ticket_id: string; title: string; state: 'open' | 'ended'; stage?: 'handoff'; question?: string }[]
 }
 /** The tickets that follow a Thread, or that it started, each once. */
 function threadTickets(ctx: Pick<SourceContext, 'threads' | 'tickets'>, thread: string): Ticket[] {
@@ -124,8 +124,12 @@ export function dispatcherThreads(ctx: Pick<SourceContext, 'threads' | 'tickets'
     thread: `${LOCAL}:${thread}`,
     title: String(ctx.threads.get(`${LOCAL}:${thread}`)?.meta.label ?? ''),
     trigger_id: key(LOCAL, thread),
-    tickets: threadTickets(ctx, thread).map(ticket => ({ ticket_id: ticket.id, title: ticket.title, state: liveTicket(ticket) ? 'open' as const : 'ended' as const,
-      ...ticket.attention ? { question: ticket.attention.question } : {} })),
+    tickets: threadTickets(ctx, thread).map(ticket => {
+      const stage = ticketStage(ticket)
+      return { ticket_id: ticket.id, title: ticket.title, state: liveTicket(ticket) ? 'open' as const : 'ended' as const,
+        ...stage.stage === 'person' && stage.action === 'handoff' ? { stage: 'handoff' as const } : {},
+        ...ticket.attention ? { question: ticket.attention.question } : {} }
+    }),
   }))
 }
 

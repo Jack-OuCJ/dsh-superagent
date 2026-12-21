@@ -213,9 +213,10 @@ export interface Decision {
 export type AssignmentState = 'pending' | 'running' | 'ended'
 /**
  * What an Assignment reports: work is in progress (`progress`), its worker waits for a Trigger (`waiting`), a result is
- * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
+ * ready (`ready`), the requested code-only draft was submitted (`handoff`),
+ * a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
  */
-export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
+export type ReportState = 'progress' | 'waiting' | 'handoff' | 'ready' | 'blocked' | 'failed' | 'dropped'
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
@@ -368,12 +369,14 @@ export function readUntil(ticket: Pick<Ticket, 'assignments'>, progress = true):
   const report = ticket.assignments.findLast(assignment => assignment.report && (progress || assignment.report.state !== 'progress'))?.report
   return [report?.at ?? '', ...ticket.assignments.map(assignment => assignment.idleAt ?? '')].reduce((a, b) => a > b ? a : b)
 }
+/** These reports suspend automated work until a human follow-up. */
+export const holdsAutomatic = (state?: ReportState) => state === 'handoff' || state === 'blocked' || state === 'failed'
 /**
- * Whether a ticket waits for a person: its latest Assignment reported blocked or failed, and no person's message reached it
- * since. A later report that is neither, a person's message, or a retry, which starts a new Assignment, lifts it.
+ * Whether a ticket waits for a person: its latest Assignment reported a draft handoff, blocked or failed, and no person's message reached it
+ * since. A later report outside those states, a person's message, or a retry, which starts a new Assignment, lifts it.
  */
 export function waitsForPerson(ticket: Ticket): boolean {
   const report = latestAssignment(ticket)?.report
-  if (report?.state !== 'blocked' && report?.state !== 'failed') return false
+  if (!report || !holdsAutomatic(report.state)) return false
   return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
 }

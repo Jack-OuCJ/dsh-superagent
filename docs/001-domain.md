@@ -109,4 +109,4 @@ A reference list of the terms this and the later documents use, with their Chine
 | Decision | accept 接单 · stop 停止 · ignore 忽略 · unavailable 未完成 |
 | Strength | explicit 明确 · inferred 推断 |
 | Assignment | pending 待启动 · running 执行中 · ended 已结束 |
-| Report | progress 进展 · waiting 等待 · ready 就绪 · blocked 受阻 · failed 失败 · dropped 无需处理 |
+| Report | progress 进展 · waiting 等待 · handoff 已交稿 · ready 就绪 · blocked 受阻 · failed 失败 · dropped 无需处理 |

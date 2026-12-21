@@ -300,7 +300,7 @@ export class Runtime extends Service implements SourceHost {
         problem: () => ctx.logger.warn('dsh-superagent: deployment evidence unavailable; reconciliation pending') }, machine.stateDir)
       this.toolHost = { release: this.releases, reported: ticket => {
         const report = latestAssignment(ticket)?.report
-        if (report && ['ready', 'blocked', 'failed'].includes(report.state)) {
+        if (report && ['ready', 'handoff', 'blocked', 'failed'].includes(report.state)) {
           if (report.state !== 'ready') store.afterCommit(() => { pausedWorkers.add(ticket.id) })
           observed(ticket, report.state === 'ready' ? 'ticket.ready' : 'ticket.paused', { at: report.at, status: report.state })
         }
