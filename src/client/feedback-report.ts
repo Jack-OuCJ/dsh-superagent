@@ -56,6 +56,12 @@ export function value(p: Period, metric: typeof efficiency[number]) {
 }
 export type Report = z.infer<typeof report>
 
+export async function fingerprint(input: unknown) {
+  const bytes = new TextEncoder().encode(JSON.stringify(input))
+  const hash = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('')
+}
+
 export async function openReport(files: File[]): Promise<Report> {
   if (files.length > 101 || files.reduce((sum, file) => sum + file.size, 0) > 8 * 1024 * 1024) throw new Error('Oversized report')
   const data: unknown[] = await Promise.all(files.map(async file => JSON.parse(await file.text())))
