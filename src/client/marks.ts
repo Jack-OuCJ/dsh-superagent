@@ -11,7 +11,7 @@ export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ende
     case 'ended': return { label: valueLabel(t, 'outcome', ticket.ended?.outcome), tone: 'neutral', dot: 'idle', icon: 'stop' }
     case 'person': {
       const action = ticket.action
-      const icon: IconName = action === 'review' ? 'review' : action === 'failed' ? 'alert' : action === 'blocked' ? 'blocked'
+      const icon: IconName = action === 'review' || action === 'handoff' ? 'review' : action === 'failed' ? 'alert' : action === 'blocked' ? 'blocked'
         : action === 'delivery' ? 'inbox' : 'ask'
       return { label: t(`stage.${action}`), tone: action === 'failed' ? 'danger' : 'warning', dot: action === 'failed' ? 'error'
         : 'warning', icon }
@@ -22,7 +22,7 @@ export function ticketMark(t: T, ticket: TicketStage & Pick<TicketSummary, 'ende
   }
 }
 export const reportDot = (report: string | undefined): DotState => report === 'failed' ? 'error'
-  : report === 'blocked' || report === 'waiting' ? 'warning' : report === 'ready' ? 'done' : 'ongoing'
+  : report === 'handoff' || report === 'blocked' || report === 'waiting' ? 'warning' : report === 'ready' ? 'done' : 'ongoing'
 
 const THREAD_MARKS: Record<ThreadRow['stage'], Omit<Mark, 'label' | 'tone'> & { label: DshSuperagentKey }> = {
   error: { dot: 'error', icon: 'alert', label: 'threadPollFailed' },

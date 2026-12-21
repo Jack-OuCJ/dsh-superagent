@@ -328,6 +328,7 @@ const TEXT = {
   'report.running': ['执行中', 'running'],
   'report.progress': ['进展', 'progress'],
   'report.waiting': ['等待', 'waiting'],
+  'report.handoff': ['已交稿', 'draft submitted'],
   'report.ready': ['就绪', 'ready'],
   'report.blocked': ['受阻', 'blocked'],
   'report.failed': ['失败', 'failed'],
@@ -395,6 +396,7 @@ const TEXT = {
   stopHint: ['停止后当前派工结束，Session 和执行目录保留；停止收回授权，之后线程里的消息不再恢复它，要继续需要重新接单。', 'Stopping ends the current Assignment; its Session and directory stay. Stopping withdraws its Mandate: later messages on its Threads do not resume it, and continuing needs a new accept.'],
   idleHint: ['执行器结束了当前回合，没有提出问题；这些工单订阅的线程收到新触发时继续。', 'The Executor ended its turn without asking anything; a new Trigger on a subscribed Thread resumes it.'],
   'stage.answer': ['待回答', 'Awaiting answer'],
+  'stage.handoff': ['已交稿', 'Draft submitted'],
   'stage.review': ['待验收', 'Awaiting review'],
   'stage.blocked': ['待处理受阻', 'Blocked'],
   'stage.failed': ['待处理失败', 'Failed'],
@@ -769,6 +771,10 @@ const TEXT = {
   'userError.workerDecides': ['这条消息已通过所在线程送达工单 {tickets}：由工单的执行器判断它是否属于这个工单，不属于的会被交回，之后作为候选到达。只有停止例外，用 orchestrator_route 并把 kind 设为 stop。', USER_ERRORS.workerDecides[1]],
   'userError.ackNoChannel': ['确认需要一条已派给这个执行器、由人发出的原始消息。', USER_ERRORS.ackNoChannel[1]],
   'userError.ackNotPerson': ['请使用最初那条人发的触发，而不是机器人、CI 或执行器的报告。', USER_ERRORS.ackNotPerson[1]],
+  'userError.handoffSource': ['交稿需要本工单原派单会话中的明确人工指令。', USER_ERRORS.handoffSource[1]],
+  'userError.handoffUnread': ['请先读完待处理的人工消息再交稿。', USER_ERRORS.handoffUnread[1]],
+  'userError.handoffPull': ['交稿需要提供开放草稿 PR 的编号，重试时必须使用同一张 PR。', USER_ERRORS.handoffPull[1]],
+  'userError.handoffFields': ['交稿详情只能和交稿状态一起使用，提问或回答请分开报告。', USER_ERRORS.handoffFields[1]],
   'userError.notReady': ['工单还不能交付。进展只在内部保留，等待经过验证的就绪报告；不要把进展当作回答，也不要通过其他渠道发送。', USER_ERRORS.notReady[1]],
   'userError.notAttention': ['待人工决定的消息需要在 human_action 中写明工单当前待人工决定的问题。日常未完成的工作只在内部保留。', USER_ERRORS.notAttention[1]],
   'userError.notQuestion': ['回答必须针对最初由人提出的问题，而不是执行器报告或自动触发。', USER_ERRORS.notQuestion[1]],
@@ -822,8 +828,8 @@ export const GLOSSARY = {
 } as const
 export const GLOSSARY_VALUES = {
   decision: ['decision.accept', 'decision.reopen', 'decision.stop', 'decision.ignore', 'decision.unavailable'], strength: ['strength.explicit', 'strength.inferred'],
-  ticket: ['stage.answer', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.delivery', 'stage.queued', 'stage.working', 'stage.idle', 'ticket.ended'],
-  assignment: ['assignment.pending', 'assignment.running', 'assignment.ended'], report: ['report.progress', 'report.waiting', 'report.ready', 'report.blocked', 'report.failed', 'report.dropped'],
+  ticket: ['stage.answer', 'stage.handoff', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.delivery', 'stage.queued', 'stage.working', 'stage.idle', 'ticket.ended'],
+  assignment: ['assignment.pending', 'assignment.running', 'assignment.ended'], report: ['report.progress', 'report.waiting', 'report.handoff', 'report.ready', 'report.blocked', 'report.failed', 'report.dropped'],
 } as const
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {

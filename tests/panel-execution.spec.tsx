@@ -133,6 +133,18 @@ it('links a question to its Channel, folds consecutive automated messages among 
   expect(document.querySelector('[role="tooltip"]')).toBeNull()
 })
 
+it('labels a submitted draft as handed off, including the latest assignment indicator', async () => {
+  const t1 = server.ticketDetails.t1!, atTime = '2026-09-22T00:06:00Z'
+  server.ticketDetails.t1 = { ...t1, stage: 'person', action: 'handoff', assignments: [
+    { id: 'previous', state: 'ended', createdAt: t1.createdAt },
+    { id: 'latest', state: 'running', createdAt: t1.createdAt, turnEndedAt: atTime, report: { state: 'handoff', at: atTime, summary: 'Draft' } },
+  ] }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe('已交稿')
+  expect(all('.dt-disclosure-body .dt-dot-wrap').map(dot => dot.getAttribute('aria-label'))).toContain('已交稿')
+})
+
 it('offers a Ticket awaiting review its review place and Session in the page head', async () => {
   const t1 = server.ticketDetails.t1!
   server.ticketDetails.t1 = { ...t1, stage: 'person', action: 'review', threads: [threadSummary(),

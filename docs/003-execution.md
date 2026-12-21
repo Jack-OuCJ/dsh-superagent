@@ -11,12 +11,13 @@ Each open Ticket has one stage, determined by what it is waiting for. Read the t
 | person / delivery | Delivering an Input to the Executor Session failed; it is retried after 2 seconds, then after a delay that doubles up to a minute, and a success, a new Assignment or the Ticket's end clears it | Input undelivered |
 | person / answer | It has an Attention | Awaiting answer |
 | person / review | The latest Report is `ready` | Awaiting review |
+| person / handoff | The latest Report is `handoff` and no person has followed up since | Draft submitted |
 | person / blocked, failed | The latest Report is `blocked` or `failed`, and no person's message reached the Ticket since | Blocked · Failed |
 | working / queued | No Assignment, or a pending one | Queued |
 | idle | The latest Report is `waiting`, or the Assignment ended | Waiting for a Trigger |
 | working | Everything else | Working |
 
-A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`.
+A `person` stage means the Ticket cannot continue without human input. A new human message releases a `handoff`, `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`.
 
 An `idle` Ticket has finished its turn without an outstanding question. A Trigger on a subscribed Thread can continue it.
 
@@ -40,7 +41,7 @@ When a turn ends with shell jobs or subagents still running, the Ticket keeps it
 
 After each turn, background work has at most 30 minutes to finish. At that limit, shell jobs are killed and the Ticket is reported waiting. The report includes the Executor's last words and which jobs were killed or subagents remain active. Subagents are allowed to continue. The Executor reads killed-job results on its next turn.
 
-A handoff to a person frees the slot immediately and leaves the Report in effect. This applies after a `ready` Report or a question, unless another Input arrived since, and after any `blocked` or `failed` Report.
+A handoff to a person frees the slot immediately and leaves the Report in effect. This applies after a `ready` Report or a question, unless another Input arrived since, and after a `handoff`, `blocked` or `failed` Report until a person follows up.
 
 At handoff, subagents stop. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 30-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
 
@@ -153,6 +154,8 @@ Chat Channels receive one final notice about the pull-request outcome. GitHub al
 
 "Awaiting review" therefore means a `ready` Report with a pull request.
 
+**Draft submitted** is not ready. When the Dispatcher requester explicitly sets code inspection as the endpoint, even mid-task, the Worker reports `handoff` with `pr_number` and `handoff: {trigger_id, verified, unverified}`. The host checks the human request belongs to the original Dispatcher conversation and the open draft belongs to the Ticket. In the same transaction it queues the PR link and verification limits once per Ticket and request, without forwarding the internal summary or granting `purpose=result`. Automatic inputs wait for a human follow-up. Ordinary work-in-progress drafts and blockers grant no such delivery.
+
 ### Follow-ups and context Threads
 
 GitHub Thread keys use `github:<number>` for the primary repository and `github:<owner>/<repo>:<number>` for additional repositories. For example, `github:42` and `github:acme/gadgets:42` are separate Threads.
@@ -205,7 +208,7 @@ The Executor model applies only when a Session is created; an existing Session k
 
 Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
 
-Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too.
+Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too. A draft handoff stays settled until a human follow-up, even if context-only messages reached the Worker.
 
 Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
 

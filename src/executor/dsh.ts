@@ -510,13 +510,13 @@ export class DshExecutor implements Executor {
   }
   /**
    * After the ending transaction commits (so a rollback leaves the worker working, and a launch the same transaction queued
-   * starts after it): ends the look at its background work, cancels its turn unless its last word was a `ready` or `dropped`
+   * starts after it): ends the look at its background work, cancels its turn unless its last word was a `ready`, `handoff` or `dropped`
    * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
-    const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
+    const ownTurn = (report?.state === 'ready' || report?.state === 'handoff' || report?.state === 'dropped') && !busy
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
       this.transient.delete(`launch:${assignment.id}`)
