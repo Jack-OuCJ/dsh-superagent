@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, latestAssignment, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, holdsAutomatic, key, latestAssignment, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -300,7 +300,7 @@ export class Runtime extends Service implements SourceHost {
         problem: () => ctx.logger.warn('dsh-superagent: deployment evidence unavailable; reconciliation pending') }, machine.stateDir)
       this.toolHost = { release: this.releases, reported: ticket => {
         const report = latestAssignment(ticket)?.report
-        if (report && ['ready', 'handoff', 'blocked', 'failed'].includes(report.state)) {
+        if (report && (report.state === 'ready' || holdsAutomatic(report.state))) {
           if (report.state !== 'ready') store.afterCommit(() => { pausedWorkers.add(ticket.id) })
           observed(ticket, report.state === 'ready' ? 'ticket.ready' : 'ticket.paused', { at: report.at, status: report.state })
         }

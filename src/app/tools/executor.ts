@@ -70,13 +70,13 @@ function draftReceipt(host: ExecutorToolsHost, ticket: Ticket, pull: Pull | unde
     || !request?.human || request.channel?.thread !== channel.thread || request.channel.address.session !== channel.address.session
     || (request.meta.targetTicket && request.meta.targetTicket !== ticket.id)
     || (request.id !== origin?.id && !followupOwners(request, host.store).includes(ticket.id))) {
-    throw new Error('Handoff requires an explicit request in this ticket’s original Dispatcher conversation')
+    throw new UserError('handoffSource')
   }
   if (ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context
     && (ticket.undelivered.includes(input.id) || input.readAt === null))) {
-    throw new Error('Read pending human messages before submitting a Dispatcher draft')
+    throw new UserError('handoffUnread')
   }
-  if (pull?.state !== 'open' || !pull.draft || pull.merged) throw new Error('Handoff requires pr_number for an open draft PR')
+  if (pull?.state !== 'open' || !pull.draft || pull.merged) throw new UserError('handoffPull')
   const link = `[PR #${pull.number}](${pull.html_url})`
   const text = /\p{Script=Han}/u.test(request.text)
     ? `已按约提交草稿 ${link}，仅供查看代码。已验证：${input.verified}。未验证：${input.unverified}。`
@@ -163,7 +163,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         if ((args.state === 'handoff') !== !!args.handoff || (args.handoff && (args.human_action || args.reply_to_trigger_id || args.question_for_trigger_id))) {
-          throw new Error('Use handoff only with state=handoff, separately from questions and answers')
+          throw new UserError('handoffFields')
         }
         const change = args.repository !== undefined ? repositoryChange(host.github, current, args.repository) : undefined
         const target = change ? withRepository(current, change.repository) : current
@@ -172,13 +172,13 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         // Record the repository, claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           const receipt = args.handoff && draftReceipt(host, host.store.tickets.get(ticketId)!, pull, args.handoff)
-          const previous = receipt && host.store.replyStatus(receipt.id)
-          if (previous) return { reported: true, notification: 'source', status: previous, reused: true }
           // The ticket may have followed a PR while the PR was read: check the move again.
           const moved = args.repository !== undefined ? repositoryChange(host.github, host.store.tickets.get(ticketId) ?? current, args.repository) : undefined
           if (moved) host.engine.executionRepository(ticketId, moved.repository)
           const refused = github && pull && claimPull(github, ticketId, pull)
           if (refused) throw new Error(refused)
+          const previous = receipt && host.store.replyStatus(receipt.id)
+          if (previous) return { reported: true, notification: 'source', status: previous, reused: true }
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }

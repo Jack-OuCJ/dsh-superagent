@@ -1,7 +1,7 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { holdsAutomatic, latestAssignment, liveTicket, runningAssignment } from './model.ts'
+import { holdsAutomatic, latestAssignment, liveTicket, runningAssignment, waitsForPerson } from './model.ts'
 import type { ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -75,7 +75,7 @@ export class Assignments extends EnginePart {
   }
   deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
     const ticket = this.running(ticketId, assignmentId)
-    if (!ticket) return
+    if (!ticket || (!ticket.undelivered.length && latestAssignment(ticket)?.report?.state === 'handoff')) return
     ticket.delivery = { error: error.slice(0, 300), at: this.now() }
     this.repo.tickets.save(ticket)
   }
@@ -90,7 +90,8 @@ export class Assignments extends EnginePart {
     if (!ticket || !running) return
     const report = running.report
     const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
-    const settled = !!report && ['waiting', 'handoff', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
+    const settled = (!busy && (report?.state === 'waiting' || report?.state === 'ready' || holdsAutomatic(report?.state)))
+      || (report?.state === 'handoff' && waitsForPerson(ticket))
     if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
   }
@@ -139,7 +140,10 @@ export class Assignments extends EnginePart {
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
-    if (holdsAutomatic(report.state)) ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
+    if (holdsAutomatic(report.state)) {
+      ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
+      if (report.state === 'handoff' && !ticket.undelivered.length) delete ticket.delivery
+    }
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome

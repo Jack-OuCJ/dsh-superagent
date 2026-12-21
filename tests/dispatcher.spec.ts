@@ -143,6 +143,9 @@ it('delivers the agreed draft once to the originating Dispatcher before merge, w
   const handoff = { trigger_id: change.trigger_id, verified: '353 项单测通过', unverified: '界面和模型实测' }
   await report({ state: 'handoff', handoff })
   await report({ state: 'handoff', handoff: { ...handoff, verified: 'Rephrased' } })
+  vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, html_url: 'https://github.com/acme/widgets/pull/43',
+    head: { ...draft.head, ref: 'other' } })
+  await expect(report({ state: 'handoff', handoff, pr_number: 43 })).rejects.toThrow('does not belong')
   const agent = h.agents.get(worker)!
   agent.status = 'idle'
   h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
@@ -170,14 +173,14 @@ it('keeps ordinary drafts and blockers silent and rejects invalid handoffs witho
   const handoff = { trigger_id: t.triggerId, verified: 'Tests passed', unverified: 'UI' }
   const submit = { state: 'handoff', handoff, pr_number: 42 }
   vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
-  await expect(report({ ...submit, handoff: { ...handoff, trigger_id: foreign.trigger_id } })).rejects.toThrow('Dispatcher')
+  await expect(report({ ...submit, handoff: { ...handoff, trigger_id: foreign.trigger_id } })).rejects.toMatchObject({ code: 'handoffSource' })
   await expect(report({ ...submit, human_action: 'Ready?' })).rejects.toThrow()
   await expect(report({ ...submit, reply_to_trigger_id: t.triggerId })).rejects.toThrow()
-  await expect(report({ ...submit, state: 'blocked' })).rejects.toThrow()
+  await expect(report({ ...submit, state: 'blocked' })).rejects.toMatchObject({ code: 'handoffFields' })
   await expect(report({ ...submit, pr_number: null })).rejects.toThrow()
   await expect(report({ ...submit, handoff: { ...handoff, unverified: '' } })).rejects.toThrow()
   vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, draft: false })
-  await expect(report(submit)).rejects.toThrow('draft PR')
+  await expect(report(submit)).rejects.toMatchObject({ code: 'handoffPull' })
   expect(h.runtime.store.tickets.get(t.ticketId)?.follows ?? []).toEqual([])
   for (const state of ['progress', 'blocked']) {
     await report({ state, pr_number: 42 })
@@ -197,7 +200,7 @@ it('does not submit against a superseded Dispatcher request', async () => {
   await h.runtime.idle()
   vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
   await expect(h.runTool(t.worker, 'orchestrator_report', { state: 'handoff', summary: 'Draft', pr_number: 42,
-    handoff: { trigger_id: change.trigger_id, verified: 'Tests passed', unverified: 'UI' } })).rejects.toThrow('Dispatcher')
+    handoff: { trigger_id: change.trigger_id, verified: 'Tests passed', unverified: 'UI' } })).rejects.toMatchObject({ code: 'handoffUnread' })
   await h.runtime.sendReplies()
   expect(a.woken()).toEqual([])
 })

@@ -208,7 +208,7 @@ The Executor model applies only when a Session is created; an existing Session k
 
 Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
 
-Assignments that are waiting, handoff, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too.
+Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too. A draft handoff stays settled until a human follow-up, even if context-only messages reached the Worker.
 
 Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
 

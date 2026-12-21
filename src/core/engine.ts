@@ -244,8 +244,8 @@ export class Engine {
   }
   /**
    * Record a report on an open ticket's current Assignment. Its question for a person (`attention`) is asked, kept, or
-   * cleared (`null` or a `ready` report), and a replaced attention question whose reply has not been sent yet is withdrawn
-   * from the outbox. A `blocked` or `failed` report holds back automated inputs until a human message arrives. A `dropped`
+   * cleared (`null`, `handoff` or `ready`), and a replaced attention question whose reply has not been sent yet is withdrawn
+   * from the outbox. A `handoff`, `blocked` or `failed` report holds back automated inputs until a human message arrives. A `dropped`
    * report ends the ticket, and a `ready` report ends it: `completed` without followed Threads, else with the `followsDone`
    * outcome once `followsDone` holds.
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
@@ -258,7 +258,7 @@ export class Engine {
   /**
    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
    * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
-   * Session and state and gets the Inputs that wait for it.
+   * Session and state and gets the Inputs that wait for it. A draft handoff stays settled until a human follow-up.
    */
   assignmentInterrupted(ticketId: string, assignmentId: string): void {
     this.repo.atomic(() => { this.assignments.interrupted(ticketId, assignmentId) })

@@ -52,7 +52,8 @@ function Assignments({ ticket }: { ticket: TicketPageView }) {
   const { t } = usePanel()
   const report = (state: string) => t('assignmentReportShort', { state: valueLabel(t, 'report', state) })
   return <ul className="dt-list">{ticket.assignments.slice().reverse().map((item, index) => <li key={item.id} className="dt-row">
-    <Dot state={item.state === 'running' ? reportDot(item.report?.state) : 'idle'} label={valueLabel(t, 'assignment', item.state)} />
+    <Dot state={item.state === 'running' ? reportDot(item.report?.state) : 'idle'}
+      label={item.turnEndedAt && item.report?.state === 'handoff' ? t('report.handoff') : valueLabel(t, 'assignment', item.state)} />
     <div className="dt-row-main">
       <div className="dt-row-title">{t('assignmentNumber', { number: ticket.assignments.length - index })}</div>
       <div className="dt-row-meta">
