@@ -31,6 +31,24 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.
   }
 }
 
+it('only accepts manual ticket IDs and a separate explicit run confirmation', async () => {
+  const runs: string[] = []
+  const call = serve({ cleanup: { manualItems: () => ({ items: [] }), manualPreview: (tickets: string[]) => ({ tickets }),
+    manualRun: (token: string) => { runs.push(token); return { rows: [] } } } })
+  const preview = 'cleanup/manual/preview', run = 'cleanup/manual/run'
+  expect(await call('GET', 'cleanup/manual')).toEqual({ status: 200, body: { items: [] } })
+  expect(await call('POST', preview, { tickets: ['one'] })).toEqual({ status: 200, body: { tickets: ['one'] } })
+  for (const body of [{ tickets: [] }, { tickets: ['one'], directory: '/work' }, { tickets: ['../other'] }]) {
+    expect((await call('POST', preview, body)).status).toBe(400)
+  }
+  for (const body of [{ token: 'a' }, { token: 'a', confirm: false }, { token: 'a', confirm: true, tickets: ['other'] }]) {
+    expect((await call('POST', run, body)).status).toBe(400)
+  }
+  expect((await call('POST', run, { token: 'a', confirm: true }, { origin: 'https://other.invalid' })).status).toBe(403)
+  expect((await call('POST', run, { token: 'a', confirm: true })).status).toBe(200)
+  expect(runs).toEqual(['a'])
+})
+
 it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []
   const call = serve({

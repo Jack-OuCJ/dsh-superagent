@@ -10,7 +10,7 @@ import { testDeployment } from './fixtures/deployment.ts'
 import { vi } from 'vitest'
 import type { DshExecutor } from '../src/executor/dsh.ts'
 import { Store } from '../src/app/store.ts'
-import { Cleanup } from '../src/app/cleanup.ts'
+import { Cleanup, type Row } from '../src/app/cleanup.ts'
 import { KV } from '../src/kv.ts'
 import { CleanupWorker } from '../src/app/cleanup-worker.ts'
 import { mkdir, mkdtemp, writeFile, readFile, rename, rmdir, unlink } from 'node:fs/promises'
@@ -78,12 +78,14 @@ async function tierScan(hours = 168) {
     origin: { triggerId: 'request', triggerIds: ['request'] }, inputs: [],
     execution: { directory, name, branch: 'feat/task', root, assignment: 'Test' }, channels: [], undelivered: [],
     assignments: [{ id: 'assignment', state: 'ended', createdAt: at, startedAt: at }], ended: { at, outcome: 'completed', by: 'executor' } })
-  const ctx = new Context(), archiveSession = vi.fn()
+  const ctx = new Context(), archivedSessionIds: string[] = [], archiveSession = vi.fn(async (id: string) => { archivedSessionIds.push(id) })
   const header = { id: session, cwd: directory, agentPreset: 'dsh-superagent-worker' }
-  ctx.reflect.provide('workspaceRegistry', { list: () => [{ path: directory, sessionIds: [session] }],
-    archivedSessionIds: [], registerSessionGuard: () => () => {}, archiveSession })
+  const sessionIds = [session], workspaces = [{ path: directory, sessionIds }]
+  ctx.reflect.provide('workspaceRegistry', { list: () => workspaces,
+    archivedSessionIds, registerSessionGuard: () => () => {}, archiveSession })
   ctx.reflect.provide('agents', new Map())
-  ctx.reflect.provide('jobs', { list: () => [] })
+  const jobs: { owner: string; status: string }[] = []
+  ctx.reflect.provide('jobs', { list: () => jobs })
   ctx.reflect.provide('subagents', { listDescendants: async () => [] })
   ctx.reflect.provide('sessionPersistence', { stat: async (value: string) => value === session ? { header } : undefined,
     open: async () => ({ header, read: async (offset: number) => ({ events: offset ? [] : [{ type: 'turn/end' }] }), [Symbol.asyncDispose]() {} }) })
@@ -125,8 +127,184 @@ print(json.dumps(reply))`)
   const cache = { ok: true, bytes: 12, totalBytes: 840, targets: [join(directory, 'repo/node_modules')], fingerprint: 'cache-plan', done: false }
   await setPlans(blocked, cache)
   const preview = () => cleanup.preview(cleanup.status().settings)
-  return { cleanup, preview, approved, setPlans, blocked, cache, archiveSession, store, id, at, directory }
+  return { cleanup, preview, approved, setPlans, blocked, cache, archiveSession, store, id, at, directory,
+    worker, session, sessionIds, archivedSessionIds, workspaces, jobs }
 }
+
+async function manualScan() {
+  const fixture = await tierScan(0)
+  const { worker, id, directory, at, store, approved } = fixture
+  const helper = join(dirname(approved), 'manual-workspace.py')
+  await writeFile(helper, `import json, sys
+req = json.loads(sys.stdin.readline())
+assert req['action'] == 'remove' and req['manual'] is True and not req['prs']
+assert req['confirm'] is not req['preview']
+with open('manual-plans') as f: plans = json.load(f)
+reply = plans[0]
+if not req['preview']:
+    assert req['fingerprint'] == reply['fingerprint']
+    open('ready', 'w').close()
+    print('READY', flush=True)
+    assert sys.stdin.readline().strip() == 'GO'
+    with open('approved', 'a') as f: print('manual', req['fingerprint'], file=f)
+    reply['done'] = reply['targets'][0] == req['directory']
+    if not reply['done']: reply['removed'] = [reply['targets'][0].split('/')[-1]]
+    reply['bytes'] -= plans[1]['bytes']
+    reply.update(reply.pop('receipt', {}))
+    with open('manual-plans', 'w') as f: json.dump(plans[1:], f)
+print(json.dumps(reply))`)
+  const setManual = (...plans: object[]) => writeFile(join(dirname(helper), 'manual-plans'), JSON.stringify(plans))
+  const final = { ok: true, manual: true, done: false, bytes: 40, totalBytes: 40, fingerprint: 'final',
+    targets: [directory], targetFingerprints: ['f'.repeat(64)], recovery: 'bound' }
+  const missing = { ok: true, manual: true, done: true, missing: true, bytes: 0, totalBytes: 0,
+    targets: [], targetFingerprints: [], fingerprint: 'gone' }
+  await setManual(final, missing)
+  const audit = vi.fn()
+  const row: Row = { ticket: id, endedAt: at, at, status: 'completed', directory, action: 'remove+archive',
+    result: 'planned', bytes: 0, totalBytes: 0, manual: true }
+  const process = (expected?: Row, action: Row['action'] = row.action) => worker.process({ ticket: store.tickets.get(id)!,
+    row: { ...row, action }, manual: true, preview: !expected, expected, allowed: () => !!expected, audit })
+  return { ...fixture, helper, setManual, final, missing, audit, process, row }
+}
+
+it('manually removes and archives a just-ended ticket without pull credentials or a cache fallback', async () => {
+  const { process, store, id, at, approved, audit, directory, session, archiveSession, preview } = await manualScan()
+  store.tickets.save({ ...store.tickets.get(id)!, follows: [{ thread: 'github:12', own: true }] })
+  expect((await preview()).rows).toMatchObject([{ result: 'waiting' }])
+  const planned = await process()
+  expect(planned).toMatchObject({ manual: true, action: 'remove+archive', bytes: 40, result: 'planned' })
+  expect(existsSync(approved)).toBe(false)
+  expect(await process(planned)).toMatchObject({ action: 'archive', result: 'done', target: session })
+  expect(await readFile(approved, 'utf8')).toBe('manual final\n')
+  expect(audit).toHaveBeenCalledWith(expect.objectContaining({ action: 'remove', result: 'done', bytes: 40, target: directory }))
+  expect(archiveSession).toHaveBeenCalledWith(session)
+  expect(store.get(KV.cleanup.removed(id))).toBe(at)
+})
+
+it('requires a matching manual receipt or confirmed recovery before recording completion', async () => {
+  const { cleanup, id, approved, store, at, archiveSession, setManual, final, missing } = await manualScan()
+  const run = async () => (await cleanup.manualRun((await cleanup.manualPreview([id])).token)).rows
+  await setManual({ ...final, receipt: { targetFingerprints: ['e'.repeat(64)] } }, missing)
+  expect(await run()).toMatchObject([{ action: 'remove', result: 'failed' }])
+  expect(store.get(KV.cleanup.cleared(id))).toBeUndefined()
+  expect(store.get(KV.cleanup.recovery(id, at))).toBe('bound')
+  expect(await run()).toMatchObject([{ action: 'skip', result: 'protected' }])
+  expect(archiveSession).not.toHaveBeenCalled()
+  await setManual({ ...missing, recovered: true, removed: [] })
+  expect(await run()).toMatchObject([{ action: 'remove', result: 'done', bytes: 0 }, { action: 'archive', result: 'done', bytes: 0 }])
+  expect(store.get(KV.cleanup.cleared(id))).toBe(at)
+  expect(store.get(KV.cleanup.recovery(id, at))).toBeUndefined()
+  expect(await readFile(approved, 'utf8')).toBe('manual final\n')
+})
+
+it.each(['rejected', 'not archived'])('retries only manual archiving if the host is %s after removal', async scenario => {
+  const { cleanup, id, approved, store, at, archiveSession } = await manualScan()
+  if (scenario === 'rejected') archiveSession.mockRejectedValueOnce(new Error('offline'))
+  else archiveSession.mockResolvedValueOnce(undefined)
+  const run = async () => (await cleanup.manualRun((await cleanup.manualPreview([id])).token)).rows
+  expect(await run()).toMatchObject([{ action: 'remove', result: 'done', bytes: 40 }, { action: 'archive', result: 'failed', bytes: 0 }])
+  expect(store.get(KV.cleanup.archived(id))).toBeUndefined()
+  expect(store.get(KV.cleanup.removed(id))).toBe(at)
+  expect(await run()).toMatchObject([{ action: 'archive', result: 'done' }])
+  expect(await readFile(approved, 'utf8')).toBe('manual final\n')
+  expect(archiveSession).toHaveBeenCalledTimes(2)
+  expect(store.get(KV.cleanup.archived(id))).toBe(at)
+})
+
+it.each(['archived', 'unarchived', 'changed'])('binds manual deletion to the Worker archive state: %s', async scenario => {
+  const { cleanup, id, approved, session, store, at, archivedSessionIds, archiveSession } = await manualScan()
+  if (scenario === 'archived') archivedSessionIds.push(session)
+  if (scenario === 'unarchived') store.set(KV.cleanup.archived(id), at)
+  const { token } = await cleanup.manualPreview([id])
+  if (scenario === 'changed') archivedSessionIds.push(session)
+  const { rows } = await cleanup.manualRun(token)
+  if (scenario === 'changed') {
+    expect(rows).toMatchObject([{ action: 'skip', result: 'protected' }])
+    expect(existsSync(approved)).toBe(false)
+    return
+  }
+  expect(rows).toMatchObject([{ action: 'remove', result: 'done', bytes: 40 }, { action: 'archive', result: 'done', bytes: 0 }])
+  expect(archivedSessionIds).toEqual([session])
+  expect(archiveSession).toHaveBeenCalledTimes(scenario === 'archived' ? 0 : 1)
+  expect(cleanup.status().history).toMatchObject([{ manual: true, action: 'archive', result: 'done' },
+    { manual: true, action: 'remove', result: 'done', bytes: 40 }])
+  expect(store.get(KV.cleanup.removed(id))).toBe(at)
+})
+
+it('protects a manual workspace containing an active job or another Session workspace', async () => {
+  const { process, directory, jobs, session, workspaces, approved } = await manualScan()
+  jobs.push({ owner: session, status: 'running' })
+  expect(await process()).toMatchObject({ result: 'protected' })
+  jobs.pop()
+  const planned = await process()
+  expect(planned.result).toBe('planned')
+  workspaces.push({ path: join(directory, 'repo'), sessionIds: ['other'] })
+  expect(await process(planned)).toMatchObject({ result: 'protected' })
+  expect(existsSync(approved)).toBe(false)
+})
+
+it('withdraws manual GO if the workspace becomes shared during preflight', async () => {
+  const { process, worker, row, audit, store, id, approved, sessionIds, archiveSession } = await manualScan()
+  const expected = await process()
+  const allowed = () => {
+    if (existsSync(join(dirname(approved), 'ready'))) sessionIds.push('other')
+    return true
+  }
+  const result = await worker.process({ ticket: store.tickets.get(id)!, row, manual: true, preview: false, expected, allowed, audit })
+  expect(result.result).not.toBe('done')
+  expect(existsSync(approved)).toBe(false)
+  expect(archiveSession).not.toHaveBeenCalled()
+  expect(store.get(KV.cleanup.removed(id))).toBeUndefined()
+})
+
+it.each(['preview', 'remaining', 'disappeared', 'unchanged'])('binds every manual target through each removal step: %s', async scenario => {
+  const { process, approved, directory, setManual, final, missing, archiveSession, audit } = await manualScan()
+  const tree = join(directory, 'repo')
+  const first = { ...final, targets: [tree, directory], targetFingerprints: ['1'.repeat(64), ...final.targetFingerprints],
+    fingerprint: 'first', bytes: 65, totalBytes: 65, recovery: undefined }
+  await setManual(first, final, missing)
+  const expected = await process()
+  if (scenario === 'preview') await setManual({ ...first, targetFingerprints: ['2'.repeat(64), ...final.targetFingerprints] }, final, missing)
+  if (scenario === 'remaining') await setManual(first, { ...final, targetFingerprints: ['3'.repeat(64)] }, missing)
+  if (scenario === 'disappeared') await setManual(first, missing)
+  const result = await process(expected)
+  const complete = scenario === 'unchanged'
+  expect(result.result).toBe(complete ? 'done' : 'protected')
+  expect(archiveSession).toHaveBeenCalledTimes(complete ? 1 : 0)
+  if (scenario === 'preview') expect(existsSync(approved)).toBe(false)
+  else {
+    expect(await readFile(approved, 'utf8')).toBe(complete ? 'manual first\nmanual final\n' : 'manual first\n')
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ action: 'remove', target: tree, result: 'done' }))
+  }
+})
+
+it('never treats an automatic run, missing preview or another ticket as manual confirmation', async () => {
+  const { process, worker, row, audit, id, store, approved } = await manualScan()
+  const expected = await process()
+  const request = { ticket: store.tickets.get(id)!, row, expected, manual: true as const, preview: false, allowed: () => true, audit }
+  for (const change of [{ manual: undefined }, { row: { ...row, manual: undefined } }, { expected: undefined },
+    { expected: { ...expected, manual: undefined } }, { expected: { ...expected, ticket: 'another' } }]) {
+    expect(await worker.process({ ...request, ...change })).toMatchObject({ action: 'skip', result: 'protected' })
+  }
+  expect(existsSync(approved)).toBe(false)
+})
+
+it('rejects a missing manual helper and mixed, unbound or out-of-scope removal plans', async () => {
+  const { process, setManual, final, missing, helper, approved, directory, blocked } = await manualScan()
+  for (const change of [
+    { manual: undefined }, { targetFingerprints: undefined }, { targetFingerprints: [] }, { targetFingerprints: ['a'.repeat(63)] },
+    { targets: [join(directory, 'repo')] }, { targets: [join(directory, 'repo/node_modules'), directory], targetFingerprints: ['b'.repeat(64), ...final.targetFingerprints], recovery: undefined },
+    { recovery: undefined }, { done: true }, { ...missing, targets: [directory] }, { ...blocked, manual: true },
+  ]) {
+    await setManual({ ...final, ...change })
+    expect(await process(), JSON.stringify(change)).toMatchObject({ action: 'skip', result: 'protected' })
+  }
+  expect(realpathSync(helper)).toBe(join(dirname(approved), 'manual-workspace.py'))
+  expect(dirname(dirname(dirname(helper)))).toBe(realpathSync(tmpdir()))
+  await unlink(helper)
+  expect(await process()).toMatchObject({ action: 'skip', result: 'protected' })
+  expect(existsSync(approved)).toBe(false)
+})
 
 it('confirms only the independently inspected cache for a workspace due for removal and archive', async () => {
   const { cleanup, preview, approved, cache, archiveSession, store, id, at } = await tierScan()
@@ -282,7 +460,7 @@ it('never falls back after removal started, during final recovery, or on archive
 })
 
 // The paired Home Repo fixture creates two temporary offline repositories and their registered worktrees.
-it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'legacy', 'interrupted', 'changed', 'retained', 'unregistered'] as const)(
+it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'legacy', 'interrupted', 'changed', 'retained', 'unregistered', 'manual'] as const)(
   'scans two registered worktrees and archives only after confirmed removal: %s', async scenario => {
   const fixture = resolve(process.env.SUPERAGENT_TEST_HOME_REPO!, 'scripts/fixture-workspace.py')
   const { ticket: id, branch, root, directory } = JSON.parse(execFileSync('python3', [fixture], { encoding: 'utf8' }))
@@ -330,6 +508,42 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
   const refs = () => execFileSync('git', ['-C', join(temp, 'two'), 'show-ref'], { encoding: 'utf8' })
   const initial = refs()
   try {
+    if (scenario === 'manual') {
+      hours = 1
+      const report = join(directory, 'development', 'report.csv')
+      await mkdir(dirname(report))
+      await writeFile(report, 'discard')
+      await writeFile(join(directory, 'one/.gitignore'), 'dirty')
+      await writeFile(join(directory, 'two/local.txt'), 'not committed')
+      await unlink(join(directory, '.cleanup.json'))
+      expect((await preview()).rows[0]?.result).toBe('waiting')
+      const { items } = await cleanup.manualItems()
+      expect(items).toMatchObject([{ ticket: id, day: '2026-12-15' }])
+      const ids = items.map(item => item.ticket)
+      const first = await cleanup.manualPreview(ids)
+      expect(first.rows).toMatchObject([{ action: 'remove+archive', result: 'planned', manual: true }])
+      expect(first.rows[0]!.bytes).toBeGreaterThan(1024)
+      expect(existsSync(report)).toBe(true)
+      await writeFile(report, 'changed')
+      expect((await cleanup.manualRun(first.token)).rows[0]?.result).toBe('protected')
+      expect(existsSync(cache)).toBe(true)
+      expect(archived).toEqual([])
+      const retry = async () => (await cleanup.manualRun((await cleanup.manualPreview(ids)).token)).rows
+      const failed = await retry()
+      expect(failed).toMatchObject([{ action: 'remove', result: 'done' }, { action: 'archive', result: 'failed' }])
+      expect(failed[0]!.bytes).toBeGreaterThan(1024)
+      expect(existsSync(directory)).toBe(false)
+      expect(refs()).toBe(initial)
+      expect(store.get(KV.cleanup.removed(id))).toBe(at)
+      expect(store.tickets.get(id)).toEqual(ticket)
+      online = true
+      expect(await retry()).toMatchObject([{ action: 'archive', result: 'done' }])
+      expect(archived).toEqual([session])
+      expect((await cleanup.manualItems()).items).toEqual([])
+      expect(cleanup.status().settings.enabled).toBe(false)
+      expect(cleanup.status().history.filter(row => row.action === 'remove' && row.result === 'done')).toHaveLength(3)
+      return
+    }
     if (scenario === 'retained' || scenario === 'unregistered') {
       hours = 168
       online = true

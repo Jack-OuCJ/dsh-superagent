@@ -319,8 +319,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/index.ts` | The core's exports |
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
 | `src/cleanup-settings.ts` | Retention and scan interval validation shared by the panel and Runtime |
-| `src/app/cleanup.ts` | Schedules scans, binds one-use confirmations to previews and records each cleanup step by Ticket and end time |
-| `src/app/cleanup-worker.ts`, `cleanup-workspace.ts` | Check Worker ownership, activity and pull requests before authorizing one workspace operation at a time |
+| `src/app/cleanup.ts` | Serializes scheduled and manual scans, binds separate one-use confirmations to previews and records each step by Ticket and end time |
+| `src/app/cleanup-worker.ts`, `cleanup-workspace.ts` | Verify ownership and inactivity for each step. Scheduled cleanup also checks pull requests; explicitly selected workspaces use a separate removal helper and keep the archived Worker for audit. |
 | `src/app/cleanup-history.ts` | Reads archived Worker conversations without starting an Agent or recreating a workspace |
 | `src/client/cleanup.tsx` | Cleanup settings, previews, confirmations, audit history and the archived Worker reader |
 | `src/app/releases.ts`, `release-ledger.ts` | Verified review replies, reconciliation against the merged commit, local grants and deployment execution receipts |

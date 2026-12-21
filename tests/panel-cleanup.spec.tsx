@@ -16,6 +16,79 @@ async function open() {
 }
 const posts = () => server.requests.filter(r => r.method === 'POST' && r.path.startsWith('cleanup/'))
 
+async function selectWorkspaces() {
+  await open()
+  expect(server.requests.some(r => r.path === 'cleanup/manual')).toBe(false)
+  server.manual.items = ['2026-11-01', '2026-11-02', '2026-11-01', ''].map((day, i) => ({
+    day, ticket: `test-${42 + i}`, title: `任务 ${i}`, directory: `/sandbox/test-${42 + i}`,
+  }))
+  await click('手动删除工作区')
+}
+
+it('selects ended Tickets by creation day or individually, sending only selected IDs to manual preview', async () => {
+  await selectWorkspaces()
+  expect(text()).toContain('任务 0')
+  expect(text()).toContain('创建日期未知')
+  expect(document.querySelectorAll('[role=dialog] input[type=checkbox]')).toHaveLength(6)
+  await click('预览删除')
+  expect(posts()).toEqual([])
+  const day = field<HTMLInputElement>('全选 2026-11-01')
+  await click(day)
+  expect(field<HTMLInputElement>('任务 2 · test-44').checked).toBe(true)
+  expect(field<HTMLInputElement>('任务 1 · test-43').checked).toBe(false)
+  await click(field('任务 2 · test-44'))
+  expect(day.indeterminate).toBe(true)
+  await click(field('任务 3 · test-45'))
+  await click('预览删除')
+  expect(posts()).toEqual([{ method: 'POST', path: 'cleanup/manual/preview', body: { tickets: ['test-42', 'test-45'] } }])
+})
+
+it('requires explicit acknowledgement of a fresh manual preview and identifies manual results in history', async () => {
+  await selectWorkspaces()
+  await click(field('任务 0 · test-42'))
+  await click(field('任务 1 · test-43'))
+  await click('预览删除')
+  for (const value of ['不可撤销', '未提交', '只读', '2 KiB', 'Uncommitted changes', '/sandbox/test-42']) expect(text()).toContain(value)
+  await click('确认永久删除')
+  expect(posts()).toHaveLength(1)
+  await click(field('我已核对路径，了解删除不可撤销'))
+  await click('返回选择')
+  server.preview.token = 'manual-2'
+  await click('预览删除')
+  await click('确认永久删除')
+  expect(posts()).toHaveLength(2)
+  server.cleanup.history = [{ ...candidate, manual: true, result: 'failed', reason: 'Archive failed' }]
+  await click(field('我已核对路径，了解删除不可撤销'))
+  const gate = Promise.withResolvers<void>()
+  server.manualRunning = gate.promise
+  await click('确认永久删除')
+  await click('返回选择')
+  await click(find(zh.close, '[role="dialog"] button'))
+  await click('确认永久删除')
+  expect(posts()).toHaveLength(3)
+  expect(text()).toContain('正在处理')
+  gate.resolve()
+  await settle()
+  expect(posts().at(-1)).toEqual({ method: 'POST', path: 'cleanup/manual/run', body: { token: 'manual-2', confirm: true } })
+  expect(text()).toContain('Archive failed')
+  await click(find(zh.close, '[role="dialog"] button'))
+  await click('最近清理记录')
+  expect(text()).toContain('手动强删 · test-42')
+  expect(server.cleanup.settings.enabled).toBe(false)
+})
+
+it('offers no destructive action for a fully protected manual preview', async () => {
+  await selectWorkspaces()
+  await click(field('任务 1 · test-43'))
+  server.preview.rows = [{ ...candidate, ticket: 'test-43', action: 'skip', result: 'protected', reason: 'Shared workspace' }]
+  await click('预览删除')
+  expect(text()).toContain('Shared workspace')
+  expect(text()).not.toContain('确认永久删除')
+  await click('返回选择')
+  await click(zh.cancel)
+  expect(posts()).toHaveLength(1)
+})
+
 it('previews occupancy, protection and expected changes without writing settings or running cleanup', async () => {
   server.cleanup.history = [{ ...candidate, ticket: 'test-41', result: 'failed', reason: 'Git unavailable', target: '/sandbox/worktree' }]
   await open()
