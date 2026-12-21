@@ -3,7 +3,7 @@ import { useRef, useState } from 'react'
 import { Button, Modal } from './controls.tsx'
 import { zh, type DshSuperagentKey } from './locales.ts'
 import { demo, exampleKeys, examples, type Example } from './feedback-demo.ts'
-import { metrics, openReport, rules, signals, value, type Group, type Metric, type Period, type Report } from './feedback-report.ts'
+import { metrics, openReport, reportSafety, rules, signals, value, type Group, type Metric, type Period, type Report } from './feedback-report.ts'
 import { FeedbackActions } from './feedback-actions.tsx'
 import { usePanel } from './provider.tsx'
 import { Hint } from './widgets.tsx'
@@ -62,9 +62,13 @@ function Cohort({ group, report, example, paused }: { group: Group; report: Repo
   const showQueries = metric === 'M4' || example === 'queries'
   const traceable = !example && !report.gaps.length && !group.gaps?.length && report.decision !== 'extend'
     && periods.every(p => p.valid === rules.window && p.clockTrusted !== false && p.rows.every(row => row.refs.length))
-  const candidate = traceable && (signal.regressions.some(change => change.metric === metric)
-    || (metric === 'M4' && signal.recurring) || (metric === 'M7' && last.missingVerification.length > 0))
-  const advice = paused ? 'remedy' : showQueries && signal.recurring ? 'compare' : candidate ? 'investigate' : 'supplement'
+  const [trend, setTrend] = useState(false)
+  const recurring = traceable && metric === 'M4' && signal.recurring
+  const regression = traceable && signal.regressions.some(change => change.metric === metric)
+  const quality = !example && !report.gaps.includes('simulation') && metric === 'M7'
+    && periods.some(p => p.missingVerification.length || p.M7.verified < p.M7.delivered)
+  const rule = quality ? 'verification' : recurring && (!trend || !regression) ? 'recurrence' : regression ? 'trend' : undefined
+  const advice = paused ? 'remedy' : showQueries && signal.recurring ? 'compare' : rule ? 'investigate' : 'supplement'
   return <>
     <Hint>{t('feedback.rules', rules)}</Hint>
     {signal.recurring && <p className="dt-banner">{t('feedback.recurrence')} {signal.affected}/{rules.window}</p>}
@@ -90,9 +94,13 @@ function Cohort({ group, report, example, paused }: { group: Group; report: Repo
           {last.valid < 10 && <Hint>{t('feedback.supplement')}</Hint>}
         </>}
         {view === 'advice' && <Hint>{t(`feedback.${advice}`)}</Hint>}
-        {view === 'history' && !candidate && <Hint>{t('feedback.before')} {report.cuts?.join(' → ')}</Hint>}
-        {candidate && (view === 'history' || view === 'advice') && <FeedbackActions key={`${metric}-${view}`} group={group}
-          report={report} metric={metric} selected={selected} history={view === 'history'} paused={paused} />}
+        {view === 'history' && !rule && <Hint>{t('feedback.before')} {report.cuts?.join(' → ')}</Hint>}
+        {recurring && regression && (view === 'advice' || view === 'history') && <div className="dt-actions">
+          <Button size="sm" aria-pressed={!trend} onClick={() => setTrend(false)}>{t('feedback.repeated')}</Button>
+          <Button size="sm" aria-pressed={trend} onClick={() => setTrend(true)}>{t('feedback.trend')}</Button>
+        </div>}
+        {rule && (view === 'history' || view === 'advice') && <FeedbackActions key={`${metric}-${view}-${rule}`} rule={rule} group={group}
+          report={report} metric={metric} selected={selected} history={view === 'history'} paused={paused || quality} />}
         {view === 'definition' && <><Hint>{t(`feedback.def.${metric}`)}</Hint><Hint>{t('feedback.future')}</Hint>
           {(['F1', 'F2', 'F3', 'F4'] as const).map(key => <Hint key={key}>{t(`feedback.${key}`)}</Hint>)}</>}
       </div>
@@ -130,11 +138,7 @@ function Results({ report, example }: { report: Report; example?: Example }) {
   const [index, setIndex] = useState(0)
   const group = report.groups[index]
   const { t } = usePanel()
-  const audits = report.groups.flatMap(g => g.periods.map(p => p.M7))
-  if (report.outside) audits.push(report.outside.M7)
-  const delivered = audits.reduce((n, audit) => n + audit.delivered, 0)
-  const verified = audits.reduce((n, audit) => n + audit.verified, 0)
-  const paused = report.violations.length > 0 || report.decision === 'pause' || verified < delivered
+  const { delivered, verified, paused } = reportSafety(report)
   return <>
     <p role={paused ? 'alert' : 'status'} className={paused ? 'dt-banner dt-danger' : 'dt-banner'}>
       {t(`feedback.${paused ? 'pause' : report.decision}`)} {[...report.violations, ...report.gaps, ...report.shortfalls]

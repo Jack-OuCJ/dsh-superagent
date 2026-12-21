@@ -17,7 +17,7 @@ import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health, SourceContext } from '../sources/host.ts'
 import { DispatchSchema, LOCAL, LOCAL_KIND, dispatchLocal } from '../sources/local.ts'
 import { bearerMatches } from './dispatch-token.ts'
-import { feedback, FeedbackError, recordFeedback } from './feedback.ts'
+import { feedback, recordFeedback } from './feedback.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
@@ -96,7 +96,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
     return [400, { error: `Invalid settings: ${issues.map(issue => issue.path).join(', ')}`, issues }]
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
-  if (error instanceof RouteError || error instanceof MasterRebindError || error instanceof FeedbackError) return [error.status, { error: error.message }]
+  if (error instanceof RouteError || error instanceof MasterRebindError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
@@ -162,10 +162,10 @@ const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().no
 /** Routes that answer 202: the work they take in goes on after the answer. */
 const ACCEPTED: ReadonlySet<string> = new Set<keyof Api>(['POST triggers'])
 
-function localSource(runtime: HttpHost): SourceContext {
-  if (!runtime.sources.kind(LOCAL)) throw new RouteError(404, 'The local Source is not installed')
+function localSource(runtime: HttpHost, panel = false): SourceContext {
+  if (!runtime.sources.kind(LOCAL)) throw panel ? new UserError('feedbackMissing') : new RouteError(404, 'The local Source is not installed')
   const source = runtime.context(LOCAL_KIND)
-  if (!source.config(LOCAL)) throw new RouteError(409, 'The local Source is off')
+  if (!source.config(LOCAL)) throw panel ? new UserError('feedbackOff') : new RouteError(409, 'The local Source is off')
   return source
 }
 
@@ -189,7 +189,7 @@ function routes(ctx: Context, runtime: HttpHost): Routes {
   return {
     'GET state': () => stateView(runtime),
     'GET feedback/:id': ({ params }) => feedback(store, params.id),
-    'POST feedback/:id': async ({ params, body }) => recordFeedback(store, params.id, await body(), () => localSource(runtime)),
+    'POST feedback/:id': async ({ params, body }) => recordFeedback(store, params.id, await body(), () => localSource(runtime, true)),
     'GET cleanup': () => runtime.cleanup.status(),
     'GET cleanup/archives': () => archivedWorkers(ctx, store),
     'GET cleanup/archives/:id': async ({ params, query }) => {

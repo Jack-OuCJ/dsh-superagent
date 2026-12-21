@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import type { ApiRequest, ApiResponse } from '../app/api.ts'
 import { Button, Input } from './controls.tsx'
-import { fingerprint, openReport, type Group, type Report } from './feedback-report.ts'
+import { fingerprint, openReport, periodIncident, reportSafety, type Group, type Report } from './feedback-report.ts'
 import { usePanel } from './provider.tsx'
 import { Hint } from './widgets.tsx'
 
@@ -9,6 +9,8 @@ type Decision = ApiRequest<'POST feedback/:id'>['body']
 type Review = Extract<Decision, { action: 'review' }>
 type Merge = Extract<Decision, { action: 'merge' }>
 type History = ApiResponse<'GET feedback/:id'>['events']
+
+const sampleIds = (group: Group) => Promise.all(group.periods.flatMap(p => p.rows.map(row => fingerprint(row.ticket))))
 
 /** Match the trial to this implementation before interpreting pilot.py's decision. Never score the metrics again here. */
 function compare(report: Report, original: Group, source: Report, merge: Merge, id: string, incident?: string) {
@@ -23,10 +25,9 @@ function compare(report: Report, original: Group, source: Report, merge: Merge, 
   if (first.workflow !== merge.workflow || Date.parse(cuts[1]!) < Date.parse(merge.mergedAt)
     || !trials.some(row => row.refs.length) || trials.some(row => old.has(row.ticket))
     || new Set(trials.map(row => row.ticket)).size !== trials.length) return 'inactive'
-  if (report.decision === 'pause' || report.violations.length || report.outside?.missingVerification.length
-    || (group.shortfalls ?? report.shortfalls).some(metric => metric === 'M6' || metric === 'M10')
-    || group.periods.some(p => p.M7.verified < p.M7.delivered || p.escapes.length || p.missingReview.length || p.M11)) return 'rollback'
-  const failedAt = incident ?? (source.decision === 'pause' || source.violations.length ? source.asOf : undefined)
+  if (periodIncident(first) || periodIncident(last) || group.shortfalls?.some(m => m === 'M6' || m === 'M10')) return 'rollback'
+  if (reportSafety(report).paused) return 'watch'
+  const failedAt = incident ?? (reportSafety(source).paused ? source.asOf : undefined)
   if (failedAt && (!report.history.includes(id) || Date.parse(cuts[0]!) <= Date.parse(failedAt))) return 'resample'
   if (report.decision === 'extend' || report.gaps.length || group.gaps?.length || Date.parse(cuts[3]!) > Date.parse(report.asOf)
     || group.periods.some((p, i) => p.valid < 10 || p.clockTrusted === false || p.immature.length || p.M11 === null
@@ -54,7 +55,8 @@ export function ReviewHistory({ events, id, report, group, evidence, busy, run }
     {input('version', version, setVersion)}{input('workflow', workflow, setWorkflow)}{input('mergedAt', mergedAt, setMergedAt)}
     <Button variant="outline" disabled={busy || !version.trim() || !workflow.trim() || workflow.trim() === group.periods[2].workflow
       || !Number.isFinite(Date.parse(mergedAt)) || Date.parse(mergedAt) < Date.parse(report.asOf)} onClick={async () => {
-      if (await run({ action: 'merge', version: version.trim(), workflow: workflow.trim(), mergedAt, evidence, asOf: report.asOf })) {
+      const incidentSamples = reportSafety(report).paused ? await sampleIds(group) : undefined
+      if (await run({ incidentSamples, action: 'merge', version: version.trim(), workflow: workflow.trim(), mergedAt, evidence, asOf: report.asOf })) {
         request.current++; setPreview(undefined); setVersion(''); setWorkflow(''); setMergedAt('')
       }
     }}>{t('feedback.merge')}</Button>
@@ -66,10 +68,18 @@ export function ReviewHistory({ events, id, report, group, evidence, busy, run }
     try {
       const next = await openReport([file])
       const incident = events.findLast(event => event.action === 'review' && event.verdict === 'rollback')
-      const verdict = compare(next, group, report, merge, id, incident?.asOf)
+        ?? events.find(event => event.action === 'merge' && event.incidentSamples)
+      let verdict: Review['verdict'] = compare(next, group, report, merge, id, incident?.asOf)
+      const matched = next.groups.find(g => JSON.stringify(g.key) === JSON.stringify(group.key))!
+      const samples = await sampleIds(matched)
       const hash = await fingerprint(next)
+      const favorable = verdict === 'retain' || verdict === 'adjust'
+      const prior = incident?.action === 'review' ? incident.samples : incident?.action === 'merge' ? incident.incidentSamples : undefined
+      if (favorable && (prior?.some(key => samples.includes(key)) || new Set(samples).size !== 30)) verdict = 'resample'
       if (token === request.current) setPreview({ action: 'review', version: merge.version, workflow: merge.workflow, verdict,
-        ...incident && (verdict === 'retain' || verdict === 'adjust') && { resampledAfter: incident.at },
+        samples, ...incident && (verdict === 'retain' || verdict === 'adjust') && { resampling: {
+          incidentAt: incident.at, historyId: id, violations: next.violations, cuts: next.cuts!, decision: verdict === 'retain' ? 'expand' : 'hold',
+        } },
         evidence: `${next.decision} · ${next.cuts!.join(' → ')} · ${hash}`, asOf: next.asOf })
     } catch { if (token === request.current) setPreview('invalid') }
   }

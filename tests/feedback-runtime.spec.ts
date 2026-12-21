@@ -51,7 +51,7 @@ it('reconciles a local receipt surviving a restart before the history append, wi
   await h.runtime.idle()
   await h.restart()
   expect((await get()).body).toEqual({ trigger: trigger.id, events: [] })
-  expect((await post({ ...confirm, scope: 'A different request' })).status).toBe(409)
+  expect((await post({ ...confirm, scope: 'A different request' })).status).toBe(400)
   expect(await post(confirm)).toEqual({ status: 200, body: { trigger: trigger.id, events: [{ ...confirm, at: expect.any(Number) }] } })
   expect((await h.api('GET', 'threads?filter=all')).body.items).toHaveLength(1)
 })
@@ -62,10 +62,10 @@ it('rejects a competing scope and a manual link while the original Trigger await
   const [first, changed, link] = await Promise.all([post(confirm), post({ ...confirm, scope: 'Change release defaults.' }),
     post({ ...sample, action: 'link', ticket: ticket.id })])
   expect(first.status).toBe(200)
-  expect(changed.status).toBe(409)
-  expect(link.status).toBe(409)
+  expect(changed).toMatchObject({status: 400, body: {code: 'feedbackScope'}})
+  expect(link.status).toBe(400)
   await h.restart()
-  expect((await post({ ...confirm, scope: 'Change release defaults.' })).status).toBe(409)
+  expect((await post({ ...confirm, scope: 'Change release defaults.' })).status).toBe(400)
   expect(await get()).toEqual(first)
 })
 
@@ -93,7 +93,7 @@ it('does not record confirmation when the local Source is absent or disabled', a
   const { sources } = (await h.api('GET', 'settings')).body as { sources: { id: string; revision: number }[] }
   const { revision } = sources.find(source => source.id === 'local')!
   expect((await h.api('PUT', 'settings/source:local', { revision, value: { enabled: false, config: {} } })).status).toBe(200)
-  expect((await post(confirm)).status).toBe(409)
+  expect((await post(confirm)).status).toBe(400)
   expect(await get()).toEqual({ status: 200, body: { events: [] } })
   expect((await h.api('GET', 'threads?filter=all')).body.items).toEqual([])
 })
@@ -127,7 +127,7 @@ it('links only an existing Ticket and refuses to silently move the optimization 
   await h.runtime.idle()
   const result = await h.route({ kind: 'accept', trigger_id: other.id, title: 'Listing', session_title: 'Listing',
     branch: 'fix/listing', worktree_name: 'fix-listing', acknowledgement: 'On it.' })
-  expect((await post({ ...link, ticket: (result.ticket as { ticket_id: string }).ticket_id })).status).toBe(409)
+  expect((await post({ ...link, ticket: (result.ticket as { ticket_id: string }).ticket_id })).status).toBe(400)
   await h.restart()
   expect(await get()).toEqual(linked)
   // A stale confirmation after linking cannot start another dispatch or claim that the linked Ticket received its scope.
@@ -147,4 +147,12 @@ it('keeps distinct evidence in order across restarts without dispatching observa
   expect(await get()).toEqual(history)
   expect(await h.api('GET', `feedback/OPT-${'c'.repeat(64)}`)).toEqual({ status: 200, body: { events: [] } })
   expect((await h.api('GET', 'threads?filter=all')).body.items).toEqual([])
+})
+
+it('distinguishes a new observation decision from replay after an ignore', async () => {
+  const observe = { ...sample, action: 'observe', decisionId: crypto.randomUUID() }
+  expect((await post(observe)).status).toBe(200)
+  await post({ ...sample, action: 'ignore', decisionId: crypto.randomUUID() })
+  expect((await post(observe)).body.events).toHaveLength(2)
+  expect((await post({ ...observe, decisionId: crypto.randomUUID() })).body.events).toHaveLength(3)
 })

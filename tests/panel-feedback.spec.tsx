@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { webcrypto } from 'node:crypto'
 import { act } from 'react'
-import { expect, it } from 'vitest'
+import { beforeEach, expect, it } from 'vitest'
 import type { Period } from '../src/client/feedback-report.ts'
 import { all, click, field, find, mount, settle, text, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
+beforeEach(() => { Object.defineProperty(crypto, 'subtle', { configurable: true, value: webcrypto.subtle }) })
 const asOf = '2026-04-12T00:00:00Z'
 const cuts = [1, 2, 3, 4].map(month => `2026-0${month}-01T00:00:00Z`)
 function period(workflow: string, prefix: string, valid = 10): Period {
@@ -183,7 +184,6 @@ function regression() {
   return { ...report, decision: 'hold', shortfalls: ['M1'], gaps: [] }
 }
 async function advice() {
-  Object.defineProperty(crypto, 'subtle', { configurable: true, value: webcrypto.subtle })
   await mount()
   await load(regression())
   await click('建议')
@@ -240,8 +240,11 @@ it('keeps merge, observed workflow, gaps, quality incidents and resampling disti
   await review({ ...next, decision: 'hold', shortfalls: ['M1'] }, '建议调整')
   const reused = periods.map((p, i) => i ? period('v3', 'C') : p).map(p => ({ ...p, M11: 0 }))
   await review({ ...next, groups: [{ ...next.groups[0], periods: reused }] }, '尚未证实启用')
-  await review({ ...next, decision: 'hold', shortfalls: ['M6'] }, '建议暂停并回退')
-  await review({ ...next, decision: 'pause', violations: ['escapes'] }, '建议暂停并回退')
+  await review({ ...next, decision: 'pause', violations: ['escapes'] }, '延长观察')
+  await review({ ...next, outside: { M7: { delivered: 2, verified: 1, rate: 0.5 }, missingVerification: [] } }, '延长观察')
+  await review({ ...next, decision: 'hold', shortfalls: ['M6'], groups: [{ ...next.groups[0], shortfalls: ['M6'] }] }, '建议暂停并回退')
+  const failed = periods.map((p, i) => i === 2 ? { ...p, M11: 1, escapes: ['incident'] } : p)
+  await review({ ...next, decision: 'pause', violations: ['escapes'], groups: [{ ...next.groups[0], periods: failed }] }, '建议暂停并回退')
   await review(next, '独立复核并重新采样')
   await click('异常'); await click('历史')
   for (const label of ['revision-42', '建议保留', '延长观察', '建议调整', '建议暂停并回退']) expect(text()).toContain(label)
@@ -258,4 +261,26 @@ it('does not dispatch or offer confirmation from simulated, untraceable or incom
     expect(all('button').some(el => el.textContent === '确认范围并派单')).toBe(false)
     expect(server.requests.some(r => r.path.includes('feedback/'))).toBe(false)
   }
+})
+
+it('lets a nine-of-ten quality incident link remediation independently of efficiency sampling', async () => {
+  await mount()
+  const last = { ...period('new', 'C', 9), missingVerification: ['gap'], M7: { delivered: 10, verified: 9, rate: 0.9 } }
+  await load({ ...cohort(last), decision: 'pause', violations: ['missingVerification'] })
+  await click('建议')
+  expect(find('关联工单')).toBeDefined()
+  expect(text()).not.toContain('确认范围并派单')
+})
+
+it('keeps recurrence and trend decisions separate even if both affect M4', async () => {
+  await mount()
+  const report = regression()
+  for (const [i, p] of report.groups[0]!.periods.entries()) p.M4.perTicket = i ? 3 : 2
+  const replays = [1, 2, 3].map(i => ({ sample: { ticket: `C${i}`, workflow: 'new', collector: 'v2', refs: [`event-C${i}`] },
+    segments: [{ jobs: [{ job: 'job', mode: 'background', queries: [{ call: 'call', trigger: 'none', result: 'extra', terminal: true }] }] }] }))
+  await load({ ...report, replays })
+  await click('M4 多余查询 / 单'); await click('建议')
+  await click('继续观察')
+  await click('连续退化'); await click('忽略建议')
+  expect(new Set(server.requests.filter(r => r.method === 'POST').map(r => r.path)).size).toBe(2)
 })

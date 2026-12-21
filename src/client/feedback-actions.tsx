@@ -12,6 +12,7 @@ type Decision = ApiRequest<'POST feedback/:id'>['body']
 interface Props {
   group: Group
   report: Report
+  rule: string
   metric: Metric
   history: boolean
   selected: string
@@ -19,7 +20,7 @@ interface Props {
 }
 
 /** Only an opaque case ID leaves the browser on lookup. Neither a report nor a suggested change populates the dispatch. */
-export function FeedbackActions({ group, report, metric, selected, history, paused }: Props) {
+export function FeedbackActions({ group, report, rule, metric, selected, history, paused }: Props) {
   const { t, call } = usePanel()
   const [entry, setEntry] = useState<{ id: string; record: RecordView; evidence: string }>()
   const [error, setError] = useState(false)
@@ -33,16 +34,16 @@ export function FeedbackActions({ group, report, metric, selected, history, paus
   useEffect(() => {
     let live = true
     async function load() {
-      const id = 'OPT-' + await fingerprint([rules.version, report.collector, group.key, group.periods[2].workflow, metric])
+      const id = 'OPT-' + await fingerprint([rules.version, rule, report.collector, group.key, group.periods[2].workflow, metric])
       const refs = await fingerprint([group.periods.map(p => p.rows.map(row => [row.ticket, row.refs])),
         metric === 'M4' ? signals(report, group).events : group.periods[2].missingVerification])
-      const evidence = `${rules.version} · ${metric} · ${selected} · ${refs}`
+      const evidence = `${rules.version}/${rule} · ${metric} · ${selected} · ${refs}`
       const record = await call('GET feedback/:id', { id })
       if (live) setEntry({ id, record, evidence })
     }
     void load().catch(() => { if (live) setError(true) })
     return () => { live = false }
-  }, [call, group, report, metric, selected])
+  }, [call, group, report, rule, metric, selected])
   if (!entry) return <Hint>{t(error ? 'feedback.unavailable' : 'feedback.loading')}</Hint>
   const { record, id, evidence } = entry
   const facts = { evidence, asOf: report.asOf }
@@ -65,7 +66,7 @@ export function FeedbackActions({ group, report, metric, selected, history, paus
       {record.events.length > 0 && <div role="status">{t('feedback.lastAction')} · {t(`feedback.${record.events.at(-1)!.action}`)}</div>}
       <div className="dt-actions">
         {(['observe', 'ignore'] as const).map(action => <Button key={action} variant="outline" size="sm" disabled={busy}
-          onClick={() => run({ ...facts, action })}>{t(`feedback.${action}`)}</Button>)}
+          onClick={() => run({ ...facts, action, decisionId: crypto.randomUUID() })}>{t(`feedback.${action}`)}</Button>)}
       </div>
       {!record.ticket && !record.trigger && <>
         <div className="dt-actions">
