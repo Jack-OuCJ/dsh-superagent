@@ -5,7 +5,11 @@
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { ticketCard } from '../src/app/cards.ts'
+import { Commands } from '../src/infra/commands.ts'
 import { key } from '../src/core/index.ts'
+import { observePull } from '../src/sources/github-pull.ts'
+import { githubKind } from '../src/sources/github.ts'
 import { DISPATCHER_PRESET, DISPATCHER_PROMPT, apply as applyDispatcher } from '../src/dispatcher.ts'
 import { DISPATCHER_THREADS, LOCAL, LOCAL_KIND, OWNER, apply as applyLocal, dispatchLocal } from '../src/sources/local.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
@@ -121,6 +125,108 @@ it('runs a dispatch end to end in its Dispatcher Session: question, answer on th
   expect(a.injected().at(-1)).toContain('On it: desktop too.')
   expect(a.woken().at(-1)).toContain('PR #7 is ready for review.')
   expect(mainInjected()).toEqual([])
+})
+
+const draft = { state: 'open', draft: true, html_url: 'https://github.com/acme/widgets/pull/42', user: { login: 'agent-bot' },
+  head: { sha: 'abc', ref: 'chore/dispatch', repo: { full_name: 'acme/widgets' } } }
+
+it('delivers the agreed draft once to the originating Dispatcher before merge, without granting ready', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), b = await dispatcher('dispatcher-b')
+  const { worker, ticketId } = await dispatched(a, 'Fix footer')
+  const report = (args: object) => h.runTool(worker, 'orchestrator_report', { pr_number: 42, summary: 'Internal evidence', ...args })
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await report({ state: 'progress' })
+  const change = await a.reply({ text: '只看代码，跑单测后把草稿发来，不用界面和模型实测。' })
+  await h.runtime.idle(); h.step(worker)
+  expect(a.woken()).toEqual([])
+  const handoff = { trigger_id: change.trigger_id, verified: '353 项单测通过', unverified: '界面和模型实测' }
+  await report({ state: 'handoff', handoff })
+  await report({ state: 'handoff', handoff: { ...handoff, verified: 'Rephrased' } })
+  vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, html_url: 'https://github.com/acme/widgets/pull/43',
+    head: { ...draft.head, ref: 'other' } })
+  await expect(report({ state: 'handoff', handoff, pr_number: 43 })).rejects.toMatchObject({ code: 'handoffPull' })
+  vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, head: { ...draft.head, ref: 'other' } })
+  await expect(report({ state: 'handoff', handoff })).rejects.toThrow('does not belong')
+  vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, html_url: 'https://github.com/acme/widgets/pull/43' })
+  await expect(report({ state: 'handoff', handoff, pr_number: 43 })).rejects.toMatchObject({ code: 'handoffPull' })
+  expect(h.runtime.store.tickets.get(ticketId)?.follows?.map(item => item.thread)).toEqual(['github:42'])
+  const agent = h.agents.get(worker)!
+  agent.status = 'idle'
+  h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  await h.runtime.idle(); await h.runtime.sendReplies()
+  const current = () => h.runtime.store.tickets.get(ticketId)!
+  expect(ticketCard(current())).toMatchObject({ state: 'person/handoff', pr_number: 42 })
+  expect(current().ended).toBeUndefined()
+  expect(await a.list({})).toMatchObject({ dispatches: [{ tickets: [{ state: 'open', stage: 'handoff' }] }] })
+  expect(a.woken()).toHaveLength(1)
+  for (const part of [draft.html_url, '草稿', handoff.verified, handoff.unverified]) expect(a.woken()[0]).toContain(part)
+  expect(a.woken()[0]).not.toContain('Internal evidence')
+  expect(b.woken()).toEqual([])
+  expect(mainInjected()).toEqual([])
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: ticketId, purpose: 'result', text: 'Ready' })).rejects.toThrow('not ready')
+  await a.reply({ text: '请继续验证。' }); await h.runtime.idle()
+  expect(ticketCard(current()).state).toBe('working')
+})
+
+it('keeps ordinary drafts and blockers silent and rejects invalid handoffs without binding a PR', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  const foreign = await (await dispatcher('dispatcher-b')).dispatch({ title: 'Other', body: 'Draft only' })
+  const report = (args: object) => h.runTool(t.worker, 'orchestrator_report', { summary: 'Draft', ...args })
+  const handoff = { trigger_id: t.triggerId, verified: 'Tests passed', unverified: 'UI' }
+  const submit = { state: 'handoff', handoff, pr_number: 42 }
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await expect(report({ ...submit, handoff: { ...handoff, trigger_id: foreign.trigger_id } })).rejects.toMatchObject({ code: 'handoffSource' })
+  await expect(report({ ...submit, human_action: 'Ready?' })).rejects.toThrow()
+  await expect(report({ ...submit, reply_to_trigger_id: t.triggerId })).rejects.toThrow()
+  await expect(report({ ...submit, state: 'blocked' })).rejects.toMatchObject({ code: 'handoffFields' })
+  await expect(report({ ...submit, pr_number: null })).rejects.toThrow()
+  await expect(report({ ...submit, handoff: { ...handoff, unverified: '' } })).rejects.toThrow()
+  vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, draft: false })
+  await expect(report(submit)).rejects.toMatchObject({ code: 'handoffPull' })
+  expect(h.runtime.store.tickets.get(t.ticketId)?.follows ?? []).toEqual([])
+  for (const state of ['progress', 'blocked']) {
+    await report({ state, pr_number: 42 })
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: t.ticketId, purpose: 'result', text: 'Draft' })).rejects.toThrow('not ready')
+  }
+  await h.runtime.sendReplies()
+  expect(a.woken()).toEqual([])
+})
+
+it('does not submit against a superseded Dispatcher request', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  const change = await a.reply({ text: 'Submit just the code.' })
+  await h.runtime.idle(); h.step(t.worker)
+  await a.reply({ text: 'Wait, do not submit yet.' })
+  await h.runtime.idle()
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await expect(h.runTool(t.worker, 'orchestrator_report', { state: 'handoff', summary: 'Draft', pr_number: 42,
+    handoff: { trigger_id: change.trigger_id, verified: 'Tests passed', unverified: 'UI' } })).rejects.toMatchObject({ code: 'handoffUnread' })
+  await h.runtime.sendReplies()
+  expect(a.woken()).toEqual([])
+})
+
+it('keeps a submitted draft across restart without waking the Worker or duplicating its receipt', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Submit just a draft')
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'handoff', summary: 'Draft', pr_number: 42,
+    handoff: { trigger_id: t.triggerId, verified: 'Tests passed', unverified: 'UI' } })
+  await h.runtime.sendReplies()
+  expect(a.woken()).toEqual([expect.stringContaining('Verified: Tests passed. Not verified: UI')])
+  await h.restart(); await installLocal()
+  const again = await dispatcher('dispatcher-a')
+  await h.runtime.idle(); await h.runtime.sendReplies()
+  expect(ticketCard(h.runtime.store.tickets.get(t.ticketId)!).state).toBe('person/handoff')
+  expect(h.relays(t.worker)).toEqual([])
+  expect(again.woken()).toEqual([])
+  await observePull(h.runtime.context(githubKind), { ...draft, number: 42, state: 'closed', merged: true, merged_at: new Date().toISOString() })
+  expect(h.runtime.store.tickets.get(t.ticketId)?.ended?.outcome).toBe('merged')
 })
 
 it('keeps two Dispatchers apart: each gets only its own tickets\' messages and may reply only on its own dispatches', async () => {

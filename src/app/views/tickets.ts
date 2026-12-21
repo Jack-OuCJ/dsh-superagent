@@ -64,7 +64,7 @@ export function ticketDetail(host: ViewHost, id: string) {
   const opening = store.triggers.get(ticket.origin.triggerId)
   const url = opening && (triggerOrigin(opening).url ?? (opening.channel ? channelLink(view, opening.channel).url : undefined))
   // Review belongs on the open PR the Ticket follows, not the Issue or IM message where it began.
-  const follows = stage === 'person' && state.action === 'review' ? ticket.follows ?? [] : []
+  const follows = stage === 'person' && (state.action === 'review' || state.action === 'handoff') ? ticket.follows ?? [] : []
   const review = (follows.findLast(item => item.own && !item.closed) ?? follows.findLast(item => !item.closed))?.thread
   const destination = review ? store.threads.get(review) : undefined
   const reviewThread = destination && threadFacts(store, destination)

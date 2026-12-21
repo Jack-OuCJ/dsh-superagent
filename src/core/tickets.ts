@@ -406,7 +406,7 @@ export class Tickets extends EnginePart {
   /**
    * Whether a ticket's work has not finished at a close at `at`: its worker took up a person's message the ticket decides and
    * has not reported other than progress, or ended a turn, since its Session took that message into a step, or work resumed
-   * after the close, whose Assignment started after it, has no ready report or Input arrived after that report; a Policy
+   * after the close, whose Assignment started after it, has no ready or handoff report or Input arrived after that report; a Policy
    * change asks for no work.
    */
   private unfinished(ticket: Ticket, at: string): boolean {
@@ -417,7 +417,7 @@ export class Tickets extends EnginePart {
     if (taken || !(Date.parse(latest?.createdAt ?? '') > Date.parse(at))) return taken
     const report = latest?.report
     const later = ticket.inputs.some(input => input.kind !== 'policy-changed' && Date.parse(input.at) > Date.parse(report?.at ?? ''))
-    return report?.state !== 'ready' || ticket.undelivered.length > 0 || later
+    return (report?.state !== 'ready' && report?.state !== 'handoff') || ticket.undelivered.length > 0 || later
   }
   /** Add a pending Assignment; a failed delivery to the one before it no longer concerns the ticket. */
   private newAssignment(ticket: Ticket): Assignment {

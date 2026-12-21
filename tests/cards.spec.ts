@@ -24,7 +24,9 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
     ['report such scope failures internally, without unsolicited clarification'], ['proactively admitted']],
   ['An out-of-scope proactive ticket ends as dropped', 'work', ['stop and report dropped without expanding scope'], ['report blocked internally']],
   ['An out-of-scope proactive ticket ends as dropped', 'team/scope', ['report blocked, or dropped on a proactive ticket']],
-  ['A report is progress, ready, blocked, failed or dropped', 'work', ['Call orchestrator_report with progress, ready, blocked, failed or dropped;']],
+  ['A report is progress, handoff, ready, blocked, failed or dropped', 'work', ['Call orchestrator_report with progress, handoff, ready, blocked, failed or dropped;']],
+  ['An agreed draft is not acceptance', 'handoff-worker', ['state=handoff', 'trigger_id', 'verified', 'unverified']],
+  ['The host already queued the draft', 'handoff-orchestrator', ['person/handoff', 'do not relay']],
   // The assessment rules are stated once, in the main Session's admission text, which orchestrator_eval no longer repeats.
   ['An assessment judges every enabled rule and accepts only a settled, bounded change', 'dispatch', [], ['Submit rule_assessments']],
   ['An assessment judges every enabled rule and accepts only a settled, bounded change', 'admission',
@@ -163,7 +165,7 @@ it('shows a trigger and a ticket as cards with a short preview and references to
 it('shows a ticket card\'s state from a closed set: the open ticket\'s stage, the ended ticket\'s outcome', () => {
   const report = (state: string) => ({ ...ticket, assignments: [{ ...ticket.assignments[0]!, report: { state, summary: '', at: '' } }] }) as Ticket
   const cases: [Ticket, string][] = [
-    [ticket, 'person/review'], [report('blocked'), 'person/blocked'], [report('failed'), 'person/failed'], [report('waiting'), 'idle'], [report('progress'), 'working'],
+    [ticket, 'person/review'], [report('handoff'), 'person/handoff'], [report('blocked'), 'person/blocked'], [report('failed'), 'person/failed'], [report('waiting'), 'idle'], [report('progress'), 'working'],
     [{ ...ticket, attention: { id: 'q', question: 'Desktop too?' } }, 'person/answer'], [{ ...ticket, delivery: { error: 'gone', at: '' } }, 'person/delivery'],
     [{ ...ticket, assignments: [{ ...ticket.assignments[0]!, state: 'pending', report: undefined }] }, 'working/queued'],
     [{ ...ticket, ended: { at: 'e', by: 'human', reason: 'Not needed after all', outcome: 'stopped' } }, 'stopped'],
@@ -171,7 +173,7 @@ it('shows a ticket card\'s state from a closed set: the open ticket\'s stage, th
   ]
   for (const [item, state] of cases) expect(ticketCard(item).state).toBe(state)
   expect(cases.map(([item]) => ticketCard(item).state).every(state => (TICKET_STATES as readonly string[]).includes(state))).toBe(true)
-  expect(ticketCard(cases[8]![0])).toMatchObject({ ended: { at: 'e', by: 'human', reason: 'Not needed after all' } })
+  expect(ticketCard(cases.find(([, state]) => state === 'stopped')![0])).toMatchObject({ ended: { at: 'e', by: 'human', reason: 'Not needed after all' } })
   expect(ticketCard(ticket)).toMatchObject({ ticket_id: 'ticket-1', pr_number: 42, strength: 'explicit' })
   expect(ticketCard(ticket)).not.toHaveProperty('attention')
   expect(ticketCard({ ...ticket, attention: { id: 'q', question: 'Desktop too?' } })).toMatchObject({ attention: { question: 'Desktop too?' } })

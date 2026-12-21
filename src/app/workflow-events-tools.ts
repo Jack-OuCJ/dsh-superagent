@@ -12,6 +12,9 @@ interface JobEvent {
   data: { jobId: string; owner: string; startedAt: number; finishedAt?: number; toolCall?: { callId: string }; status?: string; cause?: string; detail?: string }
 }
 interface Job { callId?: string; mode?: string; progress?: string; notified?: boolean; recordOnly?: boolean }
+export interface JobWait {
+  sessionId: string; callId: string; jobId: string; requestedMs?: number; budgetMs: number; elapsedMs: number; reason: string
+}
 
 function classify(command: unknown) {
   if (typeof command !== 'string' || /[;&|`$<>\r\n]/.test(command)) return
@@ -75,6 +78,13 @@ export class WorkflowTools {
     if (exec.name === 'bash') Object.assign(call, classify((exec.arguments as { command?: unknown })?.command))
     emit('tool.start', call)
     return call
+  }
+
+  /** Only the host knows the applied cap and why it released the wait. A cancelled call may have no read. */
+  wait({ jobId, callId, requestedMs, budgetMs, elapsedMs, reason }: JobWait, emit: Emit) {
+    if (!this.jobs.has(jobId) || !['terminal', 'timeout', 'interrupted', 'cancelled', 'error'].includes(reason)) return
+    if (!Number.isFinite(budgetMs) || !Number.isFinite(elapsedMs) || (requestedMs !== undefined && !Number.isFinite(requestedMs))) return
+    emit('job.wait', { jobId, callId, requestedMs, budgetMs, elapsedMs, reason })
   }
 
   result(exec: ToolExecution, result: ToolExecutionResult, emit: Emit) {

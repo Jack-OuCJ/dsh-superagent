@@ -240,6 +240,30 @@ describe('subscription fan-out', () => {
     expect(ticket.assignments).toHaveLength(2)
     expect(ticket.inputs.filter(input => input.kind === 'resumed')).toHaveLength(1)
   })
+  it('retires a failed automated delivery when a draft is handed off, including late errors', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const ticket = () => h.repo.tickets.get(id)!
+    const assignment = runningAssignment(ticket())!.id
+    h.engine.receive(trigger('ci', { human: false }))
+    h.engine.deliveryFailed(id, assignment, 'Session busy')
+    expect(ticketStage(ticket())).toEqual({ stage: 'person', action: 'delivery' })
+    h.engine.report(id, { state: 'handoff', summary: 'Draft' })
+    expect(ticketStage(ticket())).toEqual({ stage: 'person', action: 'handoff' })
+    h.engine.deliveryFailed(id, assignment, 'Late failure')
+    expect(ticket().delivery).toBeUndefined()
+  })
+  it('keeps the draft handoff across a restart after context-only activity', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const ticket = () => h.repo.tickets.get(id)!
+    const assignment = runningAssignment(ticket())!.id
+    h.engine.followForContext(id, { source: 'chat', id: 'issue' })
+    h.engine.report(id, { state: 'handoff', summary: 'Draft' })
+    h.tick(1); h.engine.receive(trigger('2', { threads: [{ source: 'chat', id: 'issue' }] })); h.settle()
+    expect(ticket().inputs.at(-1)).toMatchObject({ triggerId: '2', context: true })
+    h.engine.assignmentInterrupted(id, assignment)
+    expect(ticketStage(ticket())).toEqual({ stage: 'person', action: 'handoff' })
+    expect(ticket().assignments).toHaveLength(1)
+  })
   it('takes delivery reports only from the assignment that still runs the open ticket', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!

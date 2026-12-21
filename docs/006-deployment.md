@@ -4,7 +4,7 @@ Use this guide to install, configure and operate dsh-superagent. It covers accou
 
 ## What runs
 
-- **A dedicated DeepSeek Harness profile**, called `superagent` in this guide. Create it from the Web profile template. It loads the bundle and serves its panel on `127.0.0.1`. Keep it separate from the profile you work in: the plugin changes process-wide `PATH` and git settings, and its process needs independent restarts and upgrades.
+- **A DeepSeek Harness profile**, called `superagent` in this guide. A separate Web profile lets you restart and upgrade the service independently. You can also run personal Sessions in the same Host: dispatching a Ticket or opening its directory does not change their CLI selection or Git settings.
 - **An agent GitHub account.** The agent comments, pushes branches and opens pull requests as this account, through a GitHub CLI signed in only as that account.
 - **Optional:** a Feishu bot for chat requests.
 
@@ -20,6 +20,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 ## Prerequisites
 
+- A DSH build within `engines.dsh` that includes `shellEnv.registerExecutionEnv`, `requireExecutionEnv` and `executionEnv`, with matching shell tools, subagent providers and local subprocess support (`supportsLocalExecutionEnv`). The version alone is not sufficient: builds of 0.3.0-rc.2 without these capabilities cannot run this bundle. Do not bypass version checks or mix old and new Host packages.
 - Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ and tmux
 - GitHub CLI (`gh`) 2.48 or later. Source CLI fields must point to `gh` or `lark-cli` wrappers; the host relies on their subcommands and output formats.
 - A primary repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone of each watched repository. Install `git-lfs` if any uses Git LFS.
@@ -70,19 +71,16 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 ## Install
 
-Run this block once, on a machine that has no `superagent` profile yet:
+Install the compatible DSH build first. Then run this block once, on a machine that has no `superagent` profile yet:
 
 ```sh
-npm install -g @deepseek-ai/dsh@0.2.1-rc.3
 git clone <this repository> dsh-superagent && cd dsh-superagent
 pnpm install && pnpm build
 dsh superagent --from-default-profile web --dump-config > /dev/null
 dsh plugin --profile superagent add "link:$PWD"
 ```
 
-The pinned version above is public; other versions must satisfy `engines.dsh` in `package.json`.
-
-The fourth command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The fifth installs this bundle. Set `DSH_HOME` to relocate the default `~/.dsh` directory.
+The third command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The fourth installs this bundle. Set `DSH_HOME` to relocate the default `~/.dsh` directory.
 
 Run the profile-creation command only for a new installation. If the profile already exists, that command replaces it and deletes its `cordis.patch.yml`, including machine configuration. Do not use it for upgrades.
 
@@ -282,9 +280,9 @@ A repository skipped at startup is not polled. Restore access or connectivity, t
 
 Setup writes the worker environment and checks that git uses only the agent credentials for github.com. A Feishu setup failure disables only the Feishu Source.
 
-The process environment that setup writes:
+Only Workers and their managed subagents get the following defaults on top of the normal DSH child environment. Workspace preparation uses the same defaults and receives the Ticket variables separately. Source listeners and replies use the configured clients directly. Neither startup nor shutdown rewrites the Host environment.
 
-- **Command shims** in `<stateDir>/worker-bin`, first on `PATH`: `gh` runs the agent's CLI; `lark-cli` runs the bot's CLI; blocked commands fail. A shim removes its own directory from `PATH` before it runs its target.
+- **Command shims** in `<stateDir>/worker-bin`, first on `PATH`: `gh` runs the agent's CLI; `lark-cli` runs the bot's CLI or fails if the bot is unavailable; blocked commands fail. A shim removes its own directory from `PATH` before it runs its target.
 - **git configuration** in `<stateDir>/worker-gitconfig`: replaces the operator's global and system git configuration. It selects the agent CLI as the github.com credential helper, rewrites GitHub SSH addresses to HTTPS and defines Git LFS filters. Personal git settings such as an HTTP proxy do not apply. No commit identity is set here, git never prompts for credentials, and `GH_TOKEN` and `GITHUB_TOKEN` are removed.
 
 A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write stops setup. A Ticket directory inside a git repository whose own configuration adds credentials fails the Ticket.
@@ -297,8 +295,9 @@ From an allowed GitHub account, open an Issue or post a comment containing `@<ag
 
 1. Wait until no Executor is in the middle of a turn.
 2. Back up `<stateDir>/orchestrator.sqlite`.
-3. Run `git pull && pnpm install && pnpm build`.
-4. Run `scripts/dsh-superagent restart` and inspect its status.
+3. Stop the service and upgrade DSH first. Fully quit and restart Desktop when upgrading its Host; a plugin reload cannot replace the shell or subagent implementations.
+4. Update the bundle with `git pull && pnpm install && pnpm build`. Keep the existing profile, account wrappers, Source settings and state directory. No account rebinding is required.
+5. Start the service with `scripts/dsh-superagent start` and inspect its status. In an ordinary Session, check `command -v gh` and `command -v lark-cli`: neither should resolve inside `worker-bin`.
 
 A restart ends running Assignments and starts replacements with recovery notes. Team text and overridden prompt parts are retained; parts without overrides follow the new defaults. Review parts marked **Default updated** after upgrading.
 
@@ -332,6 +331,7 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | `… timed out after 90 s`, `… was stopped by …`, `… exited with code …` or `… could not run: …` | A CLI failed without printing why; run the named program by hand as the operator's user to see its own message |
 | The panel says dsh-superagent is not answering | It is restarting, or did not start because of its configuration; the DeepSeek Harness log names the cause |
 | `dsh-superagent configuration has keys it does not use` (log) | Remove the named keys; the message says where each value lives now |
-| The log says the plugin is incompatible with the running dsh | Install a DeepSeek Harness version within the `engines.dsh` range |
+| An ordinary Session cannot find a CLI | Run `command -v gh` and `command -v lark-cli` **in that Session**. Desktop may not inherit a terminal's search path. Make the native CLI visible to the Host and restart it, then repeat the check. A missing command is not a login failure. Do not add `worker-bin` to the Host path or switch accounts. |
+| The Host reports incompatibility, a missing policy or an unsupported execution target | Check the prerequisites above, use local execution and wait for setup to finish. Managed commands cannot run with personal credentials as a fallback. |
 | The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. On GitHub, a mention added by editing an Issue's body is not received; mention the agent in a comment |

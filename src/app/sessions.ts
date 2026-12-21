@@ -12,6 +12,7 @@ import { mandateInstructions, ticketOfSession, workerSessionId } from '../execut
 import { WorkerDelegation, workerErrorDetail } from '../executor/delegation.ts'
 import { delegatedRepository, homeRoot } from '../executor/repositories.ts'
 import { delegationWorkerId } from '../delegation-id.ts'
+import { WorkerExecution, type ExecutionHost } from './worker-execution.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { SessionTitleSchema } from './assessment.ts'
 import { AgentDelivery, messageId, type DeliveryMode } from './delivery.ts'
@@ -38,6 +39,8 @@ interface WorkingDirectoryHost {
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
+  readonly shellEnv: ExecutionHost
+  readonly workerEnvironment: Record<string, string | undefined>
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
@@ -63,6 +66,7 @@ interface SessionBinding {
   skills?: { revision: number; dispose: () => void }
   subagent?: string
   work?: ReturnType<typeof workerPermissions>
+  executionReady?: boolean
 }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
@@ -107,6 +111,7 @@ function noWait({ name, arguments: input }: { name: string; arguments: unknown }
  */
 export class Sessions {
   readonly delegation: WorkerDelegation
+  private readonly execution: WorkerExecution
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
@@ -116,6 +121,7 @@ export class Sessions {
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
+    this.execution = new WorkerExecution(host)
     this.agentDelivery = new AgentDelivery(host.context)
     this.delegation = new WorkerDelegation(host.context, host.lifetime, worker => {
       const ticket = this.ticketOf(worker)
@@ -125,6 +131,12 @@ export class Sessions {
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
+  /** Guard known Session ids before asynchronous setup, even when their Agents aren't loaded. */
+  protectWorkers(): () => Promise<void> {
+    return this.execution.install(agent => this.bindings.get(agent)?.executionReady === true)
+  }
+  /** Protect newly committed Worker ids even if the first Assignment is queued behind the slot limit. */
+  requireWorker(ticket: Ticket): void { this.execution.requireWorker(ticket) }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
     const ctx = this.ctx
@@ -166,7 +178,7 @@ export class Sessions {
       if (!execution || typeof args.cwd !== 'string' || !args.cwd.trim()) return { kind: 'deny', reason: 'Expected a ticket repository directory' }
       try {
         const cwd = isAbsolute(args.cwd) ? args.cwd : `${this.cwd(agent) ?? execution.directory}${sep}${args.cwd}`
-        await delegatedRepository(ctx, execution, cwd, exec.signal)
+        await delegatedRepository(ctx, execution, cwd, exec.signal, () => this.host.workerEnvironment)
       } catch (error) { return { kind: 'deny', reason: String(error) } }
       return next()
     })
@@ -196,6 +208,7 @@ export class Sessions {
       if (!agent.session.header.parentSession || this.bindings.has(agent) || delegationWorkerId(agent.id)) continue
       try { await this.limitSubagent(agent) }
       catch (error) {
+        if (this.host.lifetime.aborted || this.ctx.agents.get(agent.id) !== agent) continue
         // A stale child must not prevent other tickets from recovering. A fresh activation revalidates from disk.
         const reason = `Cannot restore delegated Session ${agent.id}: ${String(error)}`
         this.ctx.logger.warn(reason)
@@ -348,11 +361,12 @@ export class Sessions {
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
   private async decorate(agent: Agent, master = agent.id === this.host.masterId): Promise<void> {
-    if (this.bindings.has(agent)) return
+    if (this.host.lifetime.aborted || this.bindings.has(agent)) return
     if (delegationWorkerId(agent.id) !== undefined) return
     const host = this.host
     const ticket = master ? undefined : this.ticketOf(agent)
     if (!master && !ticket) { await this.limitSubagent(agent); return }
+    if (ticket) this.execution.requireWorker(ticket)
     const binding: SessionBinding = { disposers: [] }
     this.bindings.set(agent, binding)
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
@@ -389,7 +403,8 @@ export class Sessions {
         const execution = this.ticketOf(agent)?.execution
         if (!execution) throw new Error('Ticket workspace is no longer available')
         return execution
-      })
+      }, () => this.host.workerEnvironment)
+      binding.executionReady = true
     }
   }
   /**
@@ -450,43 +465,29 @@ export class Sessions {
    * it is.
    */
   private async limitSubagent(agent: Agent): Promise<void> {
-    if (agent.session.header.origin && agent.session.header.origin !== 'subagent') return
-    let parent = agent.session.header.parentSession
-    const seen = new Set<SessionId>()
-    while (parent !== undefined && !seen.has(parent)) {
-      const ticketId = ticketOfSession(parent)
-      if (ticketId !== undefined) {
-        const ticket = this.host.store.tickets.get(ticketId)
-        if (!ticket) return
-        const binding: SessionBinding = { disposers: [], subagent: ticketId }
-        this.bindings.set(agent, binding)
-        this.workOnly(agent, ticketId, binding)
-        const execution = ticket.execution
-        if (!execution) return
-        const cwd = this.cwd(agent)
-        if (!cwd || cwd === execution.directory || await realpath(cwd) === await realpath(execution.directory)) return
-        const repo = await delegatedRepository(this.ctx, execution, cwd, this.host.lifetime)
-        if (this.bindings.get(agent) !== binding) return
-        binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-delegation', order: 9999, interpolate: false, text: context => {
-          const current = this.host.store.tickets.get(ticketId) ?? ticket
-          const { config } = this.promptFor(agent, context.signal !== undefined)
-          const variables = this.host.environment(current).filter(item => item.owner === 'executor'
-            && (repo.branch || item.key !== 'DSH_SUPERAGENT_BRANCH'))
-          return [config.scope, config.delivery, mandateInstructions(current.mandate), environmentSection(config, variables),
-            `Your project directory is ${JSON.stringify(repo.cwd)}. Delivery: ${repo.delivery}.`,
-            'Work only on the delegated task. Return results to the Worker. Do not push, open PRs, merge or report on its behalf.'].join('\n\n')
-        } }))
-        await this.installSkills(agent, binding, execution.directory)
-        return
-      }
-      seen.add(parent)
-      const live = this.ctx.agents.get(parent)
-      // DSH may resume a child without restoring its intermediate parents.
-      const header = live?.session.header ?? await this.ctx.sessionPersistence.stat?.(parent).then(found => found?.header, () => undefined)
-      const worker = delegationWorkerId(parent)
-      if (worker && header?.parentSession !== worker) throw new Error('Delegation Session belongs to a different Worker')
-      parent = header?.parentSession
+    const ticket = await this.execution.ticketForChild(agent)
+    if (!ticket || this.host.lifetime.aborted || this.bindings.has(agent) || this.ctx.agents.get(agent.id) !== agent) return
+    const binding: SessionBinding = { disposers: [], subagent: ticket.id }
+    this.bindings.set(agent, binding)
+    this.workOnly(agent, ticket.id, binding)
+    const execution = ticket.execution
+    if (!execution) return
+    const cwd = this.cwd(agent)
+    if (cwd && cwd !== execution.directory && await realpath(cwd) !== await realpath(execution.directory)) {
+      const repo = await delegatedRepository(this.ctx, execution, cwd, this.host.lifetime, () => this.host.workerEnvironment)
+      if (this.bindings.get(agent) !== binding) return
+      binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-delegation', order: 9999, interpolate: false, text: context => {
+        const current = this.host.store.tickets.get(ticket.id) ?? ticket
+        const { config } = this.promptFor(agent, context.signal !== undefined)
+        const variables = this.host.environment(current).filter(item => item.owner === 'executor'
+          && (repo.branch || item.key !== 'DSH_SUPERAGENT_BRANCH'))
+        return [config.scope, config.delivery, mandateInstructions(current.mandate), environmentSection(config, variables),
+          `Your project directory is ${JSON.stringify(repo.cwd)}. Delivery: ${repo.delivery}.`,
+          'Work only on the delegated task. Return results to the Worker. Do not push, open PRs, merge or report on its behalf.'].join('\n\n')
+      } }))
+      await this.installSkills(agent, binding, execution.directory)
     }
+    binding.executionReady = true
   }
   private cwd(agent: Agent): string | undefined {
     const directory = this.ctx.get('workingDirectory') as WorkingDirectoryHost | undefined

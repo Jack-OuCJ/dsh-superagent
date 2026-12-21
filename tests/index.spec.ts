@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { Config, type Machine } from '../src/deployment.ts'
 import { apply } from '../src/index.ts'
+import { shellEnvRegistry } from './fixtures/shell-env.ts'
 
 // Stub Runtime to capture the resolved Machine settings and restart callback.
 const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void }[])
@@ -13,7 +14,7 @@ vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
 /** Simulate the Cordis loader updating a volatile configuration reference in place. */
 const commit = (reference: unknown, value: unknown) => { (reference as Record<symbol, (value: unknown) => void>)[Symbol.for('cosmokit.volatile.write')]!(value) }
 
-function context() {
+function context(shellEnv: unknown = shellEnvRegistry()) {
   const handlers = new Map<string, () => void>()
   const configure = vi.fn(() => () => {})
   const describe = vi.fn(() => [])
@@ -22,11 +23,20 @@ function context() {
     inject: vi.fn((_services: string[], callback: (child: unknown) => void) => { callback({ effect: (effect: () => unknown) => effect(), settings: { configure } }) }),
     effect: vi.fn(),
     fiber: { restart: vi.fn(async () => {}) },
-    get: vi.fn((name: string) => name === 'settings' ? { describe } : undefined),
+    get: vi.fn((name: string) => name === 'settings' ? { describe } : name === 'shellEnv' ? shellEnv : undefined),
     logger: { info: vi.fn(), error: vi.fn() },
   }
   return { ctx, handlers, configure, describe }
 }
+
+it.each([null, { collect() {} }, { ...shellEnvRegistry(), requireExecutionEnv: undefined }])(
+  'refuses an incompatible DSH before starting setup or registering effects (%#)', async shellEnv => {
+    const { ctx } = context(shellEnv)
+    const started = runtimes.length
+    await expect(apply(ctx as never, Config({ stateDir: '/srv/state' }))).rejects.toThrow(/upgrade DSH.*shellEnv/i)
+    expect(runtimes).toHaveLength(started)
+    expect(ctx.inject).not.toHaveBeenCalled()
+  })
 
 it('reads a limit DSH commits a new value of without a restart, and asks DSH to generate no settings page', async () => {
   const { ctx, handlers, configure } = context()

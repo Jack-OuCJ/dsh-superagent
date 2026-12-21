@@ -225,6 +225,33 @@ it('tracks foreground promotion, query progress and terminal collection without 
   expect(JSON.stringify(all)).not.toContain('secret')
 })
 
+it('records wait budgets and outcomes separately from reads, only for observed jobs under a live grant', () => {
+  const { ctx, event, enable, rows, gate } = fixture()
+  const send = (fields: object) => (ctx as unknown as { emit(kind: string, payload: object): void }).emit('tool-jobs/wait', {
+    sessionId: 'worker', jobId: 'job1', budgetMs: 5000, elapsedMs: 12.5, detail: 'secret', ...fields,
+  })
+  enable()
+  event('job/registered', { owner: 'worker', jobId: 'job1', startedAt: Date.now() })
+  send({ callId: 'short', requestedMs: 10, budgetMs: 10, reason: 'timeout' })
+  send({ callId: 'long', requestedMs: 400_000, budgetMs: 300_000, reason: 'terminal' })
+  send({ callId: 'relay', reason: 'interrupted' })
+  send({ callId: 'abort', reason: 'cancelled' })
+  send({ callId: 'bad', reason: 'secret' })
+  send({ callId: 'unknown', jobId: 'secret', reason: 'error' })
+  send({ callId: 'other', sessionId: 'other', reason: 'cancelled' })
+  rmSync(gate)
+  send({ callId: 'off', reason: 'timeout' })
+  const data = rows().filter(row => row.kind === 'job.wait' || row.kind === 'job.query')
+  expect(data).toMatchObject([
+    { kind: 'job.wait', session: 'worker', jobId: 'job1', callId: 'short', requestedMs: 10, budgetMs: 10, elapsedMs: 12.5, reason: 'timeout' },
+    { callId: 'long', requestedMs: 400_000, budgetMs: 300_000, reason: 'terminal' },
+    { callId: 'relay', budgetMs: 5000, reason: 'interrupted' },
+    { callId: 'abort', reason: 'cancelled' },
+  ])
+  expect(data[2]).not.toHaveProperty('requestedMs')
+  expect(JSON.stringify(rows())).not.toContain('secret')
+})
+
 it('counts only actual calls, taking the first meaningful chunk and authoritative usage per settlement', () => {
   vi.useFakeTimers()
   const { event, enable, rows, stream, chunk, file } = fixture()
