@@ -23,6 +23,12 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
 | Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
 
+### Engineering review
+
+From **Overview**, choose **Open sanitized report** and select one authorized `pilot.py` JSON output. To inspect background queries, include the corresponding `aggregate.py` replay files in the same selection (101 files and 8 MiB total at most). The dialog reads the files locally. Closing it discards the report without enabling collection or writing to a Ticket.
+
+Select a metric to inspect its signals, advice, history or definition. The report supplies the trial decision. The panel flags possible regressions and recurring extra queries separately. **Replay examples** opens synthetic data instead of reading a report.
+
 ### Reading individual records
 
 A dropped message links to its Ticket, or to its Thread when it has no Ticket. The Source page explains whether its conversation disappeared or the Source stopped listening to it.
