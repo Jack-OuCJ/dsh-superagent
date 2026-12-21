@@ -31,6 +31,10 @@ interface Ports {
   onError?(error: unknown): void
 }
 
+function archived(done: string[]) {
+  return done.includes('archive') || done.includes('remove+archive')
+}
+
 function endTime(ticket: Ticket) {
   const at = ticket.ended?.at
   return at && z.iso.datetime({ offset: true }).safeParse(at).success ? Date.parse(at) : Infinity
@@ -81,7 +85,7 @@ export class Cleanup {
   }
   async manualItems() {
     const items = (await this.ports.tickets()).flatMap(ticket => {
-      if (!ticket.ended || !ticket.execution?.directory || this.completed(ticket).some(a => a === 'archive' || a === 'remove+archive')) return []
+      if (!ticket.ended || !ticket.execution?.directory || archived(this.completed(ticket))) return []
       const { directory } = ticket.execution
       const parent = basename(dirname(directory))
       const created = new Date(ticket.createdAt)
@@ -161,14 +165,14 @@ export class Cleanup {
     if (!Number.isFinite(age) || age < 0) return { ...row, reason: '结束时间无效' }
     if (!directory) return { ...row, reason: '缺少工作区登记' }
     if (manual) {
-      if (done.includes('archive') || done.includes('remove+archive')) return { ...row, reason: '本周期已归档' }
+      if (archived(done)) return { ...row, reason: '本周期已归档' }
       return { ...row, action: done.includes('remove') ? 'archive' : 'remove+archive', result: 'planned' }
     }
     const completed = status === 'merged' || status === 'completed'
     if (!completed && status !== 'stopped' && status !== 'dropped') return { ...row, reason: '未确认可清理的结束状态' }
     if (age < settings.cacheHours) return { ...row, result: 'waiting', reason: '未到清理时间' }
     const removeAt = completed ? settings.completedHours : settings.stoppedHours
-    if (done.includes('archive') || done.includes('remove+archive')) return { ...row, result: 'done', reason: '本周期已归档' }
+    if (archived(done)) return { ...row, result: 'done', reason: '本周期已归档' }
     if (age >= settings.archiveHours) return { ...row, result: 'planned', action: done.includes('remove') ? 'archive' : 'remove+archive' }
     if (done.includes('remove')) return { ...row, result: 'waiting', reason: '工作区已清理，等待归档' }
     if (age >= removeAt) return { ...row, result: 'planned', action: 'remove' }
@@ -218,13 +222,20 @@ export class Cleanup {
     const all = await this.ports.tickets()
     const byId = new Map(all.map(ticket => [ticket.id, ticket]))
     const manual = selected ? true : undefined
-    const tickets = selected ? selected.map(id => {
-      const ticket = byId.get(id)
-      if (!ticket) throw new Error('所选工单已不存在，请重新预览')
-      return ticket
-    }) : [...all].sort((a, b) => endTime(a) - endTime(b))
-    for (const ticket of tickets) {
+    const ids = selected ?? [...all].sort((a, b) => endTime(a) - endTime(b)).map(ticket => ticket.id)
+    for (const id of ids) {
       if (!current()) break
+      const ticket = byId.get(id)
+      if (!ticket) {
+        if (preview) throw new Error('所选工单已不存在，请重新预览')
+        const prior = scope?.get(id)?.expected
+        const skipped: Row = { ticket: id, status: prior?.status ?? 'unknown', endedAt: prior?.endedAt,
+          directory: prior?.directory ?? '', at: new Date(now).toISOString(), manual,
+          action: 'skip', result: 'protected', bytes: 0, totalBytes: 0, reason: '确认后工单已不存在' }
+        rows.push(skipped)
+        this.record(skipped)
+        continue
+      }
       const done = this.completed(ticket)
       const row = this.plan(ticket, settings, now, done, manual)
       const identity = JSON.stringify([row.endedAt, row.status, row.directory, ticket.execution?.root,

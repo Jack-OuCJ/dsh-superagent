@@ -13,7 +13,7 @@ import { Store } from '../src/app/store.ts'
 import { Cleanup, type Row } from '../src/app/cleanup.ts'
 import { KV } from '../src/kv.ts'
 import { CleanupWorker } from '../src/app/cleanup-worker.ts'
-import { mkdir, mkdtemp, writeFile, readFile, rename, rmdir, unlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, readFile, rename, rmdir, symlink, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { checkedPulls, invokeWorkspace } from '../src/app/cleanup-workspace.ts'
@@ -241,6 +241,24 @@ it('protects a manual workspace containing an active job or another Session work
   workspaces.push({ path: join(directory, 'repo'), sessionIds: ['other'] })
   expect(await process(planned)).toMatchObject({ result: 'protected' })
   expect(existsSync(approved)).toBe(false)
+})
+
+it.each(['workspace', 'worktree', 'missing'])('rechecks another Session’s external workspace alias: %s', async scenario => {
+  const { process, directory, workspaces, approved, archiveSession } = await manualScan()
+  const tree = join(directory, 'repo'), alias = join(dirname(dirname(directory)), 'external')
+  await mkdir(tree, { recursive: true })
+  workspaces.push({ path: alias, sessionIds: ['other'] })
+  const planned = await process()
+  expect(planned.result).toBe('planned')
+  if (scenario === 'missing') {
+    expect(await process(planned)).toMatchObject({ result: 'done', action: 'archive' })
+    return
+  }
+  await symlink(scenario === 'workspace' ? directory : tree, alias, 'dir')
+  expect(await process(planned)).toMatchObject({ result: 'protected' })
+  expect(await process()).toMatchObject({ result: 'protected' })
+  expect(existsSync(approved)).toBe(false)
+  expect(archiveSession).not.toHaveBeenCalled()
 })
 
 it('withdraws manual GO if the workspace becomes shared during preflight', async () => {

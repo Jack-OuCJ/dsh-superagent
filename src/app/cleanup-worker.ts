@@ -25,6 +25,19 @@ declare module '@deepseek-ai/cordis' {
 const home = join(homedir(), 'Projects', 'home-repo')
 type Guarded = { registerSessionGuard?(guard: (id: SessionId) => boolean): () => void }
 
+// The registry retains historical paths after removal. Other lookup errors cannot prove ownership.
+function existingPath(path: string) {
+  try { return realpathSync.native(path) } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    return undefined
+  }
+}
+
+function atOrBelow(directory: string, path: string | undefined) {
+  return path === directory || path?.startsWith(directory + sep)
+}
+
 /** Couples one execution lease to the filesystem helper and the stable Worker identity. */
 export class CleanupWorker {
   private installed = false
@@ -111,8 +124,10 @@ export class CleanupWorker {
     return this.quiet(id)
   }
   private ownsWorkspace(directory: string, id: SessionId, manual?: true) {
+    const physical = manual && existingPath(directory)
     const matches = this.ctx.workspaceRegistry.list().filter(item => item.path === directory || item.sessionIds.includes(id)
-      || manual && (resolve(item.path) === directory || resolve(item.path).startsWith(directory + sep)))
+      || manual && atOrBelow(directory, resolve(item.path))
+      || physical && atOrBelow(physical, existingPath(item.path)))
     const workspace = matches[0]
     return matches.length === 1 && workspace?.path === directory && workspace.sessionIds.includes(id)
       && workspace.sessionIds.every(other => other === id)

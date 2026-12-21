@@ -81,6 +81,17 @@ it('binds manual removal to selected ended tickets only, independently of ordina
   await expect(cleanup.manualRun(stale.token)).rejects.toThrow()
 })
 
+it('skips a missing ticket without losing its siblings or accepting new ones in the batch', async () => {
+  tickets = [ticket('gone', 'closed', 1), ticket('keep', 'completed', 2)]
+  const { token } = await cleanup.manualPreview(['gone', 'keep'])
+  tickets[0] = ticket('replacement', 'merged', 1)
+  process.mockClear()
+  const { rows } = await cleanup.manualRun(token)
+  expect(rows).toMatchObject([{ ticket: 'gone', result: 'protected', action: 'skip' }, { ticket: 'keep', result: 'done' }])
+  expect(process.mock.calls.map(([request]) => request.ticket.id)).toEqual(['keep'])
+  expect(cleanup.status().history.map(row => row.ticket)).toEqual(['keep', 'gone'])
+})
+
 it('shows successful manual removals even when archiving fails, without double counting history', async () => {
   tickets = [ticket('chosen', 'stopped', 1)]
   process.mockImplementation(async ({ row, preview, audit }) => {
