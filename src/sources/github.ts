@@ -4,13 +4,13 @@ import { key, threadKey, type Thread, type Trigger } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Tally } from '../infra/commands.ts'
-import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
+import { ciCounts, ciEpisodes, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubLocation, githubPage, githubRepositoryScope, githubThread, githubThreadAddress,
   issueTrigger, IssueSchema, matchesGithubRepository, primaryGithubScope, pullTrigger, SOURCE }
   from './github-trigger.ts'
 import { githubLink, sendGithub } from './github-channel.ts'
 import type { GithubComment, GithubIssue, GithubRepositoryNames, GithubScope, PullRef } from './github-trigger.ts'
-import { observePull, pullNumbersFor, readPull, threadInScope, type Pull } from './github-pull.ts'
+import { observePull, pullOwner, pullNumbersFor, readPull, threadInScope, type Pull } from './github-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import { KV } from '../kv.ts'
 import { cursorAt, pause, POLL_HORIZON_MS, pollThreads as pollEach } from './poll.ts'
@@ -516,21 +516,31 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
 }
-/** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
+/** Owned PRs report new failure episodes even on the first poll. Other PRs retain baseline/change notifications. */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<void> {
   const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), pr.head.sha, round.tally)
   if (stopped(ctx, round)) return
   const fingerprint = key(JSON.stringify(snapshot))
   const checkpoint = round.keys.ci(number)
   const previous = ctx.state.get(checkpoint)
-  if (previous?.fingerprint === fingerprint) return
+  const owner = pullOwner(ctx, pr)
+  const changed = previous?.fingerprint !== fingerprint
+  if (!changed && (!owner || previous.activeFailures)) return
   const revision = previous ? previous.revision + 1 : 0
-  if (previous) {
-    const summary = ciSummary(snapshot, `PR #${number}`, readResource(ctx, `pulls/${number}/checks`))
-    await receiveGithub(ctx, ciTrigger(pr, revision, summary, scope(ctx)))
+  const counts = ciCounts(snapshot)
+  const episodes = owner ? ciEpisodes(snapshot, previous?.activeFailures) : undefined
+  const missing = !counts.failed && !counts.running && episodes?.unresolved
+  // Proactive diagnosis is separate from a ticket's existing subscription to ordinary CI changes.
+  const diagnosticMode = owner && counts.failed && ctx.tickets.canDiagnoseCi?.(owner)
+  const diagnosis = diagnosticMode && episodes?.started.length ? episodes.started : undefined
+  const update = previous && changed && !missing && !diagnosticMode
+  if (diagnosis || update) {
+    const summary = ciSummary(snapshot, `PR #${number}`, readResource(ctx, `pulls/${number}/checks`), diagnosis)
+    const trigger = ciTrigger(pr, revision, summary, scope(ctx))
+    await receiveGithub(ctx, { ...trigger, meta: { ...trigger.meta, sha: snapshot.head, ...diagnosis ? { diagnosis: true } : {} } })
   }
-  ctx.state.set(checkpoint, { fingerprint, revision })
-  ctx.threads.describe(numberedThread(ctx, number), { facts: { ci: ciFact(ciCounts(snapshot)) } })
+  ctx.state.set(checkpoint, { fingerprint, revision, ...episodes ? { activeFailures: episodes.active } : {} })
+  ctx.threads.describe(numberedThread(ctx, number), { facts: { ci: missing ? null : ciFact(counts) } })
 }
 function nameThread(ctx: SourceContext, number: number, title: string): void {
   const thread = numberedThread(ctx, number)

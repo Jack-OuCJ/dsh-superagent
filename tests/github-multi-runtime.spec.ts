@@ -29,6 +29,7 @@ function fakeGithub() {
   const reviews = new Map<string, unknown[]>()
   const comments = new Map<string, Array<{ id: number; body: string; user: { login: string }; created_at: string; html_url?: string }>>()
   const checks = new Map<string, 'failure' | 'success'>()
+  const statuses = new Map<string, { context: string; state: string }[]>()
   const posts: { target: string; body: string }[] = []
   const unexpected: string[] = []
   const inaccessible = new Set<string>()
@@ -70,12 +71,12 @@ function fakeGithub() {
       if (path === 'commits/main') return JSON.stringify({ sha: HEAD })
       if (path === `commits/${HEAD}/check-runs`) return JSON.stringify([{ check_runs: [{ name: `${repo}-checks`, status: 'completed',
         conclusion: checks.get(repo) ?? 'success' }] }])
-      if (path === `commits/${HEAD}/statuses`) return list([])
+      if (path === `commits/${HEAD}/statuses`) return list(statuses.get(repo) ?? [])
     }
     unexpected.push(args.join(' '))
     throw new Error(`Unexpected gh command: ${args.join(' ')}`)
   })
-  return { run, details, notify, stream, reviews, comments, checks, posts, unexpected, inaccessible, available, repositoryIds, renamedTo, notifications }
+  return { run, details, notify, stream, reviews, comments, checks, statuses, posts, unexpected, inaccessible, available, repositoryIds, renamedTo, notifications }
 }
 
 const acceptArgs = (triggerId: string, name: string) => ({ kind: 'accept', trigger_id: triggerId, title: `Fix ${name}`,
@@ -147,6 +148,98 @@ const repositoryOf = (h: Host, id: string) =>
   h.runtime.ticketEnvironment(h.runtime.store.tickets.get(id)!).find(item => item.key === 'DSH_SUPERAGENT_GITHUB_REPOSITORY')?.value
 
 describe('GitHub multi-repository Runtime', () => {
+  async function ownedPull() {
+    const gh = fakeGithub(), h = await start(gh)
+    const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot fix this title'))
+    const pr = pull(PRIMARY, 83, 'agent-bot', ticket.execution!.branch!)
+    gh.details.set(`${PRIMARY}/pulls/83`, pr)
+    gh.details.set(`${PRIMARY}/issues/83`, { ...pr, pull_request: { url: pr.html_url } })
+    await report(h, sessionId, 83, 'progress')
+    return { gh, h, sessionId, pr, failures: () => triggers(h).filter(t => t.meta.ci && t.text.startsWith('CI failed')) }
+  }
+
+  it('delivers an initially failing owned PR to its existing ticket once per failure episode without GitHub writes', async () => {
+    const { gh, h, sessionId, failures } = await ownedPull()
+    gh.checks.set(PRIMARY, 'failure')
+    await poll(h)
+    expect(failures()).toHaveLength(1)
+    const first = failures()[0]!
+    expect(first).toMatchObject({ human: false, meta: { repository: PRIMARY, number: 83, sha: HEAD } })
+    expect(h.relays(sessionId).filter(item => item.trigger_id === first.id)).toHaveLength(1)
+    await poll(h)
+    expect(failures()).toHaveLength(1)
+    gh.checks.set(PRIMARY, 'success')
+    await poll(h)
+    gh.checks.set(PRIMARY, 'failure')
+    await poll(h)
+    expect(failures()).toHaveLength(2)
+    expect(h.runtime.store.tickets.list()).toHaveLength(1)
+    expect(gh.posts).toEqual([])
+    expect(gh.unexpected).toEqual([])
+  })
+
+  it('keeps owned check and status failures separate across unrelated churn, pending reruns and missing results', async () => {
+    const { gh, h, failures } = await ownedPull()
+    gh.checks.set(PRIMARY, 'failure')
+    const observe = async (state?: string) => {
+      gh.statuses.set(PRIMARY, state ? [{ context: `${PRIMARY}-checks`, state }] : [])
+      await poll(h)
+      return failures().length
+    }
+    expect(await observe('pending')).toBe(1)
+    expect(await observe('success')).toBe(1)
+    expect(await observe('error')).toBe(2)
+    expect(failures().find(t => t.text.includes('2/2'))?.text).toContain(`New failures: status: ${PRIMARY}-checks\n`)
+    expect(await observe('pending')).toBe(2)
+    expect(await observe()).toBe(2)
+    expect(await observe('failure')).toBe(2)
+    expect(await observe('success')).toBe(2)
+    expect(await observe('failure')).toBe(3)
+  })
+
+  it('does not report success when the only failed status disappears without a recovery', async () => {
+    const { gh, h, failures } = await ownedPull()
+    gh.statuses.set(PRIMARY, [{ context: 'deploy', state: 'error' }])
+    await poll(h)
+    gh.statuses.delete(PRIMARY)
+    await poll(h)
+    expect(triggers(h).filter(t => t.meta.ci && t.text.startsWith('CI passed'))).toHaveLength(0)
+    gh.statuses.set(PRIMARY, [{ context: 'deploy', state: 'failure' }])
+    await poll(h)
+    expect(failures()).toHaveLength(1)
+  })
+
+  it('records CI facts without dispatching failure diagnosis in observe mode', async () => {
+    const { gh, h, sessionId, failures } = await ownedPull()
+    const { runtime } = h
+    await runtime.settings.save('eval', { ...runtime.store.settings().eval, mode: 'observe' }, runtime.store.blockRevision('eval'), 'panel')
+    const before = h.relays(sessionId).length
+    gh.checks.set(PRIMARY, 'failure')
+    await poll(h)
+    expect(failures()).toHaveLength(0)
+    expect(h.relays(sessionId)).toHaveLength(before)
+    gh.checks.set(PRIMARY, 'success')
+    await poll(h)
+    expect(triggers(h).filter(t => t.meta.ci && t.text.startsWith('CI passed'))).toHaveLength(1)
+    gh.checks.set(PRIMARY, 'failure')
+    await poll(h)
+    // The original explicit subscription still receives ordinary changes, not a diagnosis request.
+    expect(failures()).toHaveLength(1)
+    expect(failures()[0]!.text).not.toContain('New failures:')
+    expect(h.relays(sessionId).filter(item => item.trigger_id === failures()[0]!.id)).toHaveLength(1)
+    expect(gh.posts).toEqual([])
+    expect(gh.unexpected).toEqual([])
+  })
+
+  it('does not give a fork the first-failure exception even with the bound branch and account', async () => {
+    const { gh, h, pr, failures } = await ownedPull()
+    pr.head.repo.full_name = OUTSIDE
+    gh.checks.set(PRIMARY, 'failure')
+    await poll(h)
+    expect(failures()).toHaveLength(0)
+    expect(gh.posts).toEqual([])
+  })
+
   it('isolates two #42 requests, workers, reads, replies, PR reviews, CI and closure while rejecting other input', async () => {
     const gh = fakeGithub(), h = await start(gh), { runtime } = h
     for (const repo of REPOSITORIES) {

@@ -57,6 +57,8 @@ export interface SourceContext {
   }
   tickets: {
     get(id: string): Ticket | undefined
+    /** Permission to relay a CI diagnosis candidate; never authorizes a new ticket or a write. */
+    canDiagnoseCi?(ticket: Ticket): boolean
     /** Open tickets, newest first. */
     open(): Ticket[]
     /** The id of the ticket, ended ones included, that records `branch` as its own branch. */
