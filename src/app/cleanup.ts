@@ -13,10 +13,10 @@ export interface Row {
   action: 'skip' | 'cache' | 'remove' | 'archive' | 'remove+archive'
   reason?: string; bytes: number; totalBytes: number; at: string
   result: 'protected' | 'planned' | 'done' | 'failed' | 'waiting'
-  target?: string; fingerprint?: string
+  target?: string; fingerprint?: string; cacheScope?: string
 }
 export interface CleanupRequest {
-  ticket: Ticket; row: Row; preview: boolean; expected?: Row
+  ticket: Ticket; row: Row; preview: boolean; expected?: Row; cacheCompleted?: boolean
   allowed(): boolean
   audit(step: Pick<Row, 'action' | 'target' | 'result' | 'reason' | 'bytes'>): void
 }
@@ -128,7 +128,7 @@ export class Cleanup {
     return this.status()
   }
 
-  private plan(ticket: Ticket, settings: CleanupSettings, now: number): Row {
+  private plan(ticket: Ticket, settings: CleanupSettings, now: number, done: string[]): Row {
     const status = ticket.ended?.outcome ?? 'active', directory = ticket.execution?.directory ?? ''
     const row: Row = { ticket: ticket.id, endedAt: ticket.ended?.at, status, directory, at: new Date(now).toISOString(),
       action: 'skip', result: 'protected', bytes: 0, totalBytes: 0 }
@@ -140,8 +140,6 @@ export class Cleanup {
     if (!completed && status !== 'stopped' && status !== 'dropped') return { ...row, reason: '未确认可清理的结束状态' }
     if (age < settings.cacheHours) return { ...row, result: 'waiting', reason: '未到清理时间' }
     const removeAt = completed ? settings.completedHours : settings.stoppedHours
-    const cycle = JSON.stringify([ticket.id, row.endedAt])
-    const done = this.db?.prepare('SELECT completed FROM audit WHERE cycle = ? AND completed IS NOT NULL').all(cycle).map(r => r.completed) ?? []
     if (done.includes('archive') || done.includes('remove+archive')) return { ...row, result: 'done', reason: '本周期已归档' }
     if (age >= settings.archiveHours) return { ...row, result: 'planned', action: done.includes('remove') ? 'archive' : 'remove+archive' }
     if (done.includes('remove')) return { ...row, result: 'waiting', reason: '工作区已清理，等待归档' }
@@ -178,7 +176,10 @@ export class Cleanup {
     const tickets = [...await this.ports.tickets()].sort((a, b) => endTime(a) - endTime(b))
     for (const ticket of tickets) {
       if (!current()) break
-      const row = this.plan(ticket, settings, now)
+      const cycle = JSON.stringify([ticket.id, ticket.ended?.at])
+      const done = ticket.ended && this.db ? this.db.prepare('SELECT completed FROM audit WHERE cycle = ? AND completed IS NOT NULL')
+        .all(cycle).map(r => String(r.completed)) : []
+      const row = this.plan(ticket, settings, now, done)
       const identity = JSON.stringify([row.endedAt, row.status, row.directory, ticket.execution?.root,
         ticket.execution?.branch, ticket.updatedAt, row.action])
       const confirmed = scope?.get(ticket.id)
@@ -191,7 +192,7 @@ export class Cleanup {
         } else {
           if (!preview) this.database()
           try {
-            result = await this.ports.process({ ticket, row, preview, expected: confirmed?.expected, allowed,
+            result = await this.ports.process({ ticket, row, preview, cacheCompleted: done.includes('cache'), expected: confirmed?.expected, allowed,
               audit: step => {
                 if (preview) return
                 const entry = { ...row, ...step }
