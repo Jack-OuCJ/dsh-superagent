@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { execFileSync } from 'node:child_process'
 import { existsSync, realpathSync, rmSync } from 'node:fs'
@@ -13,7 +13,7 @@ import { Store } from '../src/app/store.ts'
 import { Cleanup } from '../src/app/cleanup.ts'
 import { KV } from '../src/kv.ts'
 import { CleanupWorker } from '../src/app/cleanup-worker.ts'
-import { mkdtemp, writeFile, readFile, rename, unlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, readFile, rename, rmdir, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { checkedPulls, invokeWorkspace } from '../src/app/cleanup-workspace.ts'
@@ -65,8 +65,224 @@ print(json.dumps(dict(ok=False,reason='protected',bytes=0,totalBytes=0,targets=[
   })
 })
 
+// Exercise the real CLI protocol and audit store without accessing a workspace or a DSH profile.
+async function tierScan(hours = 168) {
+  const base = realpathSync(await mkdtemp(join(tmpdir(), 'cleanup-tier-')))
+  const root = join(base, 'work'), id = 'a'.repeat(32), at = '2026-12-15T00:00:00Z'
+  const name = `task-${id.slice(0, 12)}`, directory = join(root, name), session = `worker-${id}`
+  const store = new Store(join(base, 'state.sqlite'))
+  store.saveSettings({ executor: { directory: root } })
+  store.tickets.save({ id, title: 'Offline', decisionId: 'decision', createdAt: at, updatedAt: at,
+    mandate: { strength: 'explicit', actor: { source: 'local', id: 'owner' }, scope: 'local', policyVersion: '1',
+      basis: { via: 'addressed', addressed: 'direct' } },
+    origin: { triggerId: 'request', triggerIds: ['request'] }, inputs: [],
+    execution: { directory, name, branch: 'feat/task', root, assignment: 'Test' }, channels: [], undelivered: [],
+    assignments: [{ id: 'assignment', state: 'ended', createdAt: at, startedAt: at }], ended: { at, outcome: 'completed', by: 'executor' } })
+  const ctx = new Context(), archiveSession = vi.fn()
+  const header = { id: session, cwd: directory, agentPreset: 'dsh-superagent-worker' }
+  ctx.reflect.provide('workspaceRegistry', { list: () => [{ path: directory, sessionIds: [session] }],
+    archivedSessionIds: [], registerSessionGuard: () => () => {}, archiveSession })
+  ctx.reflect.provide('agents', new Map())
+  ctx.reflect.provide('jobs', { list: () => [] })
+  ctx.reflect.provide('subagents', { listDescendants: async () => [] })
+  ctx.reflect.provide('sessionPersistence', { stat: async (value: string) => value === session ? { header } : undefined,
+    open: async () => ({ header, read: async (offset: number) => ({ events: offset ? [] : [{ type: 'turn/end' }] }), [Symbol.asyncDispose]() {} }) })
+  const executor = { cleanupBusy: () => false, tryCleanup: () => () => {} } as Partial<DshExecutor>
+  const deployment = testDeployment({ stateDir: base })
+  await writeEnvironment(deployment, [])
+  const worker = new CleanupWorker(ctx, store, executor as DshExecutor, new Commands(() => deployment, {}, new AbortController().signal), () => true, base)
+  const release = worker.install()
+  const cleanup = new Cleanup({ directory: base, now: () => Date.parse(at) + hours * 3600_000,
+    tickets: () => store.tickets.list(), process: request => worker.process(request) })
+  onTestFinished(async () => {
+    release(); await cleanup.stop(); store.close()
+    expect(dirname(base)).toBe(realpathSync(tmpdir()))
+    expect(basename(base)).toMatch(/^cleanup-tier-/)
+    rmSync(base, { recursive: true })
+  })
+  await mkdir(join(base, 'scripts'))
+  await writeFile(join(base, 'scripts/cleanup-workspace.py'), `import json, sys
+req = json.loads(sys.stdin.readline())
+if req.get('tiered') is not True:
+    print(json.dumps(dict(ok=False, reason='缺少分级清理能力', bytes=0, totalBytes=0, targets=[])))
+    sys.exit()
+with open('plans') as f: plans = json.load(f)
+reply = plans[req['action']]
+after = reply.pop('afterStep', None)
+if not req['preview']:
+    print('READY', flush=True)
+    assert sys.stdin.readline().strip() == 'GO'
+    with open('approved', 'a') as f: print(req['action'], req['fingerprint'], file=f)
+    reply['done'] = after is None
+    if after:
+        reply['bytes'] -= after['bytes']
+        plans[req['action']] = after
+        with open('plans', 'w') as f: json.dump(plans, f)
+print(json.dumps(reply))`)
+  const approved = join(base, 'scripts/approved')
+  const setPlans = (remove: object, cache: object) => writeFile(join(base, 'scripts/plans'), JSON.stringify({ remove, cache }))
+  const blocked = { ok: false, done: false, cacheOnly: true, reason: '保留交付证据', bytes: 0, totalBytes: 900, targets: [] }
+  const cache = { ok: true, bytes: 12, totalBytes: 840, targets: [join(directory, 'repo/node_modules')], fingerprint: 'cache-plan', done: false }
+  await setPlans(blocked, cache)
+  const preview = () => cleanup.preview(cleanup.status().settings)
+  return { cleanup, preview, approved, setPlans, blocked, cache, archiveSession, store, id, at, directory }
+}
+
+it('confirms only the independently inspected cache for a workspace due for removal and archive', async () => {
+  const { cleanup, preview, approved, cache, archiveSession, store, id, at } = await tierScan()
+  const plan = await preview()
+  expect(plan.rows).toMatchObject([{ action: 'cache', reason: '保留交付证据', bytes: 12, totalBytes: 840, fingerprint: 'cache-plan' }])
+  expect(existsSync(approved)).toBe(false)
+  expect((await cleanup.run(plan.token)).rows).toMatchObject([{ action: 'cache', result: 'done', target: cache.targets[0], bytes: 12 }])
+  expect(await readFile(approved, 'utf8')).toBe('cache cache-plan\n')
+  expect(cleanup.status().history).toMatchObject([{ action: 'cache', result: 'done', reason: '保留交付证据', bytes: 12 }])
+  expect(store.get(KV.cleanup.removed(id))).toBeUndefined()
+  expect(store.get(KV.cleanup.cleared(id))).toBeUndefined()
+  expect(store.get(KV.cleanup.trees(id, at))).toBeUndefined()
+  expect(archiveSession).not.toHaveBeenCalled()
+})
+
+it('does not count the same cache twice while waiting for removal to become safe', async () => {
+  const { cleanup, preview, setPlans, approved, cache, directory } = await tierScan(72)
+  await cleanup.run((await preview()).token)
+  expect((await preview()).rows).toMatchObject([{ action: 'skip', bytes: 0, reason: '保留交付证据' }])
+  expect(await readFile(approved, 'utf8')).toBe('cache cache-plan\n')
+  await setPlans({ ...cache, targets: [directory], recovery: 'final', fingerprint: 'remove-plan', bytes: 48 }, cache)
+  const plan = await preview()
+  expect(plan.rows).toMatchObject([{ action: 'remove', bytes: 48 }])
+  await cleanup.run(plan.token)
+  expect(cleanup.status().history).toMatchObject([{ action: 'remove', bytes: 48 }, { action: 'cache', bytes: 12 }])
+})
+
+it.each([24, 168])('keeps the protection reason with no cache targets at %i hours', async hours => {
+  const { preview, setPlans, blocked, cache } = await tierScan(hours)
+  const reason = hours === 24 ? '旧工作区仅检查缓存' : blocked.reason
+  await setPlans(blocked, { ...cache, cacheOnly: true, reason: hours === 24 ? reason : undefined, targets: [], done: true, bytes: 0 })
+  expect((await preview()).rows).toMatchObject([{ action: 'skip', result: 'protected', bytes: 0, totalBytes: 840, reason }])
+})
+
+it('reports legacy plugin paths outside the approved Home work root without attempting cleanup', async () => {
+  const { preview, store, id, directory, approved } = await tierScan()
+  const ticket = store.tickets.get(id)!, execution = ticket.execution!
+  const root = join(dirname(dirname(directory)), 'plugin-work')
+  for (const registered of [root, execution.root, undefined]) {
+    store.tickets.save({ ...ticket, execution: { ...execution, root: registered, directory: join(root, execution.name) } })
+    expect((await preview()).rows).toMatchObject([{ action: 'skip', result: 'protected', reason: expect.stringContaining('批准的工作根目录') }])
+  }
+  expect(existsSync(approved)).toBe(false)
+})
+
+it('rejects ordinary refusals and inconsistent cache-only replies instead of inferring permission', async () => {
+  const { preview, setPlans, blocked, cache, directory } = await tierScan()
+  for (const remove of [
+    { ...blocked, cacheOnly: undefined }, { ...blocked, reason: ' ' }, { ...blocked, bytes: 1 },
+    { ...blocked, targets: [directory] }, { ...blocked, missing: true }, { ...blocked, removed: ['repo'] },
+    { ...cache, cacheOnly: true, targets: [directory] },
+  ]) {
+    await setPlans(remove, cache)
+    expect((await preview()).rows).toMatchObject([{ action: 'skip', result: 'protected', bytes: 0 }])
+  }
+})
+
+it('refuses an invalid cache plan even after an explicit cache-only signal', async () => {
+  const { preview, setPlans, blocked, cache, directory } = await tierScan()
+  for (const change of [
+    { ok: false }, { fingerprint: undefined }, { fingerprint: ' ' }, { removed: ['repo'] }, { recovery: 'final' },
+    { done: true }, { missing: true, recovered: true }, { targets: [directory] }, { targets: [join(directory, 'repo')] },
+    { targets: [`${directory}/../other/cache`] }, { targets: [...cache.targets, ...cache.targets] },
+  ]) {
+    await setPlans(blocked, { ...cache, ...change })
+    expect((await preview()).rows).toMatchObject([{ action: 'skip', result: 'protected', bytes: 0 }])
+  }
+})
+
+it('limits cache targets to supported paths of ordinary repositories, never retained materials', async () => {
+  const { preview, setPlans, blocked, cache, directory } = await tierScan(24)
+  const check = async (path: string) => {
+    await setPlans(blocked, { ...cache, targets: [join(directory, path)] })
+    return (await preview()).rows[0]?.action
+  }
+  for (const path of ['repo/report.csv', 'development/node_modules', 'observability/.turbo/cache', 'Development/.vite',
+    'repo/nested/.pytest_cache', 'repo/.vite/build', 'repo/.turbo', 'bad name/node_modules', '.git/node_modules']) {
+    expect(await check(path), path).toBe('skip')
+  }
+  for (const path of ['node_modules', '.pytest_cache', '.vite', '.turbo/cache']) {
+    expect(await check(`web-app_1.0/${path}`), path).toBe('cache')
+  }
+})
+
+it('requires one valid fingerprint per cache in a multi-target preview', async () => {
+  const { preview, setPlans, blocked, cache, directory } = await tierScan(24)
+  const targets = [...cache.targets, join(directory, 'repo/.vite')], first = 'a'.repeat(64)
+  for (const targetFingerprints of [undefined, [first], [first, 'f'.repeat(63)], [first, 'A'.repeat(64)], [first, first, first]]) {
+    await setPlans(blocked, { ...cache, targets, targetFingerprints })
+    expect((await preview()).rows).toMatchObject([{ action: 'skip', result: 'protected', bytes: 0 }])
+  }
+})
+
+it('binds every cache identity to the original preview even if the helper repeats its plan fingerprint', async () => {
+  const { preview, cleanup, setPlans, blocked, cache, directory, approved } = await tierScan()
+  const targets = [...cache.targets, join(directory, 'repo/.vite')]
+  await setPlans(blocked, { ...cache, targets, targetFingerprints: ['a'.repeat(64), 'b'.repeat(64)] })
+  const { token } = await preview()
+  await setPlans(blocked, { ...cache, targets, targetFingerprints: ['a'.repeat(64), 'c'.repeat(64)] })
+  expect((await cleanup.run(token)).rows).toMatchObject([{ action: 'skip', result: 'protected', bytes: 0 }])
+  expect(existsSync(approved)).toBe(false)
+})
+
+it.each(['changed', 'missing', 'unchanged'])('rechecks the remaining cache at the same path: %s fingerprint', async scenario => {
+  const { preview, cleanup, setPlans, blocked, cache, directory, approved, archiveSession } = await tierScan()
+  const second = join(directory, 'repo/.vite'), original = 'b'.repeat(64)
+  const afterStep = { ...cache, bytes: 5, targets: [second], fingerprint: 'next-plan',
+    targetFingerprints: scenario === 'missing' ? undefined : [scenario === 'changed' ? 'c'.repeat(64) : original] }
+  await setPlans(blocked, { ...cache, targets: [...cache.targets, second], targetFingerprints: ['a'.repeat(64), original], afterStep })
+  const { token } = await preview()
+  const { rows } = await cleanup.run(token)
+  const unchanged = scenario === 'unchanged'
+  expect(await readFile(approved, 'utf8')).toBe(unchanged ? 'cache cache-plan\ncache next-plan\n' : 'cache cache-plan\n')
+  expect(rows).toMatchObject([unchanged ? { action: 'cache', result: 'done', bytes: 5 } : { action: 'skip', result: 'protected', bytes: 0 }])
+  expect(cleanup.status().history.map(item => item.bytes)).toEqual(unchanged ? [5, 7] : [0, 7])
+  expect(archiveSession).not.toHaveBeenCalled()
+})
+
+it('invalidates one-use confirmation when either tier, fingerprint, or cache estimate changes', async () => {
+  const { preview, cleanup, setPlans, blocked, cache, directory, approved, archiveSession } = await tierScan()
+  const remove = { ...cache, targets: [directory], recovery: 'final' }
+  const changed = async (removal: object, caches: object) => {
+    const { token } = await preview()
+    await setPlans(removal, caches)
+    expect((await cleanup.run(token)).rows).toMatchObject([{ action: 'skip', result: 'protected', bytes: 0 }])
+    await expect(cleanup.run(token)).rejects.toThrow()
+  }
+  await changed(remove, cache)
+  await changed(blocked, cache)
+  await changed(blocked, { ...cache, fingerprint: 'new' })
+  await changed(blocked, { ...cache, fingerprint: 'new', bytes: 50 })
+  expect(existsSync(approved)).toBe(false)
+  expect(archiveSession).not.toHaveBeenCalled()
+})
+
+it('never falls back after removal started, during final recovery, or on archive retry', async () => {
+  const { preview, store, id, at, cleanup, approved, archiveSession } = await tierScan()
+  const protectedPlan = async () => expect((await preview()).rows).toMatchObject([{ action: 'skip', result: 'protected', bytes: 0 }])
+  store.set(KV.cleanup.removed(id), at)
+  await protectedPlan()
+  store.delete(KV.cleanup.removed(id))
+  store.set(KV.cleanup.trees(id, at), ['one'])
+  await protectedPlan()
+  store.delete(KV.cleanup.trees(id, at))
+  store.set(KV.cleanup.recovery(id, at), 'pending')
+  await protectedPlan()
+  store.delete(KV.cleanup.recovery(id, at))
+  store.set(KV.cleanup.cleared(id), at)
+  await protectedPlan()
+  expect(cleanup.status().history).toEqual([])
+  expect(existsSync(approved)).toBe(false)
+  expect(archiveSession).not.toHaveBeenCalled()
+})
+
 // The paired Home Repo fixture creates two temporary offline repositories and their registered worktrees.
-it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'legacy', 'interrupted', 'changed'] as const)(
+it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'legacy', 'interrupted', 'changed', 'retained', 'unregistered'] as const)(
   'scans two registered worktrees and archives only after confirmed removal: %s', async scenario => {
   const fixture = resolve(process.env.SUPERAGENT_TEST_HOME_REPO!, 'scripts/fixture-workspace.py')
   const { ticket: id, branch, root, directory } = JSON.parse(execFileSync('python3', [fixture], { encoding: 'utf8' }))
@@ -114,6 +330,39 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
   const refs = () => execFileSync('git', ['-C', join(temp, 'two'), 'show-ref'], { encoding: 'utf8' })
   const initial = refs()
   try {
+    if (scenario === 'retained' || scenario === 'unregistered') {
+      hours = 168
+      online = true
+      const receipt = join(directory, '.cleanup.json')
+      if (scenario === 'unregistered') await unlink(receipt)
+      const materials = join(directory, 'development')
+      await mkdir(materials)
+      const plan = await preview()
+      expect(plan.rows[0]).toMatchObject({ action: 'cache', bytes: 1024, reason: expect.any(String) })
+      expect(existsSync(cache)).toBe(true)
+      if (scenario === 'retained') {
+        await rmdir(materials)
+        expect((await cleanup.run(plan.token)).rows[0]?.result).toBe('protected')
+        expect(existsSync(cache)).toBe(true)
+        await mkdir(materials)
+      }
+      const evidence = join(materials, 'report.csv')
+      await writeFile(evidence, 'keep')
+      expect(await run()).toMatchObject({ action: 'cache', bytes: 1024, result: 'done' })
+      expect(existsSync(cache)).toBe(false)
+      expect(await readFile(evidence, 'utf8')).toBe('keep')
+      expect(existsSync(receipt)).toBe(scenario === 'retained')
+      expect((await preview()).rows[0]?.bytes).toBe(0)
+      expect(refs()).toBe(initial)
+      expect(archived).toEqual([])
+      if (scenario === 'retained') {
+        await unlink(evidence)
+        await rmdir(materials)
+        expect(await run()).toMatchObject({ action: 'archive', result: 'done' })
+        expect(archived).toEqual([session])
+      }
+      return
+    }
     const plan = await preview()
     expect(plan.rows[0]).toMatchObject({ action: 'cache', bytes: 1024 })
     expect(existsSync(cache)).toBe(true)
