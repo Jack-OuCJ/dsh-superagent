@@ -773,7 +773,7 @@ const TEXT = {
   'userError.ackNotPerson': ['请使用最初那条人发的触发，而不是机器人、CI 或执行器的报告。', USER_ERRORS.ackNotPerson[1]],
   'userError.handoffSource': ['交稿需要本工单原派单会话中的明确人工指令。', USER_ERRORS.handoffSource[1]],
   'userError.handoffUnread': ['请先读完待处理的人工消息再交稿。', USER_ERRORS.handoffUnread[1]],
-  'userError.handoffPull': ['交稿需要提供开放草稿 PR 的编号。', USER_ERRORS.handoffPull[1]],
+  'userError.handoffPull': ['交稿需要提供开放草稿 PR 的编号，重试时必须使用同一张 PR。', USER_ERRORS.handoffPull[1]],
   'userError.handoffFields': ['交稿详情只能和交稿状态一起使用，提问或回答请分开报告。', USER_ERRORS.handoffFields[1]],
   'userError.notReady': ['工单还不能交付。进展只在内部保留，等待经过验证的就绪报告；不要把进展当作回答，也不要通过其他渠道发送。', USER_ERRORS.notReady[1]],
   'userError.notAttention': ['待人工决定的消息需要在 human_action 中写明工单当前待人工决定的问题。日常未完成的工作只在内部保留。', USER_ERRORS.notAttention[1]],

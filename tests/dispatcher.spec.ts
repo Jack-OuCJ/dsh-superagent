@@ -145,7 +145,12 @@ it('delivers the agreed draft once to the originating Dispatcher before merge, w
   await report({ state: 'handoff', handoff: { ...handoff, verified: 'Rephrased' } })
   vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, html_url: 'https://github.com/acme/widgets/pull/43',
     head: { ...draft.head, ref: 'other' } })
-  await expect(report({ state: 'handoff', handoff, pr_number: 43 })).rejects.toThrow('does not belong')
+  await expect(report({ state: 'handoff', handoff, pr_number: 43 })).rejects.toMatchObject({ code: 'handoffPull' })
+  vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, head: { ...draft.head, ref: 'other' } })
+  await expect(report({ state: 'handoff', handoff })).rejects.toThrow('does not belong')
+  vi.mocked(Commands.prototype.gh).mockResolvedValueOnce({ ...draft, html_url: 'https://github.com/acme/widgets/pull/43' })
+  await expect(report({ state: 'handoff', handoff, pr_number: 43 })).rejects.toMatchObject({ code: 'handoffPull' })
+  expect(h.runtime.store.tickets.get(ticketId)?.follows?.map(item => item.thread)).toEqual(['github:42'])
   const agent = h.agents.get(worker)!
   agent.status = 'idle'
   h.ctx.emit('agent/status', { agent, status: 'idle' } as never)

@@ -82,7 +82,7 @@ function draftReceipt(host: ExecutorToolsHost, ticket: Ticket, pull: Pull | unde
     ? `已按约提交草稿 ${link}，仅供查看代码。已验证：${input.verified}。未验证：${input.unverified}。`
     : `Draft ${link} submitted for code inspection only. Verified: ${input.verified}. Not verified: ${input.unverified}.`
   return { id: key('draft-handoff', ticket.id, request.id), channel, ticketId: ticket.id, kind: 'reply' as const,
-    sourceOnly: true as const, text: checkedImText(text) }
+    sourceOnly: true as const, draftUrl: pull.html_url, text: checkedImText(text) }
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
@@ -169,16 +169,18 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const target = change ? withRepository(current, change.repository) : current
         const github = args.pr_number != null ? executionGithub(host.github, target) : undefined
         const pull = github && args.pr_number != null ? await readPull(github, args.pr_number, signal) : undefined
-        // Record the repository, claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
+        // Record the repository, claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and the receipt or relay commits with its report.
         return host.store.atomic(() => {
           const receipt = args.handoff && draftReceipt(host, host.store.tickets.get(ticketId)!, pull, args.handoff)
+          // A retry cannot bind a second PR, even if both drafts use the ticket branch.
+          const previous = receipt && host.store.receipts.get(receipt.id)
+          if (previous && previous.draftUrl !== receipt?.draftUrl) throw new UserError('handoffPull')
           // The ticket may have followed a PR while the PR was read: check the move again.
           const moved = args.repository !== undefined ? repositoryChange(host.github, host.store.tickets.get(ticketId) ?? current, args.repository) : undefined
           if (moved) host.engine.executionRepository(ticketId, moved.repository)
           const refused = github && pull && claimPull(github, ticketId, pull)
           if (refused) throw new Error(refused)
-          const previous = receipt && host.store.replyStatus(receipt.id)
-          if (previous) return { reported: true, notification: 'source', status: previous, reused: true }
+          if (previous) return { reported: true, notification: 'source', status: previous.status, reused: true }
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
