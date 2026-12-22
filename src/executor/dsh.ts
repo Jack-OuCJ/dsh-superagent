@@ -138,7 +138,7 @@ export interface ExecutorHost {
   release?(ticket: Ticket): Promise<void>
   alert?(ticket: Ticket, question: string): void
   permitted?(ticket: Ticket): boolean
-  reconcile?(ticket: Ticket, signal: AbortSignal): Promise<boolean>
+  reconcile?(ticket: Ticket, signal: AbortSignal): Promise<string | undefined>
   recovery?(ticket: Ticket, fields: { status: RecoveryStatus; reason: RecoveryReason; ordinal: number; plannedMs?: number }): void
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'> & Partial<Pick<Sessions, 'delegation'>>
@@ -917,13 +917,13 @@ export class DshExecutor implements Executor {
     const active = () => this.stopping.has(ticketId) || this.hasWork(ticketId) || agent && agent.status !== 'idle'
     if (active()) throw new Later('Worker is still active')
     const attempts = reserveRecovery(store, ticket, 'reconcile')
-    const confirmed = attempts && await this.host.reconcile?.(ticket, AbortSignal.any([lifetime, AbortSignal.timeout(30_000)])).catch(() => false)
+    const confirmed = attempts && await this.host.reconcile?.(ticket, AbortSignal.any([lifetime, AbortSignal.timeout(30_000)])).catch(() => undefined)
     if (lifetime.aborted) return
     const current = store.tickets.get(ticketId)
     if (!current || held(current) || runningAssignment(current)?.id !== assignmentId || !this.permitted(current)) return
     if (this.host.paused()) throw new Later('Processing is paused')
     if (active() || agent !== this.host.context.agents.get(workerSessionId(ticketId) as SessionId)
-      || current.assignments.at(-1)?.deliveredAt !== ticket.assignments.at(-1)?.deliveredAt || version(current) !== version(ticket)) return
+      || current.assignments.at(-1)?.deliveredAt !== ticket.assignments.at(-1)?.deliveredAt || version(current) !== (confirmed ?? version(ticket))) return
     if (confirmed && !current.pendingPull) {
       this.interrupted(current, runningAssignment(current)!, true)
     } else if (current.pendingPull?.sha === sha) {

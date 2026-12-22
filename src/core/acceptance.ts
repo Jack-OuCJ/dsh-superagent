@@ -41,6 +41,10 @@ type Evidence = Stamp & { receipt: string } & (
   | { kind: 'verification' | 'review' }
   | { kind: 'deployment'; environment: string; trigger: string }
 )
+export interface PendingDelivery {
+  item: Declaration
+  integrationRequired?: boolean
+}
 export interface AcceptanceUpdate {
   item?: Declaration
   seal?: true
@@ -173,6 +177,18 @@ function register(next: Acceptance, item: Declaration, pull?: PullFact) {
   } else if (item.artifact || item.fingerprint || !pull?.sha.trim() || pull.repository.toLowerCase() !== item.repository.toLowerCase()) {
     refuse('Missing or mismatched PR')
   }
+  return declareItem(next, item, pull)
+}
+
+/** Check the declaration against a private copy before creation, without inventing a PR fact. */
+export function validatePendingDelivery(previous: Acceptance | undefined, { item, integrationRequired }: PendingDelivery) {
+  const preview = applyAcceptance(previous, { integrationRequired })
+  if (preview.items.some(entry => entry.id === item.id)) refuse('Cannot overwrite a delivery item')
+  declareItem(preview, structuredClone(item))
+  dependencies(preview.items)
+}
+
+function declareItem(next: Acceptance, item: Declaration, pull?: PullFact) {
   const prior = next.items.find(i => i.id === item.replaces)
   item.required ??= prior?.required ?? true
   item.reviewRequired ??= prior?.reviewRequired ?? false

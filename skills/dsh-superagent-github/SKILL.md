@@ -3,7 +3,11 @@ name: dsh-superagent-github
 description: Read GitHub issues, pull requests, reviews and CI using gh.
 ---
 
-For an explicit cross-repository request outside GitHub, use one development Ticket. Verify the configured owner/name, authorization, registered worktree, ticket branch and origin URLs separately for each repository. Registration alone grants no access. Use that exact owner/name for --repo and API paths, including review replies. Bind each PR with progress, pr_number and acceptance.item (stable id, repository, criterion and endpoint); omit the top-level repository. Declare replacements with a new id and replaces. Use qualified reads for bound PRs, including checks. Submit joint verification with all current version stamps when agreed. For the final ready report omit pr_number unless also registering its item.
+For an explicit cross-repository request outside GitHub, use one development Ticket. Verify authorization, registered worktree, ticket branch and origin URLs separately for each configured `owner/name`. Use that exact name for `--repo` and API paths, including review replies. Registration alone grants no access.
+
+1. Before creating each PR, report `progress` with `pending_pull` (that repository’s head SHA) and `acceptance.item` (stable id, canonical repository, criterion and endpoint). Omit the top-level `repository`. Set `acceptance.integrationRequired` when a joint check is agreed.
+2. Confirm with `progress`, `pr_number` and the same `acceptance.item` before starting the next creation. If the outcome is uncertain, read `ticket/<id>` and check the remote read-only; never repeat creation. For a legacy `pending_pull` without `delivery` recorded against the wrong repository, confirm the existing PR with its actual repository in `acceptance.item` and its `pr_number`. Declare replacements with a new id and `replaces`.
+3. Use qualified reads for bound PRs, including checks. Verify each item at its current SHA and revision, seal the complete list and submit any agreed joint check with all current version stamps. Omit `pr_number` on final `ready` unless also registering its item.
 
 For single-repository work use `DSH_SUPERAGENT_GITHUB_REPOSITORY` for GitHub operations. If it is empty, do not substitute another repository. Pass its value as `--repo` when using `gh pr` or `gh issue`.
 

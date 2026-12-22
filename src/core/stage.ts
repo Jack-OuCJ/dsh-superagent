@@ -1,5 +1,5 @@
 /** Ticket stage classification and retry eligibility (docs/003). */
-import { holdsAutomatic, latestAssignment, waitsForPerson, type Ticket } from './model.ts'
+import { deliveriesMet, holdsAutomatic, latestAssignment, waitsForPerson, type Ticket } from './model.ts'
 
 /** High-level execution stage of a ticket: waiting on a person, actively working or queued, idle between turns, or ended. */
 export type TicketStage = { stage: 'person'; action: 'delivery' | 'answer' | 'handoff' | 'review' | 'blocked' | 'failed' }
@@ -13,7 +13,7 @@ export function ticketStage(ticket: Ticket): TicketStage {
   const assignment = latestAssignment(ticket)
   const report = assignment?.report?.state
   if (ticket.acceptance?.status === 'decision') return { stage: 'person', action: 'answer' }
-  if (report === 'ready' && (!ticket.acceptance || ticket.acceptance.status === 'met')) return { stage: 'person', action: 'review' }
+  if (report === 'ready' && deliveriesMet(ticket)) return { stage: 'person', action: 'review' }
   // A human follow-up after a draft handoff, blocked or failed report returns the ticket to the executor.
   if (holdsAutomatic(report) && waitsForPerson(ticket)) return { stage: 'person', action: report }
   if (!assignment || assignment.state === 'pending') return { stage: 'working', action: 'queued' }
