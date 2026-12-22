@@ -15,7 +15,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, holdsAutomatic, key, latestAssignment, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
-import { allowedSender, settingsPolicy } from '../policy.ts'
+import { mayContinueDispatch, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import { Cleanup } from './cleanup.ts'
@@ -41,9 +41,13 @@ import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
+import { parseReviewIntent, parseReviewRevocation } from '../sources/review-intent.ts'
 import { githubChannelRepository, githubThreadTarget } from '../sources/github-channel.ts'
 import { githubContextRepository } from '../sources/github-read.ts'
 import { githubRepositoryScope, recordedRepository } from '../sources/github-trigger.ts'
+import { alertRecoveryBudget, startHeartbeat } from '../watchdog/heartbeat.ts'
+import { recoveryState } from '../watchdog/recovery.ts'
+import { reconcilePendingPull } from '../watchdog/pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -58,6 +62,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { modelCatalog } from './host-reads.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { verifyDeliveryRepository } from '../executor/repositories.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
@@ -205,6 +210,20 @@ export class Runtime extends Service implements SourceHost {
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         get workerEnvironment() { return setup.workerEnvironment },
+        permitted: ticket => policy().revalidate(ticket.mandate),
+        alert: (ticket, question) => {
+          // An unavailable main model must not strand the question. The normal attention ID
+          // also deduplicates the Orchestrator's later reply; never post to a repository here.
+          const channel = store.triggers.get(ticket.origin.triggerId)?.channel ?? ticket.channels[0]
+          if (channel?.source === 'local' || channel?.source === 'feishu') {
+            engine.reply({ purpose: 'attention', ticketId: ticket.id, question, text: question })
+          } else {
+            const action = recoveryState(store, ticket)?.action
+            const evidence = ticket.pendingPull ? { action, sha: ticket.pendingPull.sha } : { action }
+            store.afterCommit(() => alertRecoveryBudget(machine.stateDir, ticket.id, evidence))
+          }
+        },
+        reconcile: (ticket, signal) => reconcilePendingPull(this.toolHost, ticket, signal),
         recovery: (ticket, fields) => observed(ticket, 'worker.recovery', { ...fields }),
         release: ticket => this.releases.run(ticket),
         target: ticket => {
@@ -237,6 +256,11 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, acceptUnavailable: trigger => githubReady(trigger) ? undefined : { code: 'githubRepositoryUnavailable' },
+        reviewReply: (ticket, trigger) => {
+          const parent = sources.repliesTo(trigger), review = ticket.review
+          return !!parent && ticket.origin.triggerIds.includes(parent)
+            || !!review && !!(parseReviewIntent(trigger.text, review.number, review.repository) ?? parseReviewRevocation(trigger.text))
+        },
         retainRelease: (trigger, tickets) => this.releases.retain(trigger, tickets),
         prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           this.releases.event(event)
@@ -274,7 +298,15 @@ export class Runtime extends Service implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
+      const evaluateDue = () => {
+        if (this.resumePending && !this.paused()) {
+          executor.resume()
+          this.resumePending = false
+        }
+        engine.evaluateDue()
+        evals.set(evalsHealth(store))
+        executor.supervise(this.paused())
+      }
       const passes = this.passes = new Passes({ engine: { receive: trigger => {
         if (trigger.source === 'github' && setup.configured()) {
           const first = trigger.threads[0], thread = first && store.threads.get(threadKey(first))
@@ -283,7 +315,8 @@ export class Runtime extends Service implements SourceHost {
         return engine.receive(trigger)
       }, evaluateDue }, effects, health: this.runtimeHealth, lifetime: this.lifetime,
         configured: () => setup.configured(), closing: () => this.closing() })
-      this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
+      const mayContinue = (ticket: Ticket) => mayContinueDispatch(store.settings(), sources, ticket.mandate)
+      this.sourceDeps = { store, mayContinue, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
         mainSession: (id, text, summary) => sessions.prompt(this.masterId, `source:${id}`, text, { inject: summary }),
@@ -298,13 +331,16 @@ export class Runtime extends Service implements SourceHost {
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         record: (id, fields) => observed(store.tickets.get(id), 'release.state', fields),
         problem: () => ctx.logger.warn('dsh-superagent: deployment evidence unavailable; reconciliation pending') }, machine.stateDir)
-      this.toolHost = { release: this.releases, reported: ticket => {
-        const report = latestAssignment(ticket)?.report
-        if (report && (report.state === 'ready' || holdsAutomatic(report.state))) {
-          if (report.state !== 'ready') store.afterCommit(() => { pausedWorkers.add(ticket.id) })
-          observed(ticket, report.state === 'ready' ? 'ticket.ready' : 'ticket.paused', { at: report.at, status: report.state })
-        }
-      }, context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+      this.toolHost = { mayContinue, release: this.releases, permitted: ticket => policy().revalidate(ticket.mandate),
+        verifyDelivery: (execution, signal, repository, artifact) => verifyDeliveryRepository(ctx, execution, signal, () => setup.workerEnvironment, repository, artifact),
+        reported: (ticket, changed) => {
+          if (changed) store.afterCommit(() => sessions.requirementsChanged(ticket))
+          const report = latestAssignment(ticket)?.report
+          if (report && (report.state === 'ready' || holdsAutomatic(report.state))) {
+            if (report.state !== 'ready') store.afterCommit(() => { pausedWorkers.add(ticket.id) })
+            observed(ticket, report.state === 'ready' ? 'ticket.ready' : 'ticket.paused', { at: report.at, status: report.state })
+          }
+        }, context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
@@ -349,6 +385,7 @@ export class Runtime extends Service implements SourceHost {
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
+  private resumePending = false
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
@@ -372,7 +409,9 @@ export class Runtime extends Service implements SourceHost {
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
-    this.executor.resume()
+    this.lifetime.addEventListener('abort', startHeartbeat(this.machine.stateDir), { once: true })
+    this.resumePending = this.paused()
+    if (!this.resumePending) this.executor.resume()
     this.passes.start()
     this.releases.start()
     this.effects.start()

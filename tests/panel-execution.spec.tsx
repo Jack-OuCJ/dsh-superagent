@@ -7,6 +7,63 @@ import { usePanel, mount, remount, all, find, tab, click, type, text, field, at 
 import { MEMBER, server, ticketSummary, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
+it('shows partial acceptance and the unresolved required PR separately from its merged namesake', async () => {
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(text()).not.toContain('交付验收')
+  const pull = { repository: 'demo/api', number: 42, sha: 'bc381c92', state: 'merged' as const, draft: false, thread: 'api' }
+  const item = { id: 'api', repository: pull.repository, criterion: '更新接口', endpoint: 'merged' as const, revision: 1,
+    reviewRequired: true, status: 'met' as const, pull, evidence: (['verification', 'review'] as const).map(kind => ({ kind,
+      id: 'api', version: pull.sha, revision: 1, receipt: 'ok' })) }
+  const acceptance = { revision: 1, sealed: true, partial: true, status: 'decision' as const, changes: [], integrationRequired: true,
+    items: [item, { ...item, id: 'web', repository: 'demo/web', criterion: '更新页面', status: 'decision' as const,
+      pull: { ...pull, repository: 'demo/web', sha: 'd421ce82', thread: 'web', state: 'closed' as const }, evidence: [] }] }
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, acceptance, effectiveRequiredIds: ['api', 'web'] }
+  await remount()
+  expect(text()).toContain('交付验收')
+  expect(text()).toContain('部分交付')
+  expect(text()).toContain('跨仓验证：待验证')
+  const rows = all('li').map(row => row.textContent)
+  expect(rows).toContainEqual(expect.stringMatching(/demo\/api #42.*必要.*已达标.*bc381c92.*已合并.*验证通过.*审查通过/))
+  expect(rows).toContainEqual(expect.stringMatching(/demo\/web #42.*必要.*待决定.*d421ce82.*未合并.*待验证.*待审查/))
+})
+it('distinguishes incomplete registration from item results and identifies replacement artifacts', async () => {
+  at({ page: 'execution', id: 't1' })
+  const item = { repository: 'docs', criterion: '更新说明', endpoint: 'artifact' as const, revision: 2, required: false, evidence: [] }
+  const acceptance = { revision: 2, sealed: false, partial: false, status: 'pending' as const, changes: [], integrationRequired: false,
+    items: [{ ...item, id: 'guide', fingerprint: 'old-build', status: 'replaced' as const },
+      { ...item, id: 'manual', fingerprint: 'new-build', status: 'pending' as const, replaces: 'guide' },
+      { ...item, id: 'index', fingerprint: 'index-build', status: 'pending' as const, required: true, dependsOn: ['guide'] },
+      { ...item, id: 'example', fingerprint: 'demo-build', status: 'pending' as const }] }
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, acceptance, effectiveRequiredIds: ['manual', 'index'] }
+  await mount()
+  expect(text()).toContain('交付项未登记齐')
+  expect(text()).not.toContain('已达标')
+  const rows = all('li').map(row => row.textContent)
+  expect(rows).toContainEqual(expect.stringMatching(/已被替代.*guide.*old-build/))
+  expect(rows.find(row => row?.includes('old-build'))).not.toContain('待验证')
+  expect(rows).toContainEqual(expect.stringMatching(/必要.*manual.*替代 guide.*new-build/))
+  expect(rows).toContainEqual(expect.stringMatching(/可选.*example.*demo-build.*无需审查/))
+})
+it('reports deployment separately from merge and only shows acceptance after sealing', async () => {
+  at({ page: 'execution', id: 't1' })
+  const stamp = { id: 'api', version: 'abc1234', revision: 1, receipt: 'ok' }
+  const pull = { repository: 'demo/api', number: 42, sha: stamp.version, state: 'merged' as const, draft: false, thread: 'api' }
+  const item = { id: stamp.id, repository: pull.repository, criterion: 'release', endpoint: 'deployed' as const, revision: 1,
+    environment: 'staging', status: 'pending' as const, pull, evidence: [{ ...stamp, kind: 'verification' as const }] }
+  const acceptance = { revision: 1, sealed: true, partial: true, status: 'pending' as const, changes: [], integrationRequired: false,
+    items: [item] }
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, acceptance, effectiveRequiredIds: ['api'] }
+  await mount(en)
+  expect(text()).toContain('Target: deploy to staging')
+  expect(text()).toContain('Awaiting deployment')
+  server.ticketDetails.t1.acceptance = { ...acceptance, status: 'met', partial: false, items: [{ ...item, status: 'met',
+    evidence: [...item.evidence, { ...stamp, kind: 'deployment', environment: 'staging', trigger: 'approved' }] }] }
+  await remount(en)
+  expect(text()).toContain('Delivery acceptanceMet')
+  expect(text()).toContain('Deployed')
+  expect(text()).not.toContain('Awaiting deployment')
+})
 it('lists Tickets under Execution by who they wait on, with the Executor state and its pause as an action', async () => {
   server.tickets.open = [ticketSummary(), ticketSummary({ id: 't2', title: '执行中的工单', threads: [{ key: 'github:7',
     source: 'github', title: '#7 x', facts: { number: { value: '#7' }, autoMerge: { label: { zh: '自动合并', en: 'Auto-merge' },

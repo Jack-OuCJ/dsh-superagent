@@ -7,7 +7,9 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, sep } from 'node:path'
 import { z } from 'zod'
-import { key, liveTicket, type Ticket } from '../core/index.ts'
+import { key, liveTicket, runningAssignment, type Ticket } from '../core/index.ts'
+import { registry } from '../executor/background.ts'
+import { HeavyJobs, HEAVY_JOB_GUIDANCE } from '../executor/heavy-jobs.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
 import { WorkerDelegation, workerErrorDetail } from '../executor/delegation.ts'
 import { delegatedRepository, homeRoot } from '../executor/repositories.ts'
@@ -65,6 +67,7 @@ interface SessionBinding {
   scope?: Context
   skills?: { revision: number; dispose: () => void }
   subagent?: string
+  pendingRequirement?: string
   work?: ReturnType<typeof workerPermissions>
   executionReady?: boolean
 }
@@ -162,14 +165,33 @@ export class Sessions {
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
+      if (binding?.pendingRequirement && event.type === 'user/message' && event.data.id === binding.pendingRequirement) delete binding.pendingRequirement
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+    const heavy = new HeavyJobs(() => registry(ctx), this.host.lifetime, this.host.store)
+    ctx.on('tools/execute', (exec, next) => {
+      const { agent, name } = exec
+      if (!agent || (name !== 'bash' && name !== 'pwsh')) return next()
+      const binding = this.bindings.get(agent)
+      const id = binding?.subagent ?? ticketOfSession(agent.id)
+      if (!id || !binding?.work) return next()
+      return heavy.execute(id, exec, () => {
+        if (this.bindings.get(agent) !== binding || binding.pendingRequirement || !binding.work?.permits(name)) return
+        const ticket = this.host.store.tickets.get(id)
+        const assignment = ticket && liveTicket(ticket) && runningAssignment(ticket)
+        // A pre-change command must not start even if the delegate read the revision while queued.
+        return assignment ? key(assignment.id, String(ticket.acceptance?.revision ?? 1)) : undefined
+      }, next)
+    })
     // Covers the Worker's delegation proxy and native calls by its descendants, including resumed Sessions.
     ctx.on('tools/pre-execute', async (exec, next) => {
       const { agent, arguments: args } = exec
+      if (agent && this.bindings.get(agent)?.pendingRequirement && ['bash', 'edit', 'write', 'subagent', 'run_code', 'cua_run_code'].includes(exec.name)) {
+        return { kind: 'deny', reason: 'Requirements changed. Read the pending revision before further writes or delegation; return to the Worker if unavailable.' }
+      }
       if (exec.name !== 'subagent' || !agent || !args || typeof args !== 'object' || !('cwd' in args)) return next()
       const binding = this.bindings.get(agent)
       const id = binding?.subagent ?? ticketOfSession(agent.id)
@@ -295,6 +317,24 @@ export class Sessions {
   }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
+  /** Steering is scoped to live descendants. Do not wake a finished delegate to announce a revision. */
+  requirementsChanged(ticket: Ticket) {
+    const plan = ticket.acceptance, change = plan?.changes.at(-1)
+    if (!plan || !change) return
+    const affected = plan.items.filter(item => item.revision === plan.revision).map(({ id, repository }) => ({ id, repository }))
+    const text = 'Confirmed requirement revision ' + plan.revision + '. Reconcile affected work before writing or returning evidence to the Worker. '
+      + JSON.stringify({ affected, modules: change.modules, requirement: change.requirement })
+    for (const [agent, binding] of this.bindings) {
+      if (binding.subagent !== ticket.id || agent.status !== 'running') continue
+      const id = key('requirement', ticket.id, agent.id, String(plan.revision))
+      binding.pendingRequirement = messageId(id)
+      void this.agentDelivery.send(agent, id, text, 'steer', this.host.lifetime, () => {
+        if (agent.status !== 'running' || binding.pendingRequirement !== messageId(id)) throw new Error('Delegate changed')
+      }).catch(() => {
+        if (binding.pendingRequirement === messageId(id)) this.ctx.logger.warn('Delegate missed requirement revision; writes remain suspended')
+      })
+    }
+  }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
   relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
@@ -377,7 +417,7 @@ export class Sessions {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? `\n\n${HEAVY_JOB_GUIDANCE}${mandateInstructions(current.mandate)}` : ''}`
     }, ...(master ? { complete: true } : {}) }))
     const workspace = ticket?.execution?.directory
     await this.installSkills(agent, binding, workspace)
@@ -457,6 +497,8 @@ export class Sessions {
       return !!ticket && liveTicket(ticket)
     }, local, binding.subagent ? undefined : this.delegation)
     binding.disposers.push(binding.work.dispose)
+    if (binding.subagent) binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-heavy-jobs', order: 9998,
+      interpolate: false, text: () => HEAVY_JOB_GUIDANCE }))
     binding.work.refresh(store.settings().executor.workerTools)
   }
   /**

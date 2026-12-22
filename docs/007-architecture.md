@@ -202,7 +202,11 @@ That context supplies deployment and commands, setup readiness (`ready`, `config
 
 `WorkerSlots` reserves capacity before a launch or a delivery that wakes an idle worker. A human message can use one slot beyond `maxWorkers`, and wakes have priority over launches. `activeCount` supplies panel load.
 
-Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
+The Watchdog observes running Assignments without Debug. An overdue checkpoint (30 minutes without evidence or its declared review time) raises a Worker health warning, not a wake. A separate credential-free process monitors a private heartbeat pipe. On disconnect or six missed 10-second pulses it writes a local alert to stderr and `watchdog-alerts.log` in the state directory, and attempts a desktop notification on macOS/Linux. It cannot restart the host.
+
+Before creating an execution-repository PR, the Worker reports `progress` with `pending_pull` (exact branch head SHA), then reports the number. If the response is lost, only a unique open match for the original account, repository, branch, version and SHA can be bound automatically. The Engine records the receipt with the binding. Unknown outcomes never authorize a write; check the remote and report the verified number. This is a protocol, not interception of arbitrary shell commands.
+
+Launch retries, step retries, Session wakes, host interruption recovery and receipt lookups share three attempts across restarts. A committed model response resets the consecutive failure count, not the checkpoint or acceptance state. Exhaustion uses a single attention receipt for the local or Feishu channel, independent of model availability. For other origins the independent monitor alerts the operator locally without posting to a repository. A transport timeout while a job is running does not start the ordinary unattended-job timer. Automatic PR CI inputs are checked against the latest head before delivery. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
 
 `install` subscribes to Session events; `dispose` unsubscribes. A turn end normally reports waiting, except after readiness or while human action is required. Errors report failed. At startup, `resume` reports interrupted Assignments through `assignmentInterrupted` and requeues pending launches that do not wait for a person, oldest Ticket first.
 
@@ -257,7 +261,7 @@ Each model request binds the Session to the current prompt revision. The revisio
 ## Dependency rules
 
 - **Explicit, narrow dependencies.** Each class receives an interface that names what it uses, mostly as `Pick` types of other classes: `ExecutorHost`, `AssessorHost`, `SessionsHost`, `SettingsHost`, `SetupHost`, `PassesHost` and `OutboxHost` for the core classes, and `HttpHost`, `MainToolsHost`, `ExecutorToolsHost`, `ResourceHost`, `LinkHost` and `SourceContextDeps` for the glue, with the Engine as the `Pick` of the role that calls it. The Runtime passes itself only behind such an interface. A Source plugin injects the `orchestrator` service, which its type names as a `SourceHost`: the registry and `context(kind)`; its kind's code sees only its `SourceContext`.
-- **What may import what.** `src/core` imports nothing outside itself apart from Node's hashing, and does no I/O. `src/sources` imports nothing from `src/app`. The panel imports only types from the host side, and the plain values of `src/admission.ts`, `src/limits.ts`, `src/setup.ts`, `src/navigation.ts`, `src/sources/host.ts`, `src/core/errors.ts`, `src/core/reasons.ts` and the filter lists of `src/app/api.ts`.
+- **What may import what.** `src/core` imports nothing outside itself apart from Node's hashing, and does no I/O. `src/sources` imports nothing from `src/app`. The panel imports only types from the host side, and the plain values of `src/admission.ts`, `src/limits.ts`, `src/feedback-history.ts`, `src/setup.ts`, `src/navigation.ts`, `src/sources/host.ts`, `src/core/errors.ts`, `src/core/reasons.ts` and the filter lists of `src/app/api.ts`.
 - **One writer per state.** Each kind of state has one writer, and the others read it or ask that writer.
 
   | State | Writer |
@@ -270,7 +274,7 @@ Each model request binds the Session to the current prompt revision. The revisio
   | Outbox receipts | The Outbox: the Engine's messages and Sources' `notify` go through its `send`, and its `reply` effects mark them |
   | A health entry | The part that claimed it on the `HealthBoard` (`src/infra/health.ts`), which refuses a second claim: `runtime` the Runtime, which Passes report through, `evals` the Runtime after each pass, `models` Sessions, each effect kind Effects, `worker` the DshExecutor, a Source kind's entries the SourceRegistry for that kind's Source, `sync:<id>` Settings |
 
-  A Source changes a Ticket only through `SourceContext.tickets.bindThread` and `threadClosed`, which call the Engine.
+  A Source changes a Ticket only through `SourceContext.tickets.bindThread`, `threadClosed` and `observeDelivery`, which call the Engine.
 - **Requests and facts.** A method that asks for something is named by an imperative verb and its object, such as `stopTicket` or `bindThread`, and may be refused; a method that records what an adapter did is named in the past tense, such as `assignmentStarted` or `deliveryFailed`. Each host receives the Engine as the role type it needs.
 - **Typed fields, and Source data under the Source.** The code reads typed fields of Tickets and Mandates. A Source keeps nothing on a Ticket: which of its Threads a Ticket follows is the Ticket's `follows`, and what it keeps about a Trigger or a Thread is in their `meta`.
 - **Fixed refusals.** A refusal a person or an agent can cause is a `UserError(code, values)` from `USER_ERRORS` in `src/core/errors.ts`. The management API answers a `missing` code with 404 and the others with 400, and the panel words each code in its language. Setup problems are `SetupError` codes (`src/setup.ts`) and fixed health texts `HealthCode`s (`src/sources/host.ts`), worded the same way.
@@ -309,6 +313,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/intake.ts` | `Intake`: Triggers from Sources, to their Tickets and, unless a person's message reached one, to Eval |
 | `src/core/evals.ts` | `Evals`: the Evals of Threads and their Decisions |
 | `src/core/tickets.ts` | `Tickets`: the Ticket lifecycle, the Threads a Ticket follows, Subscriptions and Inputs |
+| `src/core/acceptance.ts` | Delivery dependencies, evidence versions, replacements and acceptance criteria |
 | `src/core/assignments.ts` | `Assignments`: the Executor's facts and its workers' Reports |
 | `src/core/replies.ts` | `Replies`: the Engine's Channel writes |
 | `src/core/stage.ts` | `ticketStage` and `canRetry`: the Ticket stages of [003 Execution](003-execution.md) |
@@ -319,6 +324,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/index.ts` | The core's exports |
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
 | `src/cleanup-settings.ts` | Retention and scan interval validation shared by the panel and Runtime |
+| `src/feedback-history.ts` | Shared incident window and failed sample exclusions for the panel and host |
+| `src/app/feedback.ts`, `feedback-review.ts` | Optimization histories behind GET and POST `feedback/:id`. Only a confirmed scope can produce a local dispatch. |
 | `src/app/cleanup.ts` | Schedules scans, binds one-use confirmations to previews and records each cleanup step by Ticket and end time |
 | `src/app/cleanup-worker.ts`, `cleanup-workspace.ts` | Check Worker ownership, activity and pull requests before authorizing one workspace operation at a time |
 | `src/app/cleanup-history.ts` | Reads archived Worker conversations without starting an Agent or recreating a workspace |
@@ -353,6 +360,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
+| `src/app/acceptance.ts`, `src/app/acceptance-schema.ts` | Workspace and GitHub checks for delivery reports and review invalidation |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
@@ -369,8 +377,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
+| `src/watchdog/recovery.ts` | Watchdog health snapshots, waits, version fences and the persisted consecutive failure budget |
+| `src/watchdog/pull.ts` | Pending creation reports and read-only PR reconciliation through the GitHub Source |
+| `src/watchdog/heartbeat.ts`, `src/watchdog/heartbeat-monitor.ts` | Runtime heartbeat and isolated monitor for local alerts on host loss |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
+| `src/executor/heavy-jobs.ts` | `HeavyJobs`: FIFO admission across Tickets, shared Worker and subagent batches, and reconciliation with the host job registry after a restart |
 | `src/executor/delegation.ts` | Manages the Worker's separate delegation Agent and routes native delegation tools and child messages |
 | `src/executor/repositories.ts` | Reads the Ticket's `.repos.tsv`, checks worktree identities and branches or non-Git roots, and resolves registered roots for delegation |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
@@ -404,6 +416,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
+| `src/client/feedback-actions.tsx`, `feedback-review.tsx` | Case identity, explicit decisions, manual merge receipts and comparison of follow-up reports against the expected workflow. |
+| `src/client/feedback.tsx`, `feedback-report.ts`, `feedback-demo.ts` | Engineering review on the overview. Open one authorized, de-identified `pilot.py` JSON report and optionally matching `aggregate.py` replay files together (up to 101 files, 8 MiB total). The panel reads them in memory, shows the report's decision and separate candidate signals, and discards the selection on close or navigation. Replay examples replace the selection with synthetic data. |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
@@ -440,7 +454,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/github-multi-runtime.spec.ts`, `tests/github-multi-routing.spec.ts`, `tests/github-multi-pull.spec.ts`, `tests/github-watch-repos.spec.ts` | Isolated GitHub repositories: polling, admission, Worker environment, repository context, replies, PR ownership and CI |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
+| `tests/heavy-jobs.spec.ts` | Heavy job admission across Worker trees, including promoted jobs, Web batches, cancellation, lost results and restart |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
+| `tests/acceptance.spec.ts`, `tests/delivery-repository.spec.ts` | Delivery criteria, evidence invalidation and registered remote identity |
 | `tests/repository-context.spec.ts` | Ticket repository refresh and validation, delegated root checks, project rules, and skill precedence in a scoped registry |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent presets it defines: Executor Sessions', the main Session's and the Super Agent Dispatcher |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
@@ -460,6 +476,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/worker-execution.spec.ts` | Execution identity for Workers, delegation Sessions and restored subagents, with unavailable policy and lineage checks |
+| `tests/ci-watchdog.spec.ts` | Reject stale PR CI across head and execution changes |
+| `tests/heartbeat.spec.ts` | Out-of-process heartbeat, outage cycles and clean shutdown |
+| `tests/hold-watchdog.spec.ts`, `tests/pull-watchdog.spec.ts` | Held inputs, uncertain PR receipts and restart races |
 | `tests/worker-recovery.spec.ts` | Worker request retries, Session wake deduplication, cancellation, handoff and exhausted recovery |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/dispatch-token.spec.ts` | The dispatch token's creation, owner-only mode, reuse and replacement, and the exact Bearer match |
@@ -477,6 +496,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the Worker execution environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
+| `tests/feedback-runtime.spec.ts`, `feedback-review.spec.ts` | Optimization decisions, Ticket ownership and replay across restarts |
+| `tests/panel-feedback.spec.tsx` | Scoped confirmation, follow-up comparison, local report selection, deployment timing, verification and sample gaps, candidate thresholds and read-only replay navigation |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |

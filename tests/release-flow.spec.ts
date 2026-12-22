@@ -1,3 +1,4 @@
+import { registerWorktrees } from './fixtures/delivery.ts'
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -66,6 +67,27 @@ async function reconcile() {
   await h.runtime.releases.check()
   await h.runtime.idle()
 }
+it('records a successful host deployment against the agreed development item, not just the review', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '修复回归，部署到测试环境'))
+  const { branch } = ticket.execution!
+  registerWorktrees(h, ticket.execution!, [repository])
+  const ref = pull.head.ref, login = pull.user.login
+  try {
+    pull.head.ref = branch!; pull.user.login = 'agent-bot'
+    await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'tested', pr_number: 42, acceptance: {
+      item: { id: 'widgets', repository, criterion: 'deployed', endpoint: 'deployed', environment: '测试环境' }, seal: true,
+      evidence: { id: 'widgets', revision: 1, version: sha, kind: 'verification', receipt: 'tested' } } })
+    const approval = reply()
+    await reconcile()
+    merged = true
+    await observePull(h.runtime.context(githubKind), { ...pull, state: 'closed', merged: true })
+    await reconcile()
+    expect(readFileSync(log, 'utf8')).toBe(`${commit}\n`)
+    expect((await h.api('GET', `tickets/${ticket.id}`)).body).toMatchObject({ acceptance: { status: 'met', items: [
+      { evidence: [{ kind: 'verification' }, { kind: 'deployment', environment: '测试环境', version: sha, trigger: approval.id }] }] } })
+  } finally { pull.head.ref = ref; pull.user.login = login }
+})
+
 it('dispatches once from the verified grant after manual squash and review closure', async () => {
   const input=reply()
   await reconcile()
@@ -120,6 +142,43 @@ it.each(['wrong_person','revoked','changed','forbidden','stopped'] as const)('do
   merged = true; await reconcile()
   expect(readFileSync(log,'utf8')).toBe('')
   expect(h.runtime.store.tickets.list()).toHaveLength(1)
+})
+
+it.each(['before', 'after'])('rejects deployment when a shared-thread hold arrives %s the older grant', async order => {
+  const dev = await h.acceptedTicket(feishu('7', '继续开发'))
+  h.runtime.engine.followForContext(dev.ticket.id, { source: 'feishu', id: 'oc_team:om_2' })
+  const hold = () => reply('9', '暂停，等我重新确认')
+  if (order === 'before') hold()
+  reply('3', '确认合并 #42 并部署到测试环境')
+  await reconcile()
+  if (order === 'after') hold()
+  merged = true
+  await reconcile()
+  expect(readFileSync(log, 'utf8')).toBe('')
+})
+
+it('fences a queued deployment on a shared-thread hold even after the merge tool recorded success', async () => {
+  const dev = await h.acceptedTicket(feishu('7', '继续开发'))
+  h.runtime.engine.followForContext(dev.ticket.id, { source: 'feishu', id: 'oc_team:om_2' })
+  const resume = h.runtime.effects.hold(['launch'])
+  const input = reply('3', '确认合并 #42 并部署到测试环境')
+  await reconcile()
+  await h.runTool(`worker-${reviewId}`, 'orchestrator_review_merge', { trigger_id: input.id })
+  await reconcile()
+  expect(h.runtime.store.tickets.get(reviewId)?.review?.published?.merged).toBe(commit)
+  expect(h.runtime.store.tickets.list().some(t => t.releaseId)).toBe(true)
+  reply('9', '先别继续，等我确认')
+  resume(); await reconcile()
+  expect(readFileSync(log, 'utf8')).toBe('')
+})
+
+it('blocks a queued deployment when its review thread now identifies another repository', async () => {
+  const resume = h.runtime.effects.hold(['launch'])
+  merged = true; reply(); await reconcile()
+  expect(h.runtime.store.tickets.list()).toHaveLength(2)
+  h.runtime.context(githubKind).threads.patch('github:42', { repository: 'Jack-OuCJ/docs' })
+  resume(); await reconcile()
+  expect(readFileSync(log,'utf8')).toBe('')
 })
 
 it('keeps the separate deployment after withdrawing merge confirmation', async () => {

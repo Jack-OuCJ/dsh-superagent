@@ -1,10 +1,14 @@
 /** Home Repo's per-ticket attachment list. Never search other tickets or the main checkouts. */
-import { lstat, readFile, realpath, stat } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
+import { lstat, open, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import { UserError } from '../core/errors.ts'
 import { executionBranch, type Execution } from '../core/model.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
+import { sameName } from '../infra/text.ts'
 
 export interface Repository {
   name: string
@@ -102,6 +106,73 @@ export async function repositories(ctx: Context, execution: Execution, signal: A
     result.push({ name, cwd, delivery, branch: local ? null : branch })
   }
   return result
+}
+
+function matchesOrigin(urls: string, repository: string): boolean {
+  return urls.replace(/\r?\n$/, '').split(/\r?\n/).every(url => {
+    const name = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(url)?.[1]
+    return name && sameName(name, repository)
+  })
+}
+
+interface ArtifactProof { artifact: string; fingerprint: string }
+const refusal = (reason: string) => new UserError('notAdmissible', { reason })
+
+/** Only a check of the target file can invalidate evidence, not an unrelated workspace failure. */
+export class ArtifactMismatch extends UserError {
+  constructor(reason: string) { super('notAdmissible', { reason }) }
+}
+
+async function verifyArtifact(cwd: string, { artifact, fingerprint }: ArtifactProof, signal: AbortSignal): Promise<void> {
+  const path = resolve(cwd, artifact)
+  const invalid = new ArtifactMismatch('Local artifact must be a readable, unchanged regular file inside its registration, without symlinks')
+  if (isAbsolute(artifact) || artifact.split(/[/\\]/).includes('..') || !path.startsWith(cwd + sep)) throw invalid
+  try {
+    if (await realpath(path) !== path || !(await lstat(path)).isFile()) throw invalid
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      // Pin the open file and reject replacement or edits during hashing, including through a changed parent directory.
+      const opened = await file.stat({ bigint: true })
+      const checkPath = async () => {
+        const current = await lstat(path, { bigint: true })
+        if (!opened.isFile() || current.dev !== opened.dev || current.ino !== opened.ino || current.ctimeNs !== opened.ctimeNs
+          || await realpath(path) !== path) throw invalid
+      }
+      await checkPath()
+      const hash = createHash('sha256')
+      for await (const chunk of file.createReadStream({ signal, autoClose: false })) hash.update(chunk)
+      await checkPath()
+      signal.throwIfAborted()
+      if (hash.digest('hex') !== fingerprint.toLowerCase()) throw new ArtifactMismatch('Local artifact fingerprint does not match its SHA-256')
+    } finally { await file.close() }
+  } catch (error) {
+    signal.throwIfAborted()
+    if (error instanceof UserError) throw error
+    if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw invalid
+    throw refusal('Unable to verify local artifact')
+  }
+}
+
+/** Registration proves workspace identity, not GitHub authorization. Check effective URLs after Git rewrites. */
+export async function verifyDeliveryRepository(ctx: Context, execution: Execution, signal: AbortSignal, environment: () => NodeJS.ProcessEnv,
+  repository: string, artifact?: ArtifactProof): Promise<void> {
+  const attached = await repositories(ctx, execution, signal, environment)
+  if (!repository.includes('/')) {
+    const local = attached.find(repo => repo.delivery !== 'PR' && repo.name === repository)
+    if (local) {
+      if (artifact) await verifyArtifact(local.cwd, artifact, signal)
+      return
+    }
+  } else {
+    if (artifact) throw refusal('Local artifact proof cannot be used with a GitHub repository')
+    for (const repo of attached) {
+      if (repo.delivery !== 'PR') continue
+      const getUrls = (...args: string[]) => runAsWorker(ctx.subprocess, ['git', 'remote', 'get-url', ...args, '--all', 'origin'], repo.cwd,
+        AbortSignal.any([signal, AbortSignal.timeout(10_000)]), environment())
+      if (matchesOrigin(await getUrls(), repository) && matchesOrigin(await getUrls('--push'), repository)) return
+    }
+  }
+  throw refusal(`Not a registered delivery repository: ${repository}`)
 }
 
 export async function delegatedRepository(ctx: Context, execution: Execution, cwd: string, signal: AbortSignal, environment: () => NodeJS.ProcessEnv): Promise<Repository> {

@@ -23,6 +23,16 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
 | Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
 
+### Engineering review
+
+From **Overview**, choose **Open sanitized report** and select one authorized `pilot.py` JSON output. To inspect background queries, include the corresponding `aggregate.py` replay files in the same selection (101 files and 8 MiB total at most). The dialog reads the files locally. Closing it discards the report without enabling collection or writing to a Ticket.
+
+Select a metric to inspect its signals, advice, history or definition. The report supplies the trial decision. The panel flags possible regressions and recurring extra queries separately. **Replay examples** opens synthetic data instead of reading a report. Simulations never offer actions.
+
+For a traceable candidate, **Advice** and **History** look up an opaque optimization ID on the local host. The same rule and version, collector, group, trial workflow and metric reopen the same record. Keep the original report to reopen it. Choosing **Observe**, **Ignore advice** or **Link Ticket** records the decision and a summary with an evidence fingerprint, without executing work. If a Ticket already exists, link its exact ID. Only **Confirm scope and dispatch** sends the scope you type to the local Source. A pending dispatch is not yet a Ticket; reopen History to check.
+
+Once linked, use **History** to record a verified merge time, revision and expected workflow fingerprint. This is a manual receipt, not a remote check. Open a later authorized `pilot.py` report with the same group and collector, using the original trial workflow as baseline. The new trials must start after the merge and show actual samples on the expected workflow. Preview the recommendation before appending it. The host records sample fingerprints, not the files. A pause outside the selected trials blocks a positive result but does not attribute a regression to this change. After a serious incident, include the optimization ID in the pilot history with independent review evidence and resample after the incident. No recommendation runs a rollback, rollout or deployment.
+
 ### Reading individual records
 
 A dropped message links to its Ticket, or to its Thread when it has no Ticket. The Source page explains whether its conversation disappeared or the Source stopped listening to it.
