@@ -25,13 +25,28 @@ declare module '@deepseek-ai/cordis' {
 const home = join(homedir(), 'Projects', 'home-repo')
 type Guarded = { registerSessionGuard?(guard: (id: SessionId) => boolean): () => void }
 
+// The registry retains historical paths after removal. Other lookup errors cannot prove ownership.
+function existingPath(path: string) {
+  try { return realpathSync.native(path) } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+    return undefined
+  }
+}
+
+function atOrBelow(directory: string, path: string | undefined) {
+  return path === directory || path?.startsWith(directory + sep)
+}
+
 /** Couples one execution lease to the filesystem helper and the stable Worker identity. */
 export class CleanupWorker {
   private installed = false
   private readonly script: string
+  private readonly manualScript: string
   constructor(private readonly ctx: Context, private readonly store: Store, private readonly executor: DshExecutor,
     private readonly commands: Commands, private readonly ready: () => boolean, private readonly base = home) {
     this.script = join(base, 'scripts', 'cleanup-workspace.py')
+    this.manualScript = join(base, 'scripts', 'manual-workspace.py')
   }
   install() {
     const registry = this.ctx.workspaceRegistry as typeof this.ctx.workspaceRegistry & Guarded
@@ -53,16 +68,17 @@ export class CleanupWorker {
     })
     return () => { this.installed = false; unsubscribe(); release?.() }
   }
-  available() {
+  available(manual?: true) {
     try {
       return this.installed && this.ready() && !!this.ctx.get('jobs') && !!this.ctx.get('subagents')
         && typeof this.ctx.workspaceRegistry.archiveSession === 'function' && typeof this.ctx.sessionPersistence.open === 'function'
         && this.store.settings().executor.directory === join(this.base, 'work') && realpathSync(this.script) === this.script
+        && (!manual || realpathSync(this.manualScript) === this.manualScript)
     } catch { return false }
   }
-  private current(ticket: Ticket) {
+  private current(ticket: Ticket, manual?: true) {
     const stored = this.store.tickets.get(ticket.id)
-    return this.available() && !!stored?.ended && JSON.stringify(stored) === JSON.stringify(ticket)
+    return this.available(manual) && !!stored?.ended && JSON.stringify(stored) === JSON.stringify(ticket)
       && !this.executor.cleanupBusy(ticket.id) && !stored.attention && !stored.deferredAttention && !stored.delivery
       && !stored.releaseId && stored.assignments.some(item => item.startedAt) && !stored.assignments.at(-1)?.questionHandoff
       && !this.store.tickets.list().some(other => other.id !== ticket.id && other.execution?.directory === stored.execution?.directory)
@@ -107,33 +123,43 @@ export class CleanupWorker {
     }
     return this.quiet(id)
   }
+  private ownsWorkspace(directory: string, id: SessionId, manual?: true) {
+    const physical = manual && existingPath(directory)
+    const matches = this.ctx.workspaceRegistry.list().filter(item => item.path === directory || item.sessionIds.includes(id)
+      || manual && atOrBelow(directory, resolve(item.path))
+      || physical && atOrBelow(physical, existingPath(item.path)))
+    const workspace = matches[0]
+    return matches.length === 1 && workspace?.path === directory && workspace.sessionIds.includes(id)
+      && workspace.sessionIds.every(other => other === id)
+  }
   private async worker(ticket: Ticket, id: SessionId) {
     const record = await this.ctx.sessionPersistence.stat(id)
     const header = record?.header
     if (!header || header.id !== id || header.parentSession || header.agentPreset !== WORKER_PRESET
-      || header.cwd !== ticket.execution?.directory) return false
-    const workspaces = this.ctx.workspaceRegistry.list().filter(item => item.path === header.cwd || item.sessionIds.includes(id))
-    const workspace = workspaces[0]
-    if (workspaces.length !== 1 || workspace?.path !== header.cwd || !workspace?.sessionIds.includes(id)
-      || workspace.sessionIds.some(other => other !== id)) return false
+      || !header.cwd || header.cwd !== ticket.execution?.directory) return false
+    if (!this.ownsWorkspace(header.cwd, id)) return false
     const delegate = delegationSessionId(id) as SessionId
     if ((this.ctx.agents.get(delegate) || await this.ctx.sessionPersistence.stat(delegate)) && !await this.treeIdle(delegate)) return false
     return this.treeIdle(id)
   }
   async process(request: CleanupRequest): Promise<Row> {
-    const { ticket, row, preview } = request
+    const { ticket, row, preview, manual, expected } = request
     const skip = (reason: string): Row => ({ ...row, action: 'skip', result: 'protected', reason, bytes: 0 })
     const execution = ticket.execution
+    if (row.manual !== manual || expected && expected.manual !== manual) return skip('清理方式与预览不一致')
+    if (manual && (row.action !== 'remove+archive' && row.action !== 'archive' || row.ticket !== ticket.id
+      || row.directory !== execution?.directory || row.endedAt !== ticket.ended?.at
+      || !preview && (expected?.ticket !== ticket.id || expected.result !== 'planned'))) return skip('未确认手动清理范围')
     const root = join(this.base, 'work')
     if (execution?.root !== root || !resolve(execution.directory).startsWith(root + sep)) return skip('工作区不在批准的工作根目录内或缺少根目录登记')
     if (!execution.branch || basename(execution.directory) !== execution.name
       || !execution.name.endsWith(`-${ticket.id.slice(0, 12)}`)) return skip('工作区登记或归属不明确')
-    if (!this.available()) return skip('缺少清理脚本、会话保护或运行服务')
+    if (!this.available(request.manual)) return skip('缺少清理脚本、会话保护或运行服务')
     const release = preview ? undefined : this.executor.tryCleanup(ticket.id)
     if (!preview && !release) return skip('工单正在执行或等待处理')
     const id = workerSessionId(ticket.id) as SessionId
     try {
-      if (!this.current(ticket)) return skip('工单已变化或有待处理工作')
+      if (!this.current(ticket, request.manual)) return skip('工单已变化或有待处理工作')
       const work = async (signal?: AbortSignal) => {
         if (!await this.worker(ticket, id)) return skip('会话归属不明确或仍有活动')
         return this.perform({ ...request, allowed: () => !signal?.aborted && request.allowed() }, id, skip)
@@ -145,7 +171,8 @@ export class CleanupWorker {
     finally { release?.() }
   }
   private async perform(request: CleanupRequest, id: SessionId, skip: (reason: string) => Row): Promise<Row> {
-    const { ticket, row, preview, expected, audit } = request
+    const { ticket, row, preview, expected, audit, manual } = request
+    const script = manual ? this.manualScript : this.script
     const { directory, root, branch } = ticket.execution!
     const ended = ticket.ended!.at
     const trees = KV.cleanup.trees(ticket.id, ended), removed = KV.cleanup.removed(ticket.id)
@@ -153,7 +180,11 @@ export class CleanupWorker {
     const registry = this.ctx.workspaceRegistry
     let action: WorkspaceRequest['action'] = row.action === 'cache' ? 'cache' : 'remove'
     let cacheReason: string | undefined
-    const unchanged = () => this.current(ticket) && this.idle(id) && this.idle(delegationSessionId(id) as SessionId)
+    const wasArchived = manual && registry.archivedSessionIds.includes(id)
+    const archiveMarker = manual && this.store.get(archived)
+    const unchanged = () => this.current(ticket, manual) && this.idle(id) && this.idle(delegationSessionId(id) as SessionId)
+      && (!manual || this.ownsWorkspace(directory, id, manual) && registry.archivedSessionIds.includes(id) === wasArchived
+        && this.store.get(archived) === archiveMarker)
     const allowed = () => request.allowed() && unchanged()
     const cleared = KV.cleanup.cleared(ticket.id), recovery = KV.cleanup.recovery(ticket.id, ended)
     const complete = (names: string[]) => this.store.atomic(() => {
@@ -165,16 +196,16 @@ export class CleanupWorker {
     let remaining: Map<string, string | undefined> | undefined
     for (;;) {
       if (!unchanged()) return skip('工单或会话状态已变化')
-      const prs = await checkedPulls(ticket, this.store, this.commands).catch(() => undefined)
+      const prs = manual ? [] : await checkedPulls(ticket, this.store, this.commands).catch(() => undefined)
       if (!prs) return skip('关联 PR 未关闭或远端无法核实')
       const input: WorkspaceRequest = { ticket: ticket.id, directory, root: root!, branch: branch!, action, preview: true,
-        prs, removed: this.store.get(trees) ?? [], workspaceRemoved, recovery: this.store.get(recovery) }
+        manual, prs, removed: this.store.get(trees) ?? [], workspaceRemoved, recovery: this.store.get(recovery) }
       const removalStarted = workspaceRemoved || this.store.get(removed) === ended || input.removed.length > 0 || input.recovery !== undefined
       if (action === 'cache' && removalStarted) return skip('工作区已开始移除，不能改为清理缓存')
       const { stateDir } = this.commands.deployment
-      const plan = await invokeWorkspace(this.script, input, stateDir, () => false)
+      const plan = await invokeWorkspace(script, input, stateDir, () => false)
       // A refused removal grants no permission. Recheck the independent cache plan and stay on that tier.
-      if (first && action === 'remove' && !removalStarted && !request.cacheCompleted && !plan.ok && plan.cacheOnly && plan.reason) {
+      if (!manual && first && action === 'remove' && !removalStarted && !request.cacheCompleted && !plan.ok && plan.cacheOnly && plan.reason) {
         cacheReason = plan.reason
         action = 'cache'
         continue
@@ -188,9 +219,14 @@ export class CleanupWorker {
       const reason = cacheReason ?? plan.reason
       const cacheScope = first && action === 'cache'
         ? createHash('sha256').update(JSON.stringify([plan.targets, plan.targetFingerprints])).digest('hex') : undefined
+      const manualScope = first && manual ? createHash('sha256').update(JSON.stringify([
+        ticket, input, wasArchived, archiveMarker, plan.targets, plan.targetFingerprints, plan.recovery,
+      ])).digest('hex') : undefined
       if (first && expected && (next !== expected.action || plan.fingerprint !== expected.fingerprint || cacheScope !== expected.cacheScope
-        || plan.bytes !== expected.bytes || plan.totalBytes !== expected.totalBytes || reason !== expected.reason)) return skip('清理范围已变化，请重新预览')
-      const proposed = { ...row, action: next, reason, bytes: plan.bytes, totalBytes: plan.totalBytes, fingerprint: plan.fingerprint, cacheScope } satisfies Row
+        || manualScope !== expected.manualScope || plan.bytes !== expected.bytes || plan.totalBytes !== expected.totalBytes
+        || reason !== expected.reason)) return skip('清理范围已变化，请重新预览')
+      const proposed = { ...row, action: next, reason, bytes: plan.bytes, totalBytes: plan.totalBytes,
+        fingerprint: plan.fingerprint, cacheScope, manualScope } satisfies Row
       if (plan.missing) {
         if (plan.recovered && input.recovery) {
           if (preview) return proposed
@@ -202,7 +238,7 @@ export class CleanupWorker {
           workspaceRemoved = true
         }
         if (!workspaceRemoved && this.store.get(removed) === ended) return skip('清理曾中断，缺少完整移除记录')
-        if (registry.archivedSessionIds.includes(id) || this.store.get(archived) === ended) {
+        if (!manual && (registry.archivedSessionIds.includes(id) || this.store.get(archived) === ended)) {
           if (!preview && allowed()) this.store.set(archived, ended)
           return skip('本周期已归档或已取消归档')
         }
@@ -212,14 +248,16 @@ export class CleanupWorker {
       const target = plan.targets[0]
       if (!target) return { ...skip(reason ?? '没有可清理的登记缓存'), totalBytes: plan.totalBytes }
       if (preview) return proposed
-      // Each deletion changes the whole plan. Keep the initial identity of every remaining cache.
+      // Each deletion changes the whole plan. Keep the initial identity of every remaining target.
       remaining ??= new Map(plan.targets.map((path, index) => [path, plan.targetFingerprints?.[index]]))
-      if (action === 'cache' && (remaining.size !== plan.targets.length
-        || plan.targets.some((path, index) => remaining!.get(path) !== plan.targetFingerprints?.[index]))) return skip('缓存目标或内容发生变化')
+      if ((manual || action === 'cache') && (remaining.size !== plan.targets.length
+        || plan.targets.some((path, index) => remaining!.get(path) !== plan.targetFingerprints?.[index]))) {
+        return skip(manual ? '工作区目标或内容发生变化' : '缓存目标或内容发生变化')
+      }
       if (!remaining.delete(target) || plan.targets.slice(1).some(path => !remaining!.has(path))) return skip('清理目标发生变化')
       if (!allowed() || !await this.worker(ticket, id)) return skip('清理已取消或会话仍有活动')
       let started = false
-      const step = await invokeWorkspace(this.script, { ...input, preview: false, fingerprint: plan.fingerprint }, stateDir, () => {
+      const step = await invokeWorkspace(script, { ...input, preview: false, fingerprint: plan.fingerprint }, stateDir, () => {
         if (!allowed()) return false
         if (action === 'remove') {
           if (target === directory && !plan.recovery) return false
@@ -239,6 +277,12 @@ export class CleanupWorker {
         const reason = step?.reason ?? '清理未完成，保留剩余文件'
         return { ...row, action, result: 'failed', target, reason, bytes: 0 }
       }
+      if (manual && (step.fingerprint !== plan.fingerprint || step.recovery !== plan.recovery
+        || JSON.stringify(step.targets) !== JSON.stringify(plan.targets)
+        || JSON.stringify(step.targetFingerprints) !== JSON.stringify(plan.targetFingerprints)
+        || target !== directory && !step.removed?.includes(basename(target)))) {
+        return { ...row, action, result: 'failed', target, reason: '移除回执与预览不一致，请重新核验', bytes: 0 }
+      }
       if (step.done && action === 'remove') complete([...input.removed, ...step.removed ?? []])
       else if (step.removed?.length) this.store.set(trees, [...new Set([...input.removed, ...step.removed])])
       if (!step.done || action === 'remove' && wantsArchive) audit({ action, target, result: 'done', reason, bytes: step.bytes })
@@ -246,11 +290,12 @@ export class CleanupWorker {
       workspaceRemoved = !!step.done
       first = false
     }
-    if (!await this.worker(ticket, id) || !allowed() || this.store.get(archived) === ended) return skip('归档前状态已变化')
+    if (!await this.worker(ticket, id) || !allowed() || !manual && this.store.get(archived) === ended) return skip('归档前状态已变化')
     try {
       if (!workspaceRemoved) this.store.set(cleared, ended)
       this.store.set(removed, ended)
-      await registry.archiveSession(id)
+      if (!wasArchived) await registry.archiveSession(id)
+      if (manual && !registry.archivedSessionIds.includes(id)) throw new Error('Archive not confirmed')
       this.store.set(archived, ended)
       return { ...row, action: 'archive', target: id, result: 'done', bytes: 0 }
     } catch {

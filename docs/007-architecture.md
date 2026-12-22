@@ -328,8 +328,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/cleanup-settings.ts` | Retention and scan interval validation shared by the panel and Runtime |
 | `src/feedback-history.ts` | Shared incident window and failed sample exclusions for the panel and host |
 | `src/app/feedback.ts`, `feedback-review.ts` | Optimization histories behind GET and POST `feedback/:id`. Only a confirmed scope can produce a local dispatch. |
-| `src/app/cleanup.ts` | Schedules scans, binds one-use confirmations to previews and records each cleanup step by Ticket and end time |
-| `src/app/cleanup-worker.ts`, `cleanup-workspace.ts` | Check Worker ownership, activity and pull requests before authorizing one workspace operation at a time |
+| `src/app/cleanup.ts` | Serializes scheduled and manual scans, binds separate one-use confirmations to previews and records each step by Ticket and end time |
+| `src/app/cleanup-worker.ts`, `cleanup-workspace.ts` | Verify ownership and inactivity for each step. Scheduled cleanup also checks pull requests; explicitly selected workspaces use a separate removal helper and keep the archived Worker for audit. |
 | `src/app/cleanup-history.ts` | Reads archived Worker conversations without starting an Agent or recreating a workspace |
 | `src/client/cleanup.tsx` | Cleanup settings, previews, confirmations, audit history and the archived Worker reader |
 | `src/app/releases.ts`, `release-ledger.ts` | Verified review replies, reconciliation against the merged commit, local grants and deployment execution receipts |

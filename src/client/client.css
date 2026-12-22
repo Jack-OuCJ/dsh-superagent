@@ -167,7 +167,11 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-plain-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 20px; }
 .dt-details { display: flex; flex-direction: column; gap: 2px; border-top: 0.5px solid var(--dsw-alias-border-l2); padding-top: 8px; }
 .dt-danger-zone { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 16px; border-top: 0.5px solid var(--dsw-alias-border-l2); }
-.dt-danger-zone .dt-btn { color: var(--dsw-alias-state-error-primary); }
+.dt-danger-zone .dt-btn, .dt-cleanup-modal .dt-manual-confirm { color: var(--dsw-alias-state-error-primary); }
+.dt-cleanup-modal .dt-modal-footer { flex-wrap: wrap; }
+.dt-cleanup-modal .dt-modal-footer [role=status] { margin-right: auto; }
+.dt-cleanup-modal label { cursor: pointer; }
+.dt-cleanup-modal input[type=checkbox] { flex-shrink: 0; margin: 3px 0; accent-color: var(--dsw-alias-brand-primary); }
 .dt-md { display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
 .dt-md p, .dt-md ul, .dt-md ol { margin: 0; }
 .dt-md ul, .dt-md ol { padding-left: 20px; display: flex; flex-direction: column; gap: 2px; }

@@ -34,6 +34,9 @@ export interface ModelCatalog {
 export interface Api {
   'GET state': { response: StateView }
   'GET cleanup': { response: { settings: CleanupSettings; history: Row[] } }
+  'GET cleanup/manual': { response: { items: { ticket: string; title: string; day: string; directory: string }[] } }
+  'POST cleanup/manual/preview': { body: { tickets: string[] }; response: { token: string; rows: Row[] } }
+  'POST cleanup/manual/run': { body: { token: string; confirm: true }; response: { rows: Row[] } }
   'GET cleanup/archives': { response: { items: { ticket: string; title: string }[] } }
   'GET cleanup/archives/:id': { query?: { before?: number }; response: { items: { role: 'user' | 'assistant'; text: string }[]; before: number | null } }
   'POST cleanup/preview': { body: { settings: CleanupSettings }; response: { token: string; rows: Row[] } }

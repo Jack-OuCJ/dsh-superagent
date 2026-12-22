@@ -30,6 +30,82 @@ afterEach(async () => {
   rmSync(directory, { recursive: true, force: true })
 })
 
+it('lists ended workspaces by their creation day and never by the end date', async () => {
+  const closed = ticket('old', 'closed', 1), flat = ticket('flat', 'merged', 2), active = ticket('active', 'merged', 2)
+  closed.execution!.directory = '/work/20261201/old'
+  flat.createdAt = new Date(2026, 11, 2, 0, 1).toISOString()
+  delete active.ended
+  tickets = [closed, flat, active]
+  expect((await cleanup.manualItems()).items).toMatchObject([
+    { ticket: 'flat', day: '2026-12-02', directory: '/work/flat' }, { ticket: 'old', day: '2026-12-01' },
+  ])
+  expect(process).not.toHaveBeenCalled()
+  expect(readdirSync(directory)).toEqual([])
+})
+
+it('binds manual removal to selected ended tickets only, independently of ordinary cleanup', async () => {
+  tickets = ['selected', 'other', 'busy', 'changed', 'reopened'].map(id => ticket(id, 'closed', 1))
+  const selected = ['selected', 'busy', 'changed', 'reopened']
+  const executed: string[] = []
+  process.mockImplementation(async ({ manual, row, preview, expected }) => {
+    if (!manual || !row.manual) throw Error('expected manual request')
+    if (preview) return row.ticket === 'busy' ? { ...row, action: 'skip', result: 'protected' } : { ...row, fingerprint: 'verified' }
+    if (expected?.fingerprint !== 'verified') throw Error('missing scope')
+    executed.push(row.ticket)
+    return { ...row, action: 'archive', result: 'done' }
+  })
+  const normal = await cleanup.preview(defaults)
+  expect(normal.rows.every(row => row.action === 'skip')).toBe(true)
+  await expect(cleanup.manualRun(normal.token)).rejects.toThrow()
+  await expect(cleanup.manualPreview([])).rejects.toThrow()
+  await expect(cleanup.manualPreview(['selected', 'selected'])).rejects.toThrow()
+  await expect(cleanup.manualPreview(['unknown'])).rejects.toThrow()
+  const plan = await cleanup.manualPreview(selected)
+  expect(plan.rows.map(r => r.ticket)).toEqual(selected)
+  expect(plan.rows[0]).toMatchObject({ action: 'remove+archive', manual: true })
+  expect(readdirSync(directory)).toEqual([])
+  await expect(cleanup.run(plan.token)).rejects.toThrow()
+  expect(() => cleanup.save(enabled, plan.token)).toThrow()
+  tickets[3]!.execution!.directory = '/work/different'
+  delete tickets[4]!.ended
+  tickets.push(ticket('new', 'merged', 200))
+  const { rows } = await cleanup.manualRun(plan.token)
+  expect(executed).toEqual(['selected'])
+  expect(rows.map(r => [r.ticket, r.result])).toEqual([['selected', 'done'], ['busy', 'protected'], ['changed', 'protected'], ['reopened', 'protected']])
+  expect(cleanup.status().settings.enabled).toBe(false)
+  expect(cleanup.status().history.every(row => row.manual)).toBe(true)
+  expect((await cleanup.manualItems()).items.map(item => item.ticket)).not.toContain('selected')
+  await expect(cleanup.manualRun(plan.token)).rejects.toThrow()
+  const stale = await cleanup.manualPreview(['other'])
+  now += 15 * 60_000
+  await expect(cleanup.manualRun(stale.token)).rejects.toThrow()
+})
+
+it('skips a missing ticket without losing its siblings or accepting new ones in the batch', async () => {
+  tickets = [ticket('gone', 'closed', 1), ticket('keep', 'completed', 2)]
+  const { token } = await cleanup.manualPreview(['gone', 'keep'])
+  tickets[0] = ticket('replacement', 'merged', 1)
+  process.mockClear()
+  const { rows } = await cleanup.manualRun(token)
+  expect(rows).toMatchObject([{ ticket: 'gone', result: 'protected', action: 'skip' }, { ticket: 'keep', result: 'done' }])
+  expect(process.mock.calls.map(([request]) => request.ticket.id)).toEqual(['keep'])
+  expect(cleanup.status().history.map(row => row.ticket)).toEqual(['keep', 'gone'])
+})
+
+it('shows successful manual removals even when archiving fails, without double counting history', async () => {
+  tickets = [ticket('chosen', 'stopped', 1)]
+  process.mockImplementation(async ({ row, preview, audit }) => {
+    if (preview) return { ...row, bytes: 56, totalBytes: 56 }
+    audit({ action: 'remove', target: `${row.directory}/repo`, bytes: 50, result: 'done' })
+    audit({ action: 'remove', target: row.directory, bytes: 6, result: 'done' })
+    return { ...row, action: 'archive', result: 'failed', reason: 'offline' }
+  })
+  const { token } = await cleanup.manualPreview(['chosen'])
+  const { rows } = await cleanup.manualRun(token)
+  expect(rows).toMatchObject([{ action: 'remove', bytes: 56, result: 'done' }, { action: 'archive', bytes: 0, result: 'failed' }])
+  expect(cleanup.status().history.map(item => item.bytes)).toEqual([0, 6, 50])
+})
+
 it('previews from the actual end time, oldest first, without updating files or tickets', async () => {
   expect(cleanup.status()).toEqual({ settings: defaults, history: [] })
   tickets = [ticket('cache', 'merged', 24), ticket('remove', 'completed', 72), ticket('stop', 'stopped', 168), ticket('drop', 'dropped', 72)]

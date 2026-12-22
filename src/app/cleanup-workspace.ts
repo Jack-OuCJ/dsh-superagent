@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { dirname, resolve, sep } from 'node:path'
+import { basename, dirname, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import type { Ticket } from '../core/index.ts'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
@@ -11,12 +11,12 @@ import type { Store } from './store.ts'
 interface Pull { repository: string; number: number; mergedHead?: string }
 export interface WorkspaceRequest {
   ticket: string; root: string; directory: string; branch: string; action: 'cache' | 'remove'
-  preview: boolean; prs: Pull[]; removed: string[]; fingerprint?: string; workspaceRemoved?: boolean; recovery?: string
+  preview: boolean; prs: Pull[]; removed: string[]; fingerprint?: string; workspaceRemoved?: boolean; recovery?: string; manual?: true
 }
 const size = z.number().int().nonnegative()
 const cacheRefusal = z.strictObject({ ok: z.literal(false), cacheOnly: z.literal(true), reason: z.string().trim().min(1),
   bytes: z.literal(0), totalBytes: size, targets: z.tuple([]), done: z.literal(false).optional() })
-const reply = z.object({ ok: z.boolean(), cacheOnly: z.literal(true).optional(), reason: z.string().optional(), bytes: size, totalBytes: size,
+const reply = z.object({ ok: z.boolean(), manual: z.literal(true).optional(), cacheOnly: z.literal(true).optional(), reason: z.string().optional(), bytes: size, totalBytes: size,
   recovery: z.string().min(1).optional(), recovered: z.boolean().optional(), missing: z.boolean().optional(), intact: z.boolean().optional(), fingerprint: z.string().regex(/\S/).optional(), targets: z.array(z.string()),
   targetFingerprints: z.array(z.string().regex(/^[0-9a-f]{64}$/)).optional(),
   removed: z.array(z.string()).optional(), done: z.boolean().optional() })
@@ -37,9 +37,26 @@ function validCache(request: WorkspaceRequest, result: z.infer<typeof reply>) {
     })
 }
 
+// Each manual plan ends in the workspace itself; each earlier target is one direct worktree.
+function validManual(request: WorkspaceRequest, result: z.infer<typeof reply>) {
+  if (result.cacheOnly) return false
+  if (!result.ok) return true
+  const { targets, targetFingerprints, done, missing, recovered, recovery } = result
+  if (!result.fingerprint || targetFingerprints?.length !== targets.length) return false
+  if (missing) return request.preview && done && !targets.length && !result.bytes && !result.totalBytes
+    && !recovery && !!recovered === !!request.recovery
+  const final = targets.length === 1
+  return !recovered && !request.workspaceRemoved && done === (!request.preview && final) && !!recovery === final
+    && targets.at(-1) === request.directory && new Set(targets).size === targets.length
+    && targets.slice(0, -1).every(path => resolve(path) === path && dirname(path) === request.directory)
+}
+
 /** The helper checks Git and the filesystem before requesting permission for exactly one mutation. */
 export function invokeWorkspace(script: string, request: WorkspaceRequest, stateDir: string, allow: () => boolean): Promise<z.infer<typeof reply>> {
   return new Promise((resolve, reject) => {
+    if ((basename(script) === 'manual-workspace.py') !== !!request.manual || request.manual && request.action !== 'remove') {
+      throw new Error('Invalid workspace helper')
+    }
     let ready = false, approved = false, prefix = ''
     const child = execFile('python3', ['-E', '-s', '-B', script], { cwd: dirname(script), timeout: 180_000, maxBuffer: 1024 * 1024,
       env: { ...scrubbedParentEnv(), ...workerEnvironment(stateDir), GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' } }, (error, output) => {
@@ -47,6 +64,7 @@ export function invokeWorkspace(script: string, request: WorkspaceRequest, state
       try {
         const raw: unknown = JSON.parse(ready ? output.slice('READY\n'.length) : output)
         const result = reply.parse(raw)
+        if (request.manual !== result.manual || request.manual && !validManual(request, result)) throw new Error('Invalid manual response')
         if (request.action === 'remove' && result.cacheOnly) cacheRefusal.parse(raw)
         if (request.action === 'cache' && result.ok && !validCache(request, result)) throw new Error('Invalid cache response')
         if (!request.preview && !approved && result.ok) throw new Error('Missing confirmation')

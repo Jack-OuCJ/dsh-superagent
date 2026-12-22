@@ -22,7 +22,7 @@ function Rows({ rows, title }: { rows: Row[]; title?: string }) {
     {title && <h3 className="dt-section-title">{title} · {rows.length}</h3>}
     {!rows.length && <Hint>{t('none')}</Hint>}
     <ul className="dt-timeline">{rows.map((row, index) => <li className="dt-event" key={index}>
-      <div className="dt-event-text">{row.ticket} · {valueLabel(t, 'outcome', row.status)} · {t(`cleanup.${row.action}`)} · {t(`cleanup.${row.result}`)}</div>
+      <div className="dt-event-text">{row.manual && `${t('manualAudit')} · `}{row.ticket} · {valueLabel(t, 'outcome', row.status)} · {t(`cleanup.${row.action}`)} · {t(`cleanup.${row.result}`)}</div>
       <div className="dt-row-meta">{fullTime(row.at, t('lang'))} · {t('cleanupEnded', { time: fullTime(row.endedAt, t('lang')) || t('empty') })}</div>
       <div className="dt-row-meta">{row.directory}{row.target && row.target !== row.directory && ` → ${row.target}`}</div>
       <div className="dt-row-meta">{t(row.result === 'planned' ? 'cleanupEstimate' : 'cleanupRecorded', {
@@ -49,6 +49,93 @@ function Preview({ rows }: { rows: Row[] }) {
     {!!others.length && <Rows rows={others} />}
     {!!protectedRows.length && <Rows title={t('cleanup.protected')} rows={protectedRows} />}
   </div>
+}
+
+type ManualItems = ApiResponse<'GET cleanup/manual'>['items']
+function ManualCleanup({ reload }: { reload: () => Promise<void> }) {
+  const { t, call } = usePanel()
+  const [items, setItems] = useState<ManualItems>()
+  const [selected, setSelected] = useState(new Set<string>())
+  const [preview, setPreview] = useState<ApiResponse<'POST cleanup/manual/preview'>>()
+  const [accepted, setAccepted] = useState(false)
+  const [results, setResults] = useState<Row[]>()
+  const canConfirm = preview?.token && preview.rows.some(row => row.result === 'planned')
+  const { busy, run } = useAction(async () => {
+    if (preview) {
+      if (!accepted || !canConfirm) return
+      setAccepted(false)
+      try {
+        setResults((await call('POST cleanup/manual/run', { body: { token: preview.token, confirm: true } })).rows)
+      } finally { setPreview(undefined) }
+      await reload()
+    } else if (!items) setItems((await call('GET cleanup/manual')).items)
+    else setPreview(await call('POST cleanup/manual/preview', { body: { tickets: [...selected] } }))
+  })
+  function toggle(group: ManualItems, checked: boolean) {
+    const next = new Set(selected)
+    for (const { ticket } of group) checked ? next.add(ticket) : next.delete(ticket)
+    setSelected(next)
+  }
+  function close() {
+    if (busy) return
+    setAccepted(false)
+    setResults(undefined)
+    setItems(undefined)
+    setSelected(new Set())
+    setPreview(undefined)
+  }
+  return <>
+    <div className="dt-danger-zone">
+      <Hint>{t('manualHint')}</Hint>
+      <Button variant="outline" disabled={busy} onClick={() => void run()}>{t('manualDelete')}</Button>
+    </div>
+    {results ? <Modal open className="dt-cleanup-modal" title={t('cleanupResult')} closeLabel={t('close')} onClose={close}>
+      <Rows rows={results} />
+    </Modal> : items && <Modal open key={preview ? 'preview' : 'select'} className="dt-cleanup-modal" closeLabel={t('close')} onClose={close}
+      title={t(preview ? 'manualPreview' : 'manualDelete')} description={preview ? undefined : t('manualSelect')}
+      footer={<>
+        {busy && <span role="status">{t('cleanupScanning')}</span>}
+        {preview ? <>
+          <Button disabled={busy} onClick={() => { setPreview(undefined); setAccepted(false) }}>{t('manualBack')}</Button>
+          {canConfirm && <Button className="dt-manual-confirm" variant="outline" disabled={busy || !accepted}
+            onClick={() => void run()}>{t('manualConfirm')}</Button>}
+        </> : <>
+          {!busy && <span className="dt-row-meta" role="status">{t('manualSelected', { count: selected.size })}</span>}
+          <Button disabled={busy} onClick={close}>{t('cancel')}</Button>
+          <Button variant="primary" disabled={busy || !selected.size} onClick={() => void run()}>{t('manualPreview')}</Button>
+        </>}
+      </>}>
+      {preview ? <div className="dt-form">
+        {canConfirm && <p className="dt-banner dt-danger">{t('manualRisk')}</p>}
+        <Preview rows={preview.rows} />
+        {canConfirm && <label className="dt-row-title">
+          <input type="checkbox" disabled={busy} checked={accepted} aria-label={t('manualAccept')} onChange={event => setAccepted(event.target.checked)} />
+          {t('manualAccept')}
+        </label>}
+      </div> : <div className="dt-form">
+        {!items.length && <Hint>{t('none')}</Hint>}
+        {[...Map.groupBy(items, item => item.day)].sort(([a], [b]) => b.localeCompare(a)).map(([day, group]) => {
+          const count = group.filter(item => selected.has(item.ticket)).length
+          return <section className="dt-section" key={day}>
+            <div className="dt-switch-row">
+              {day ? <label className="dt-row-title">
+                <input type="checkbox" disabled={busy} checked={count === group.length} aria-label={t('manualDay', { day })}
+                  ref={box => { if (box) box.indeterminate = count > 0 && count < group.length }}
+                  onChange={event => toggle(group, event.target.checked)} />{t('manualDay', { day })}
+              </label> : <strong>{t('manualUnknown')}</strong>}
+              <span className="dt-row-meta">{count} / {group.length}</span>
+            </div>
+            {group.map(item => <label key={item.ticket} className="dt-row dt-link">
+              <input type="checkbox" disabled={busy} checked={selected.has(item.ticket)} aria-label={`${item.title} · ${item.ticket}`}
+                onChange={event => toggle([item], event.target.checked)} />
+              <span className="dt-row-main"><span className="dt-event-text">{item.title} · {item.ticket}</span>
+                <span className="dt-row-meta">{item.directory}</span></span>
+            </label>)}
+          </section>
+        })}
+      </div>}
+    </Modal>}
+  </>
 }
 
 type Intent = 'preview' | 'save' | 'run'
@@ -92,6 +179,7 @@ function CleanupForm({ saved, history, reload }: { saved: CleanupSettings; histo
         <Button disabled={!changed || !!invalid} variant="primary" onClick={() => void run('save')}>{t('cleanupSave')}</Button>
       </div>
     </Fields>
+    <ManualCleanup reload={reload} />
     <DisclosureRow icon={<Icon name="history" />} title={t('cleanupHistory')} open={expanded} onToggle={() => setExpanded(!expanded)}>
       <Rows rows={history} />
     </DisclosureRow>

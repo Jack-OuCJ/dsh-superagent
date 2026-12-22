@@ -89,6 +89,8 @@ export interface PanelServer {
   joinError?: string
   settings: Settings; revisions: Record<string, number>
   cleanup: ApiResponse<'GET cleanup'>
+  manual: ApiResponse<'GET cleanup/manual'>
+  manualRunning?: Promise<void>
   archives: ApiResponse<'GET cleanup/archives'>
   archivePage: (ticket: string, before?: string) => ApiResponse<'GET cleanup/archives/:id'> | Promise<ApiResponse<'GET cleanup/archives/:id'>> | undefined
   preview: ApiResponse<'POST cleanup/preview'>
@@ -262,6 +264,7 @@ function initial(): PanelServer {
         name: 'Widgets Bot' } } },
     settings, revisions: { policy: 3, eval: 1, executor: 0 },
     cleanup: { settings: { enabled: false, cacheHours: 24, completedHours: 72, stoppedHours: 168, archiveHours: 168, intervalHours: 6 }, history: [] },
+    manual: { items: [] },
     preview: { token: 'preview-1', rows: [] },
     archives: { items: [] }, archivePage: () => undefined,
     prompts: { masterId: 'master', sections: TEAM_SECTIONS, skillName: SKILL_NAME.source, builtin: ['feishu', 'github'],
@@ -321,6 +324,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET sources': { answer: sourceStatuses },
   'GET settings': { answer: settingsView },
   'GET cleanup': { answer: () => server.cleanup },
+  'GET cleanup/manual': { answer: () => server.manual },
+  'POST cleanup/manual/preview': { body: true, answer: () => server.preview },
+  'POST cleanup/manual/run': { body: true, answer: async () => {
+    await server.manualRunning
+    return { rows: server.cleanup.history }
+  } },
   'GET cleanup/archives': { answer: () => server.archives },
   'GET cleanup/archives/:id': { query: ['before'], answer: ({ params, query }) =>
     server.archivePage(params.id, query.before) ?? refuse(404, 'Not archived') },

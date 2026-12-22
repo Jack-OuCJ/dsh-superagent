@@ -191,6 +191,15 @@ function routes(ctx: Context, runtime: HttpHost): Routes {
     'GET feedback/:id': ({ params }) => feedback(store, params.id),
     'POST feedback/:id': async ({ params, body }) => recordFeedback(store, params.id, await body(), () => localSource(runtime, true)),
     'GET cleanup': () => runtime.cleanup.status(),
+    'GET cleanup/manual': () => runtime.cleanup.manualItems(),
+    'POST cleanup/manual/preview': async ({ body }) => {
+      const { tickets } = z.strictObject({ tickets: z.array(z.string().regex(/^[a-z0-9_-]{1,256}$/i)).nonempty() }).parse(await body())
+      return runtime.cleanup.manualPreview(tickets)
+    },
+    'POST cleanup/manual/run': async ({ body }) => {
+      const { token } = z.strictObject({ token: z.string().min(1), confirm: z.literal(true) }).parse(await body())
+      return runtime.cleanup.manualRun(token)
+    },
     'GET cleanup/archives': () => archivedWorkers(ctx, store),
     'GET cleanup/archives/:id': async ({ params, query }) => {
       const record = store.tickets.get(params.id)
