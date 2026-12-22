@@ -4,6 +4,8 @@
  * guessed between several dispatches, and dispatches without a Dispatcher keep replying into the main Session.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { existsSync, renameSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { ticketCard } from '../src/app/cards.ts'
 import { Commands } from '../src/infra/commands.ts'
@@ -129,6 +131,106 @@ it('runs a dispatch end to end in its Dispatcher Session: question, answer on th
 
 const draft = { state: 'open', draft: true, html_url: 'https://github.com/acme/widgets/pull/42', user: { login: 'agent-bot' },
   head: { sha: 'abc', ref: 'chore/dispatch', repo: { full_name: 'acme/widgets' } } }
+
+async function mergedDispatch(a: Dispatcher) {
+  const ticket = await dispatched(a, 'Fix footer')
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(ticket.worker, 'orchestrator_report', { state: 'ready', summary: 'Internal details', pr_number: 42 })
+  await observePull(h.runtime.context(githubKind), { ...draft, number: 42, state: 'closed', merged: true, merged_at: new Date().toISOString() })
+  await h.runtime.idle(); await h.runtime.sendReplies()
+  h.deliveries.mockClear()
+  vi.mocked(Commands.prototype.gh).mockClear()
+  return ticket
+}
+
+it('reads verified historical status and PR in the original Session after cleanup without restarting work', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), b = await dispatcher('dispatcher-b')
+  const t = await mergedDispatch(a)
+  const detail = async () => (await h.api('GET', `tickets/${t.ticketId}`)).body
+  const before = await detail()
+  const directory = resolve(h.runtime.store.tickets.get(t.ticketId)!.execution!.directory)
+  const removed = join(h.directory, 'removed')
+  expect(directory.startsWith(join(h.directory, 'work') + sep) && directory.endsWith(t.ticketId.slice(0, 12))).toBe(true)
+  expect(existsSync(removed)).toBe(false)
+  renameSync(directory, removed)
+  for (const target of [{ ticket_id: t.ticketId }, { thread: t.thread }]) {
+    expect(await b.list(target)).toEqual({ refused: expect.any(String) })
+    const status = await a.list(target)
+    expect(status).toMatchObject({ ticket_id: t.ticketId, state: 'ended', outcome: 'merged', updated_at: expect.any(String), verified_at: expect.any(String),
+      pulls: [{ repository: 'acme/widgets', number: 42, url: draft.html_url, state: 'merged', head_sha: 'abc', verified_at: expect.any(String) }] })
+    expect(JSON.stringify(status)).not.toContain('Internal details')
+  }
+  for (const args of [{}, { ticket_id: t.ticketId, direct: true }]) {
+    const reply = await a.reply({ text: '继续改一下。', ...args })
+    expect(reply).toMatchObject({ refused: expect.stringMatching(/workspace/i), successor_of: t.ticketId })
+  }
+  expect(Commands.prototype.gh).not.toHaveBeenCalled()
+  expect(before.assignments).toHaveLength(1)
+  expect((await detail()).assignments).toEqual(before.assignments)
+  expect(h.deliveries).not.toHaveBeenCalled()
+  expect(existsSync(directory)).toBe(false)
+})
+
+it('refreshes expired evidence by GET only; failures and mismatched identities are unknown, not a current claim', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await mergedDispatch(a)
+  const query = () => a.list({ ticket_id: t.ticketId })
+  const old = ((await query()).pulls as { verified_at: string }[])[0]!.verified_at
+  const now = Date.parse(old) + 60_000
+  vi.useFakeTimers({ toFake: ['Date'], now })
+  try {
+    const gh = vi.mocked(Commands.prototype.gh)
+    gh.mockRejectedValueOnce(new Error('secret')).mockResolvedValueOnce({ ...draft, html_url: 'https://github.com/other/widgets/pull/42' })
+      .mockResolvedValueOnce({ ...draft, head: { ...draft.head, sha: 'def' } })
+    for (let i = 0; i < 2; ++i) {
+      const result = await query()
+      expect(result).toMatchObject({ pulls: [{ state: 'unknown', verified_at: old, last_known: { state: 'merged', head_sha: 'abc' } }] })
+      expect(JSON.stringify(result)).not.toContain('secret')
+    }
+    expect(await query()).toMatchObject({ state: 'ended', outcome: 'merged',
+      pulls: [{ state: 'open', verified_at: new Date(now).toISOString(), head_sha: 'def' }] })
+    expect(gh.mock.calls).toEqual(Array(3).fill([['api', 'repos/acme/widgets/pulls/42']]))
+    expect(h.deliveries).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers() }
+})
+
+it('does not return evidence when GitHub access disappears during a refresh or consult the remote again', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await mergedDispatch(a)
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 120_000 })
+  try {
+    const gh = vi.mocked(Commands.prototype.gh).mockImplementationOnce(async () => {
+      const config = h.runtime.store.settings().sources.github!.config
+      await h.runtime.settings.save('source:github', { enabled: false, config }, h.runtime.store.blockRevision('source:github'), 'panel')
+      return draft
+    })
+    for (let i = 0; i < 2; ++i) {
+      const result = await a.list({ ticket_id: t.ticketId })
+      expect(result.pulls).toEqual([{ state: 'unknown', verified_at: null }])
+    }
+    expect(gh.mock.calls).toEqual([[['api', 'repos/acme/widgets/pulls/42']]])
+  } finally { vi.useRealTimers() }
+})
+
+it('refuses a Dispatcher whose local owner was removed, including status and replies to a running Ticket', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  const pending = await a.dispatch({ title: 'Another request', body: 'Follow up' })
+  await h.runtime.idle()
+  const policy = h.runtime.store.settings().policy
+  await h.runtime.settings.save('policy', { ...policy, sources: { ...policy.sources, [LOCAL]: { allowed: [], admission: {} } } },
+    h.runtime.store.blockRevision('policy'), 'panel')
+  await h.runtime.idle(); h.deliveries.mockClear()
+  await expect(a.list({ ticket_id: t.ticketId })).rejects.toThrow(/owner/)
+  await expect(a.list({})).rejects.toThrow(/owner/)
+  await expect(a.reply({ text: 'Please continue.' })).rejects.toThrow(/owner/)
+  await expect(h.route({ kind: 'attach', trigger_id: pending.trigger_id, ticket_id: t.ticketId })).rejects.toThrow(/authoriz/)
+  expect(h.relays(t.worker)).toEqual([])
+})
 
 it('delivers the agreed draft once to the originating Dispatcher before merge, without granting ready', async () => {
   await installLocal()
@@ -291,13 +393,13 @@ it('lists and continues only dispatches whose stored Trigger names the Session, 
   expect(context.state.get(DISPATCHER_THREADS('dispatcher-a'))).not.toContain('off-thread')
 })
 
-it('names the ticket a reply is for when several follow its thread, and reaches each, whose workers decide', async () => {
+it('allows an explicit legacy broadcast to active tickets in the same Session', async () => {
   await installLocal()
   const a = await dispatcher('dispatcher-a')
   const first = await dispatched(a, 'Fix the footer'), second = await dispatched(a, 'Fix the header')
   h.runtime.context(LOCAL_KIND).tickets.bindThread(second.ticketId, { source: LOCAL, id: first.thread.slice('local:'.length) }, false)
   h.deliveries.mockClear()
-  const reply = await a.reply({ text: 'Desktop too.', ticket_id: first.ticketId })
+  const reply = await a.reply({ text: 'Desktop too.', ticket_id: first.ticketId, direct: false })
   await h.runtime.idle()
   expect(reply.thread).toBe(first.thread)
   const text = `For ticket ${first.ticketId}:\n\nDesktop too.`
@@ -308,6 +410,132 @@ it('names the ticket a reply is for when several follow its thread, and reaches 
   await a.reply({ text: 'Dark mode too.', ticket_id: second.ticketId, thread: second.thread })
   await h.runtime.idle()
   expect(h.relays(second.worker).map(item => item.text)).toEqual(['Dark mode too.'])
+})
+
+it('asks which Ticket on a shared thread and delivers a direct follow-up only to the named Ticket', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const first = await dispatched(a, 'Fix footer'), second = await dispatched(a, 'Fix header')
+  h.runtime.context(LOCAL_KIND).tickets.bindThread(second.ticketId, { source: LOCAL, id: first.thread.slice('local:'.length) }, false)
+  h.deliveries.mockClear()
+  for (const args of [{}, { direct: true }]) {
+    expect(await a.reply({ text: '继续。', thread: first.thread, ...args })).toMatchObject({ refused: expect.stringContaining('ticket_id') })
+  }
+  expect(await a.list({ thread: first.thread })).toMatchObject({ refused: expect.stringContaining('ticket_id') })
+  expect(await a.list({ ticket_id: second.ticketId })).toMatchObject({ ticket_id: second.ticketId, state: 'open' })
+  const reply = await a.reply({ text: 'Desktop too.', ticket_id: first.ticketId })
+  await h.runtime.idle()
+  expect(reply.delivered_to).toEqual([expect.objectContaining({ ticket_id: first.ticketId })])
+  expect(h.relays(first.worker).map(item => item.text)).toEqual(['Desktop too.'])
+  expect(h.relays(second.worker)).toEqual([])
+  expect(h.candidates()).toEqual([])
+  const original = await a.reply({ text: 'Header too.', ticket_id: second.ticketId, direct: true })
+  expect(original.thread).toBe(second.thread)
+  await h.runtime.idle()
+  expect(h.relays(second.worker).map(item => item.text)).toEqual(['Header too.'])
+})
+
+it('does not disclose a foreign subscription or let reassessment attach across Dispatcher Sessions', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), b = await dispatcher('dispatcher-b')
+  const first = await dispatched(a, 'Fix footer'), foreign = await dispatched(b, 'Hidden title')
+  await ask(foreign, 'Hidden question?')
+  h.runtime.context(LOCAL_KIND).tickets.bindThread(foreign.ticketId, { source: LOCAL, id: first.thread.slice('local:'.length) }, false)
+  h.deliveries.mockClear()
+  expect(JSON.stringify(await a.list({}))).not.toContain('Hidden')
+  expect(await a.list({ ticket_id: foreign.ticketId })).toMatchObject({ refused: expect.any(String) })
+  const refusal = await a.reply({ text: 'Continue.', ticket_id: foreign.ticketId })
+  expect(refusal).toMatchObject({ refused: expect.any(String) })
+  expect(JSON.stringify(refusal)).not.toContain('Hidden')
+  expect(await a.reply({ text: 'Desktop too.', ticket_id: first.ticketId })).toMatchObject({ delivered_to: [{ ticket_id: first.ticketId }] })
+  const fresh = await a.dispatch({ title: 'Other', body: 'Another request.' })
+  await h.runtime.idle()
+  await expect(h.route({ kind: 'attach', trigger_id: fresh.trigger_id, ticket_id: foreign.ticketId })).rejects.toThrow(/Dispatcher/)
+  expect(h.relays(foreign.worker)).toEqual([])
+})
+
+it('offers but does not create a successor for a finished baseline; a chosen link starts separate assessment', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), b = await dispatcher('dispatcher-b')
+  const t = await mergedDispatch(a)
+  const request = { title: 'New scope', body: 'Now change the header.', successor_of: t.ticketId }
+  await expect(b.dispatch(request)).rejects.toThrow(/Session/)
+  for (const args of [{}, { direct: true, ticket_id: t.ticketId }]) {
+    expect(await a.reply({ text: '继续开发。', ...args })).toMatchObject({ refused: expect.stringMatching(/baseline/), successor_of: t.ticketId })
+  }
+  expect(h.deliveries).not.toHaveBeenCalled()
+  const next = await a.dispatch(request)
+  expect(next.thread).not.toBe(t.thread)
+  await h.runtime.idle()
+  expect(h.candidates()).toEqual([next.trigger_id])
+  expect(h.relays(h.runtime.masterId)).toContainEqual(expect.objectContaining({ trigger_id: next.trigger_id, text: expect.stringContaining(t.ticketId) }))
+  await expect(h.route({ kind: 'attach', ticket_id: t.ticketId, trigger_id: next.trigger_id })).rejects.toThrow(/successor/)
+  const created = await h.route({ kind: 'accept', trigger_id: next.trigger_id, title: request.title, session_title: request.title,
+    branch: 'chore/successor', worktree_name: 'successor', acknowledgement: 'New scope accepted.' })
+  await h.runtime.idle()
+  const id = (created.ticket as { ticket_id: string }).ticket_id
+  expect(id).not.toBe(t.ticketId)
+  expect(await a.list({ ticket_id: id })).toMatchObject({ successor_of: t.ticketId, state: 'open', pulls: [] })
+  expect(h.relays(t.worker)).toEqual([])
+  expect((await h.api('GET', `tickets/${t.ticketId}`)).body.assignments).toHaveLength(1)
+})
+
+it('checks the reported PR head and live Mandate before continuing a handoff, even if polling observed a later head', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  const gh = vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'handoff', summary: 'Draft', pr_number: 42,
+    handoff: { trigger_id: t.triggerId, verified: 'Unit tests', unverified: 'UI' } })
+  const changed = { ...draft, number: 42, head: { ...draft.head, sha: 'def' } }
+  await observePull(h.runtime.context(githubKind), changed)
+  await h.runtime.idle(); h.deliveries.mockClear(); gh.mockClear()
+  const follow = { direct: true, ticket_id: t.ticketId, text: '请继续验证。' }
+  gh.mockResolvedValueOnce(changed)
+  expect(await a.reply(follow)).toMatchObject({ refused: expect.stringMatching(/baseline/), successor_of: t.ticketId })
+  await observePull(h.runtime.context(githubKind), { ...draft, number: 42 })
+  gh.mockImplementationOnce(async () => { await h.runtime.settings.pause(true, 'panel'); return draft })
+  expect(await a.reply(follow)).toMatchObject({ refused: expect.stringMatching(/paused/) })
+  await h.runtime.settings.pause(false, 'panel'); await h.runtime.idle()
+  expect(h.relays(t.worker)).toEqual([])
+  expect(await a.reply(follow)).toMatchObject({ delivered_to: [{ ticket_id: t.ticketId }] })
+  await h.runtime.idle()
+  expect(h.relays(t.worker).map(item => item.text)).toEqual([follow.text])
+  expect(gh.mock.calls).toEqual(Array(3).fill([['api', 'repos/acme/widgets/pulls/42']]))
+})
+
+it('does not return a dispatch list to a caller whose rights were revoked during baseline verification', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Hidden after revocation')
+  const gh = vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Ready', pr_number: 42 })
+  gh.mockImplementationOnce(async () => {
+    const policy = h.runtime.store.settings().policy
+    await h.runtime.settings.save('policy', { ...policy, sources: { ...policy.sources, [LOCAL]: { allowed: [], admission: {} } } },
+      h.runtime.store.blockRevision('policy'), 'panel')
+    return draft
+  })
+  await expect(a.reply({ text: 'Please continue.', ticket_id: t.ticketId, direct: true })).rejects.toThrow(/owner/)
+})
+
+it('does not wake an ended subscriber when it closes during a legacy follow-up read', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const first = await dispatched(a, 'Fix footer'), second = await dispatched(a, 'Fix header')
+  h.runtime.context(LOCAL_KIND).tickets.bindThread(second.ticketId, { source: LOCAL, id: first.thread.slice('local:'.length) }, false)
+  const gh = vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(first.worker, 'orchestrator_report', { state: 'ready', summary: 'Ready', pr_number: 42 })
+  await h.runtime.idle(); h.deliveries.mockClear()
+  gh.mockImplementationOnce(async () => {
+    await h.runTool(second.worker, 'orchestrator_report', { state: 'dropped', summary: 'No more work' })
+    return draft
+  })
+  const reply = await a.reply({ text: 'Continue checking.', ticket_id: first.ticketId, direct: false })
+  await h.runtime.idle()
+  expect(reply.delivered_to).toEqual([expect.objectContaining({ ticket_id: first.ticketId })])
+  expect(h.relays(second.worker)).toEqual([])
+  expect((await h.api('GET', `tickets/${second.ticketId}`)).body.assignments).toHaveLength(1)
 })
 
 it('says so when a reply reaches no ticket, as after a person stopped it, and the main Session assesses it as a new request', async () => {
@@ -371,10 +599,63 @@ it('refuses its tools outside a Dispatcher Session and while the local Source is
   await installLocal()
   const run = (agent: unknown) => a.tools.get('superagent_dispatch')!.execute({ title: 'Fix', body: 'Please.' }, { agent, signal: new AbortController().signal })
   await expect(run(h.agents.get(h.runtime.masterId))).rejects.toThrow('Only a Super Agent Dispatcher Session dispatches')
+  await expect(run({ id: 'other', session: { header: { agentPreset: 'ordinary' } } })).rejects.toThrow('Only a Super Agent Dispatcher Session dispatches')
+  const switched = { ...a.agent, ctx: { get: () => ({ presetForSession: () => 'ordinary' }) } }
+  await expect(run(switched)).rejects.toThrow('Only a Super Agent Dispatcher Session dispatches')
   await expect(run({ id: 'worker-t1', session: { header: {} } })).rejects.toThrow('Only a Super Agent Dispatcher Session dispatches')
   await expect(run({ id: 'child-1', session: { header: { parentSession: 'dispatcher-a' } } })).rejects.toThrow('Only a Super Agent Dispatcher Session dispatches')
   await expect(run(undefined)).rejects.toThrow('runs only in a Session')
   await h.runtime.settings.save('source:local', { enabled: false, config: {} }, h.runtime.store.blockRevision('source:local'), 'panel')
   await expect(a.dispatch({ title: 'Fix', body: 'Please.' })).rejects.toThrow('The local Source is off')
   expect(h.runtime.store.read.triggers({ source: LOCAL }, 0, 10).items).toEqual([])
+})
+
+it('cannot bypass baseline verification with an attach to a Dispatcher Ticket with a PR', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Ready', pr_number: 42 })
+  await observePull(h.runtime.context(githubKind), { ...draft, number: 42, head: { ...draft.head, sha: 'changed' } })
+  const fresh = await a.dispatch({ title: 'Continue', body: 'More changes.' })
+  await h.runtime.idle(); h.deliveries.mockClear()
+  await expect(h.route({ kind: 'attach', trigger_id: fresh.trigger_id, ticket_id: t.ticketId })).rejects.toThrow(/baseline/)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'progress', summary: 'Working' })
+  expect(await a.reply({ text: 'Continue.', thread: t.thread })).toMatchObject({ refused: expect.stringMatching(/baseline/) })
+  expect(h.relays(t.worker)).toEqual([])
+})
+
+it('rechecks all PRs after a sibling refresh loses GitHub access', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  const gh = vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'progress', summary: 'PR', pr_number: 42 })
+  h.runtime.engine.bindThread(t.ticketId, { source: 'github', id: '43' }, true)
+  h.runtime.context(githubKind).threads.patch('github:43', { repository: 'acme/widgets', isPr: true })
+  gh.mockClear().mockImplementationOnce(async () => {
+    const config = h.runtime.store.settings().sources.github!.config
+    await h.runtime.settings.save('source:github', { enabled: false, config }, h.runtime.store.blockRevision('source:github'), 'panel')
+    return { ...draft, number: 43, html_url: 'https://github.com/acme/widgets/pull/43' }
+  })
+  const result = await a.list({ ticket_id: t.ticketId })
+  expect(gh.mock.calls).toEqual([[['api', 'repos/acme/widgets/pulls/43']]])
+  expect(result.pulls).toEqual(Array(2).fill({ state: 'unknown', verified_at: null }))
+})
+
+it('refuses an attach to a configured development repository disabled before its first PR', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const request = await a.dispatch({ title: 'Build', body: 'Build the app.' })
+  await h.runtime.idle()
+  const accepted = await h.route({ kind: 'accept', trigger_id: request.trigger_id, title: 'Build', session_title: 'Build',
+    worktree_name: 'build', branch: 'chore/build', repository: 'acme/widgets', acknowledgement: 'Building.' })
+  await h.runtime.idle()
+  const ticket_id = (accepted.ticket as { ticket_id: string }).ticket_id
+  const fresh = await a.dispatch({ title: 'Update', body: 'Continue.' })
+  await h.runtime.idle()
+  const config = h.runtime.store.settings().sources.github!.config
+  await h.runtime.settings.save('source:github', { enabled: false, config }, h.runtime.store.blockRevision('source:github'), 'panel')
+  await expect(h.route({ kind: 'attach', trigger_id: fresh.trigger_id, ticket_id })).rejects.toThrow(/baseline/)
+  expect(await a.reply({ ticket_id, text: 'Continue.' })).toMatchObject({ refused: expect.stringMatching(/baseline/) })
 })

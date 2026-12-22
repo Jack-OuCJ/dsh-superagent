@@ -57,6 +57,8 @@ export interface SourceContext {
   }
   tickets: {
     get(id: string): Ticket | undefined
+    /** Re-evaluate an existing Mandate and pause state immediately before delivering a continuation. */
+    mayContinue?(ticket: Ticket): boolean
     /** Open tickets, newest first. */
     open(): Ticket[]
     /** The id of the ticket, ended ones included, that records `branch` as its own branch. */

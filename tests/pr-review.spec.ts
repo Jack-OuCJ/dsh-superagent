@@ -231,7 +231,8 @@ it.each([{ state: 'CLOSED' }, { isDraft: true }, { mergeStateStatus: 'BLOCKED' }
 it.each([
   { shared: false, text: '确认合并 #42' }, { shared: true, text: '确认合并 #42' },
   { shared: true, text: '确认合并 #42 并部署到测试环境' },
-])('confirms a Dispatcher report only with a real user reply: %j', async ({ shared, text }) => {
+  { shared: true, direct: true, text: '确认合并 #42 并部署到测试环境' },
+])('confirms a Dispatcher report only with a real user reply: %j', async ({ shared, text, direct }) => {
   install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
   await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
   await h.controller.create({ sessionId: 'dispatcher' })
@@ -246,7 +247,7 @@ it.each([
     const other = await h.acceptedTicket(feishu('10', '另一个工单'))
     h.runtime.engine.bindThread(other.ticket.id, { source: LOCAL, id: request.thread.slice('local:'.length) }, false)
   }
-  const args = { ticket_id: audit.id, text }
+  const args = { ticket_id: audit.id, text, direct }
   const invented = await answer.run('dispatcher', args)
   if (!('trigger_id' in invented)) throw new Error(invented.refused)
   await expect(h.runTool(audit.session, merge, { trigger_id: invented.trigger_id })).rejects.toThrow(/confirmation/)
@@ -272,6 +273,10 @@ it.each([
   await h.runtime.sendReplies()
   expect(dispatcher()).toEqual([expect.stringContaining('评分 96'),
     ...text.includes('部署') ? [expect.stringContaining('未配置部署入口')] : [], expect.stringContaining('已合并')])
+  if (direct) {
+    expect(await answer.run('dispatcher', { ...args, text: '继续之前的开发。' })).toMatchObject({ refused: expect.any(String) })
+    expect((await h.api('GET', `tickets/${audit.id}`)).body.assignments).toHaveLength(1)
+  }
 })
 
 it('tracks the review before its first report, including a merge during review', async () => {
