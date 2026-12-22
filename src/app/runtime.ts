@@ -45,6 +45,9 @@ import { parseReviewIntent, parseReviewRevocation } from '../sources/review-inte
 import { githubChannelRepository, githubThreadTarget } from '../sources/github-channel.ts'
 import { githubContextRepository } from '../sources/github-read.ts'
 import { githubRepositoryScope, recordedRepository } from '../sources/github-trigger.ts'
+import { alertRecoveryBudget, startHeartbeat } from '../watchdog/heartbeat.ts'
+import { recoveryState } from '../watchdog/recovery.ts'
+import { reconcilePendingPull } from '../watchdog/pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
@@ -207,6 +210,20 @@ export class Runtime extends Service implements SourceHost {
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         get workerEnvironment() { return setup.workerEnvironment },
+        permitted: ticket => policy().revalidate(ticket.mandate),
+        alert: (ticket, question) => {
+          // An unavailable main model must not strand the question. The normal attention ID
+          // also deduplicates the Orchestrator's later reply; never post to a repository here.
+          const channel = store.triggers.get(ticket.origin.triggerId)?.channel ?? ticket.channels[0]
+          if (channel?.source === 'local' || channel?.source === 'feishu') {
+            engine.reply({ purpose: 'attention', ticketId: ticket.id, question, text: question })
+          } else {
+            const action = recoveryState(store, ticket)?.action
+            const evidence = ticket.pendingPull ? { action, sha: ticket.pendingPull.sha } : { action }
+            store.afterCommit(() => alertRecoveryBudget(machine.stateDir, ticket.id, evidence))
+          }
+        },
+        reconcile: (ticket, signal) => reconcilePendingPull(this.toolHost, ticket, signal),
         recovery: (ticket, fields) => observed(ticket, 'worker.recovery', { ...fields }),
         release: ticket => this.releases.run(ticket),
         target: ticket => {
@@ -281,7 +298,15 @@ export class Runtime extends Service implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
+      const evaluateDue = () => {
+        if (this.resumePending && !this.paused()) {
+          executor.resume()
+          this.resumePending = false
+        }
+        engine.evaluateDue()
+        evals.set(evalsHealth(store))
+        executor.supervise(this.paused())
+      }
       const passes = this.passes = new Passes({ engine: { receive: trigger => {
         if (trigger.source === 'github' && setup.configured()) {
           const first = trigger.threads[0], thread = first && store.threads.get(threadKey(first))
@@ -305,7 +330,7 @@ export class Runtime extends Service implements SourceHost {
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         record: (id, fields) => observed(store.tickets.get(id), 'release.state', fields),
         problem: () => ctx.logger.warn('dsh-superagent: deployment evidence unavailable; reconciliation pending') }, machine.stateDir)
-      this.toolHost = { release: this.releases,
+      this.toolHost = { release: this.releases, permitted: ticket => policy().revalidate(ticket.mandate),
         verifyDelivery: (execution, signal, repository, artifact) => verifyDeliveryRepository(ctx, execution, signal, () => setup.workerEnvironment, repository, artifact),
         reported: (ticket, changed) => {
           if (changed) store.afterCommit(() => sessions.requirementsChanged(ticket))
@@ -359,6 +384,7 @@ export class Runtime extends Service implements SourceHost {
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
+  private resumePending = false
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
@@ -382,7 +408,9 @@ export class Runtime extends Service implements SourceHost {
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
-    this.executor.resume()
+    this.lifetime.addEventListener('abort', startHeartbeat(this.machine.stateDir), { once: true })
+    this.resumePending = this.paused()
+    if (!this.resumePending) this.executor.resume()
     this.passes.start()
     this.releases.start()
     this.effects.start()

@@ -82,7 +82,14 @@ it('keeps a renamed repository’s cursor and CI revisions while querying its cu
   const keys = KV.githubRepository(extra), newKeys = KV.githubRepository(renamed)
   const before = '2026-09-09T00:00:00.000Z', sha = '123abc789', branch = 'main'
   const prUrl = `https://github.com/${renamed}/pull/7`
-  ctx.tickets.open = () => [{ follows: [{ thread: `github:${oldNamespace}:7`, own: false }] } as Ticket]
+  // The PR read and the subsequent CI read share the same subscribed thread, even after a rename.
+  const thread = { key: `github:${oldNamespace}:7`, ref: { source: 'github', id: `${oldNamespace}:7` }, createdAt: before,
+    meta: { repository: extra }, subscriptions: ['ticket'], pending: [], correlated: [] }
+  const ticket = { id: 'ticket', assignments: [{ id: 'assignment', state: 'running' }], follows: [{ thread: thread.key, own: false }] } as Ticket
+  ctx.tickets.open = () => [ticket]
+  ctx.tickets.get = id => id === ticket.id ? ticket : undefined
+  ctx.threads.get = key => key === thread.key ? thread : undefined
+  ctx.threads.patch = (key, patch) => { if (key === thread.key) Object.assign(thread.meta, patch) }
   ctx.state.set(keys.since, before)
   ctx.state.set(keys.branchCi, { branch, failures: [], revision: 5 })
   ctx.state.set(keys.ci(7), { fingerprint: 'old', revision: 2 })
@@ -111,7 +118,7 @@ it('keeps a renamed repository’s cursor and CI revisions while querying its cu
         url: `https://github.com/${renamed}/commit/${sha}`, meta: expect.objectContaining({ repository: renamed, revision: 6 }),
         text: expect.stringContaining(`github/repos/${renamed.toLowerCase()}/commits/${sha}/checks`) }),
       expect.objectContaining({ threads: [{ source: 'github', id: `${oldNamespace}:7` }], url: prUrl,
-        meta: expect.objectContaining({ repository: renamed, revision: 3 }),
+        assignmentIds: ['assignment'], meta: expect.objectContaining({ repository: renamed, revision: 3, sha }),
         text: expect.stringContaining(`github/repos/${renamed.toLowerCase()}/pulls/7/checks`) }),
     ])
     expect(state.get(keys.branchCi)).toMatchObject({ revision: 6 })

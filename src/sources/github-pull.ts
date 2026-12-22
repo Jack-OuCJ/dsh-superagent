@@ -1,7 +1,7 @@
 /** Pull request binding, lifecycle observation, and terminal IM notification helpers. */
 import type { PullFact } from '../core/acceptance.ts'
 import { z } from 'zod'
-import { UserError, key, liveTicket, threadKey, type Follow, type OutboundMessage, type Thread, type ThreadFact, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, key, liveTicket, threadKey, type Follow, type OutboundMessage, type PendingPull, type Thread, type ThreadFact, type Ticket, type Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
 import { githubNumber, githubThreadTarget, githubUrlMatches } from './github-channel.ts'
@@ -117,6 +117,23 @@ export function agentPull(pr: { user: { login: string }; head?: { repo?: { full_
   const head = pr.head?.repo?.full_name
   return !!scope && !!head && sameName(pr.user.login, deployment.github.login) && sameScope(githubRepositoryScope(deployment, head), scope)
 }
+/** A source PR, a fork, or even another commit on the ticket branch cannot acknowledge this create. */
+export function matchesPendingPull(ctx: SourceContext, pending: PendingPull, pr: Pull): boolean {
+  const scope = scopeOf(ctx)
+  return pending.repository === scope.repository && pr.state === 'open' && !pr.merged && !pr.merged_at && !pr.closed_at
+    && pr.head.ref === pending.branch && pr.head.sha === pending.sha && sameName(pr.user.login, pending.account)
+    && agentPull(pr, ctx.deployment, scope) && pullInScope(ctx, pr, scope)
+}
+
+/** Query just this head. Unlike normal polling, a malformed page must not turn ambiguity into a unique match. */
+export async function findPendingPull(ctx: SourceContext, pending: PendingPull, signal: AbortSignal): Promise<Pull | undefined> {
+  const head = encodeURIComponent(`${pending.repository.split('/')[0]}:${pending.branch}`)
+  const schema = PullSchema.extend({ number: z.int().positive() })
+  const pages = await ctx.commands.withSignal(signal).api(z.array(z.array(schema)),
+    `pulls?state=open&head=${head}&per_page=100`, '--paginate', '--slurp')
+  const matches = pages.flat().filter(pr => matchesPendingPull(ctx, pending, pr))
+  return matches.length === 1 ? matches[0] : undefined
+}
 /**
  * True when a branch belongs to the ticket: it is the branch recorded for the ticket, such as `fix/workdir-injection`, or its last
  * path segment is the ticket's full name (short name and id prefix), as branches of tickets created before branches were
@@ -176,9 +193,9 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, regist
   if (pr.state === 'open' && (!follow || follow.closed || (opened && !follow.own))) {
     ctx.atomic(() => {
       ctx.tickets.bindThread(ticketId, ref, opened)
-      ctx.threads.patch(thread, { repository: scope.repository, number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login })
+      ctx.threads.patch(thread, { repository: scope.repository, number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login, headSha: pr.head.sha })
     })
-  }
+  } else if (follow) ctx.threads.patch(thread, { headSha: pr.state === 'open' ? pr.head.sha : undefined })
   return undefined
 }
 export function pullFact(ctx: SourceContext, pr: Pull): PullFact {
@@ -198,7 +215,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   const scope = scopeOf(ctx)
   if (!pullInScope(ctx, pr, scope)) return ended
   const ref = githubThread(pr.number, scope), thread = threadKey(ref)
-  ctx.threads.patch(thread, { repository: scope.repository })
+  ctx.threads.patch(thread, { repository: scope.repository, headSha: ended ? undefined : pr.head.sha })
   ctx.tickets.observeDelivery?.(pullFact(ctx, pr))
   if (ended) closePull(ctx, pr, scope)
   else {
@@ -208,7 +225,8 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
     // A PR the ticket followed until it closed, and that is open again, is followed again.
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)
     const other = ticket?.follows?.some(item => !item.closed && item.thread !== thread && githubThreadAddress(item.thread))
-    if (ticket && (reopened || !other)) claimPull(ctx, ticket.id, pr)
+    // One polled PR cannot prove a unique match for a pending creation; leave it to the scoped lookup or numbered report.
+    if (ticket && !ticket.pendingPull && (reopened || !other)) claimPull(ctx, ticket.id, pr)
   }
   ctx.threads.describe(thread, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
   return ended

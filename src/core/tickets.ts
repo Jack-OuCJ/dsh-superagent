@@ -2,7 +2,7 @@
 import type { Acceptance } from './acceptance.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, targetsAssignment, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -13,8 +13,10 @@ import { canRetry } from './stage.ts'
 export type ReviewUpdate = { receipt: string } & ({ sha: string } | { invalidated: true } | { consumed: string } | { merged: string })
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
-/** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
-export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
+/** A context-only copy, like a bot trigger or note, is not a person's follow-up on this Ticket. */
+export const humanFollowup = (input?: TicketInput): boolean => input?.kind === 'trigger' && !!input.human && !input.context
+/** A question can accompany progress; an older open attention alone does not hold a retried Assignment. */
+export const holdsInputs = (ticket: Ticket): boolean => !!latestAssignment(ticket)?.questionHandoff || waitsForPerson(ticket)
 /**
  * Whether a ticket's worker read a Trigger Input before `until`, its latest report or turn end: its Session took the message
  * into a step before then. One delivered before reads were recorded counts as read once it reached the worker by then.
@@ -130,6 +132,7 @@ export class Tickets extends EnginePart {
       throw new UserError('notAdmissible', { reason: 'Deployment operations cannot be reassigned as ordinary work' })
     }
     if (current.ended?.by === 'human') throw new UserError('ticketStopped')
+    if (!targetsAssignment(current, trigger)) throw new UserError('notAdmissible', { reason: 'Observation for another Assignment' })
     if (!liveTicket(current) && !this.policy().revalidate(current.mandate)) throw new UserError('mandateRevoked')
     return trigger
   }
@@ -169,7 +172,7 @@ export class Tickets extends EnginePart {
    */
   requestStatus(ticketId: string): boolean {
     const ticket = this.require(ticketId)
-    if (!liveTicket(ticket) || runningAssignment(ticket)?.report?.state !== 'waiting') return false
+    if (!liveTicket(ticket) || runningAssignment(ticket)?.report?.state !== 'waiting' || holdsInputs(ticket)) return false
     this.addInput(ticket, { id: `status:${ticketId}:${ticket.updatedAt}`, kind: 'text', text: STATUS_REQUEST, at: this.now() })
     return true
   }
@@ -262,10 +265,10 @@ export class Tickets extends EnginePart {
   addInput(ticket: Ticket, input: TicketInput): void {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
     ticket.inputs.push(input); ticket.updatedAt = this.now()
-    if (input.kind === 'trigger' && input.human && !input.context && !waitsForPerson(ticket)) this.clearRetryRequest(ticket)
-    // Hold back automated inputs while the worker is waiting on a person.
-    const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket)
-    if (!held) ticket.undelivered.push(input.id)
+    if (humanFollowup(input) && !waitsForPerson(ticket)) this.clearRetryRequest(ticket)
+    // Keep Policy changes for the next human wake, but do not requeue CI or other superseded work.
+    const held = liveTicket(ticket) && !humanFollowup(input) && holdsInputs(ticket)
+    if (!held || input.kind === 'policy-changed') ticket.undelivered.push(input.id)
     this.repo.tickets.save(ticket)
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
@@ -471,6 +474,21 @@ export class Tickets extends EnginePart {
     const updated: Ticket = { ...ticket, execution: repository ? { ...execution, repository } : execution, updatedAt: this.now() }
     this.repo.tickets.save(updated)
     return updated
+  }
+  /** A create remains uncertain until its verified PR has been bound by the owning Source. */
+  recordPullCreation(ticketId: string, pending: NonNullable<Ticket['pendingPull']>, receipt?: { number: number; thread: string }): void {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (receipt) {
+      if (ticket.pendingPull?.assignment !== pending.assignment || ticket.pendingPull.sha !== pending.sha
+        || !ticket.follows?.some(f => f.thread === receipt.thread && f.own && !f.closed)) throw new UserError('notReady')
+      delete ticket.pendingPull
+      ticket.pullReceipts = [...ticket.pullReceipts ?? [], { ...pending, thread: receipt.thread, number: receipt.number, verifiedAt: this.now() }]
+    } else {
+      if (ticket.pendingPull || runningAssignment(ticket)?.id !== pending.assignment) throw new UserError('notReady')
+      ticket.pendingPull = pending
+    }
+    this.repo.tickets.save(ticket)
   }
   /** Keep the review fence and the version that invalidated it in the same transaction. */
   recordAcceptance(ticketId: string, next: Acceptance) {

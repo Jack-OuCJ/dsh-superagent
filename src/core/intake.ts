@@ -1,6 +1,6 @@
 /** Trigger ingestion, thread correlation, subscription fan-out, and evaluation queuing. */
 import { key } from './ids.ts'
-import { isoTime, liveTicket, reviewInputEligible, threadKey } from './model.ts'
+import { isoTime, liveTicket, reviewInputEligible, targetsAssignment, threadKey } from './model.ts'
 import type { Ticket, Trigger } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
@@ -43,7 +43,7 @@ export class Intake extends EnginePart {
         // threads when it resumes), and a human-stopped ticket receives nothing because its Mandate was withdrawn.
         const followed = !!thread.context?.includes(ticketId)
         const resumes = trigger.human && ticket.ended?.by !== 'human' && !followed
-        if (!liveTicket(ticket) && !resumes) continue
+        if ((!liveTicket(ticket) && !resumes) || !targetsAssignment(ticket, trigger)) continue
         if (ticket.review) {
           if (!reviewInputEligible(ticket, trigger, followed)) continue
           // Leave ambiguous follow-ups with development; handback and explicit attach remain available.
