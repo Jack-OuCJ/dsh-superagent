@@ -3,13 +3,15 @@ name: dsh-superagent-github
 description: Read GitHub issues, pull requests, reviews and CI using gh.
 ---
 
-Use `DSH_SUPERAGENT_GITHUB_REPOSITORY` for GitHub operations. If it is empty, do not substitute another repository. Pass its value as `--repo` when using `gh pr` or `gh issue`.
+For an explicit cross-repository request outside GitHub, use one development Ticket. Verify the configured owner/name, authorization, registered worktree, ticket branch and origin URLs separately for each repository. Registration alone grants no access. Use that exact owner/name for --repo and API paths, including review replies. Bind each PR with progress, pr_number and acceptance.item (stable id, repository, criterion and endpoint); omit the top-level repository. Declare replacements with a new id and replaces. Use qualified reads for bound PRs, including checks. Submit joint verification with all current version stamps when agreed. For the final ready report omit pr_number unless also registering its item.
 
-A Ticket that did not start on GitHub may belong to another configured repository than `DSH_SUPERAGENT_GITHUB_REPOSITORY` names. Once you know which repository the work goes to, call `orchestrator_report` with that `repository` (`owner/name`), before or with `pr_number`; the variable then names it. A Ticket that already follows a PR keeps its repository.
+For single-repository work use `DSH_SUPERAGENT_GITHUB_REPOSITORY` for GitHub operations. If it is empty, do not substitute another repository. Pass its value as `--repo` when using `gh pr` or `gh issue`.
 
-Push to `origin` only after checking that its push URL points to the execution repository.
+A single-repository Ticket that did not start on GitHub may belong to another configured repository than `DSH_SUPERAGENT_GITHUB_REPOSITORY` names. Once you know which repository the work goes to, call `orchestrator_report` with that `repository` (`owner/name`), before or with `pr_number`; the variable then names it. A Ticket that already follows a PR keeps its repository.
 
-Use `orchestrator_read` for GitHub context. Unqualified paths use the Ticket's execution repository. An explicit path such as `github/repos/acme/gadgets/issues/42` must name the same repository.
+Push to `origin` only after checking that its push URL points to the intended repository.
+
+Use `orchestrator_read` for GitHub context. Unqualified paths use the Ticket's execution repository. An explicit path such as `github/repos/acme/gadgets/issues/42` must name the same repository or a specific bound delivery PR.
 
 In the main Session, unqualified paths use the primary repository. Qualified paths can read any configured repository that passed setup.
 
@@ -31,8 +33,8 @@ Before substantial work on a new human request or review comment, call `orchestr
 
 Answer and resolve review threads as the Communication section says. To resolve a thread, use GitHub GraphQL `resolveReviewThread`. 
 
-For a review comment URL ending in `#discussion_r<ID>`, read `github/pulls/<PR>/thread/<ID>`. The first comment ID is the root ID. When the outcome requires a reply, post with `gh api repos/<OWNER>/<REPO>/pulls/<PR>/comments/<ROOT>/replies --method POST -f body=<text>`, where `<OWNER>/<REPO>` is the value of `DSH_SUPERAGENT_GITHUB_REPOSITORY`. Do not use `gh pr comment` or the issue-comment endpoint for review-thread explanations.
+For a review comment URL ending in `#discussion_r<ID>`, read `github/pulls/<PR>/thread/<ID>`. The first comment ID is the root ID. When the outcome requires a reply, post with `gh api repos/<OWNER>/<REPO>/pulls/<PR>/comments/<ROOT>/replies --method POST -f body=<text>`, where `<OWNER>/<REPO>` owns this PR. Do not use `gh pr comment` or the issue-comment endpoint for review-thread explanations.
 
 Record the bot run identifier, review-round count and dispositions in `orchestrator_report`. Keep the final implementation, verification and material limitations in the PR description.
 
-The host delivers subscribed PR comments, reviews and CI directly to the bound worker. After creating or adopting a Ticket PR, call `orchestrator_report` with `state: progress` and its `pr_number` in the execution repository. Do not wait for CI or handoff. Read each original Trigger and acknowledge new human requests before substantial work. Worker reports still go to the orchestrator for delivery in the source conversation.
+The host delivers subscribed PR comments, reviews and CI directly to the bound worker. After creating or adopting a Ticket PR, call `orchestrator_report` with `state: progress` and its `pr_number` as described above. Do not wait for CI or handoff. Read each original Trigger and acknowledge new human requests before substantial work. Worker reports still go to the orchestrator for delivery in the source conversation.

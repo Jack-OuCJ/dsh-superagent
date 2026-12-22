@@ -131,6 +131,7 @@ export interface Repositories {
     get(id: string): Ticket | undefined
     save(ticket: Ticket): void
     list(): Ticket[]
+    reviews?(number: number): Ticket[]
     open(): Ticket[]
     /** Tickets with undelivered Inputs or a pending or running Assignment, which is always the latest. */
     active(): Ticket[]

@@ -6,7 +6,7 @@ import { readdirSync, statSync } from 'node:fs'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { STATUS_CODES } from 'node:http'
 import { basename, dirname, join } from 'node:path'
-import { executionBranch, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { executionBranch, key, latestAssignment, latestReport, liveTicket, reviewInputEligible, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -162,6 +162,10 @@ export function ticketBranchName(base: string, taken: ReadonlySet<string>): stri
   for (let n = 2; taken.has(branch); n++) branch = `${base}-${n}`
   return branch
 }
+/** Reconstruct the review brief even for older tickets whose stored assignment includes a routing note. */
+export const workerAssignment = (ticket: Ticket, assignment = ticket.execution?.assignment ?? '') => ticket.review
+  ? `Independent pr-review: ${ticket.review.repository}#${ticket.review.number}.` : assignment
+
 /**
  * Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, branch, and assignment text.
  * Reserve earlier branches (including ended tickets) and legacy names in the proposed namespace:
@@ -184,7 +188,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   // The origin trigger is delivered alongside the assignment, so `assignment` omits the trigger text.
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
-    : ticket.review ? `Independent pr-review: ${ticket.review.repository}#${ticket.review.number}.${note}` : note.trim()
+    : workerAssignment(ticket, note.trim())
   const root = executionRoot(settings, stateDir)
   const directory = join(root, ticketDateSegment(ticket.createdAt), name)
   return { name, directory, root, assignment, branch,
@@ -494,16 +498,22 @@ export class DshExecutor implements Executor {
       if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
     }
     live()
-    const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
+    // Also quarantine context queued before independent review input filtering was introduced.
+    const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note, input.context) : undefined
+    if (ticket.review && (input.kind === 'note' || (input.kind === 'trigger' && !trigger))) return
     const message = inputMessage(input, trigger)
     if (message === undefined) return
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
     await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
-  private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
+  private async triggerCard(ticket: Ticket, triggerId: string, note?: string, context = false): Promise<object | undefined> {
     const trigger = this.host.store.triggers.get(triggerId)
     if (!trigger) return undefined
+    if (ticket.review) {
+      if (!reviewInputEligible(ticket, trigger, context)) return undefined
+      return triggerMessage(trigger, await this.host.sourceLink(trigger))
+    }
     const parent = this.host.repliedTo(trigger)
     const seen = parent && (parent.id === ticket.origin.triggerId || ticket.inputs.some(item => item.kind === 'trigger' && item.triggerId === parent.id))
     return triggerMessage(trigger, await this.host.sourceLink(trigger), note, seen ? undefined : parent)
@@ -666,7 +676,7 @@ export class DshExecutor implements Executor {
     const told = later && await this.host.sessions.holds(sessionId, first)
     if (!current()) return
     const retried = ticket.assignments.at(-2)?.endedReason === 'retried' ? { note: RETRIED } : {}
-    const assignmentText = ticket.execution?.assignment ?? ''
+    const assignmentText = workerAssignment(ticket)
     const { text: brief, chars, read } = capped(assignmentText, ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
     const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
     if (!current()) return
