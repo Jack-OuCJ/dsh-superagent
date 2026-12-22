@@ -1,6 +1,6 @@
 /** Normalizes GitHub issues, pull requests, comments, reviews, and CI transitions into domain Triggers. */
 import { z } from 'zod'
-import { key, threadKey, type ChannelRef, type ThreadRef, type Trigger } from '../core/index.ts'
+import { key, targetsAssignment, threadKey, type ChannelRef, type Thread, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
 import { escapeRegExp, sameName } from '../infra/text.ts'
 
 export const SOURCE = 'github'
@@ -163,10 +163,26 @@ export function branchCiTrigger(branch: string, sha: string, revision: number, s
     threads: [{ source: SOURCE, id: qualified(`ci:${branch}`, scope) }], actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(),
     text: summary, url, meta: { ci: true, branch, sha, revision, ...scope ? { repository: scope.repository } : {} } }
 }
-export function ciTrigger(pr: { number: number; html_url: string; user: { login: string } }, revision: number, summary: string, scope?: GithubScope): Trigger {
+export function ciTrigger(pr: { number: number; html_url: string; user: { login: string }; head?: { sha: string } },
+  revision: number, summary: string, scope?: GithubScope): Trigger {
   const thread = githubThread(pr.number, scope)
   return { id: key('github-ci', thread.id, String(revision)), source: SOURCE, threads: [thread],
     actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(),
     text: summary, channel: githubChannel(pr.number, undefined, scope), url: pr.html_url,
-    meta: { number: pr.number, isPr: true, prAuthor: pr.user.login, ci: true, revision, ...scope ? { repository: scope.repository } : {} } }
+    meta: { number: pr.number, isPr: true, prAuthor: pr.user.login, ci: true, revision,
+      ...pr.head ? { sha: pr.head.sha } : {}, ...scope ? { repository: scope.repository } : {} } }
+}
+
+/** Re-read the Source's latest head just before delivery, even for single-repository tickets without a plan. */
+export function currentPullCi(ticket: Ticket, trigger: Trigger | undefined, threads?: { get(key: string): Thread | undefined }): boolean {
+  if (trigger?.source !== SOURCE || trigger.meta.ci !== true || trigger.meta.branch !== undefined) return true
+  const thread = threadKey(trigger.threads[0]!)
+  const latest = threads?.get(thread)
+  const item = ticket.acceptance?.items.find(entry => entry.pull?.thread === thread)
+  const { sha, repository } = trigger.meta
+  // A legacy CI without a commit or an Assignment remains history, not a reason to wake today's Worker.
+  return !!trigger.assignmentIds && targetsAssignment(ticket, trigger)
+    && typeof sha === 'string' && !!sha && latest?.meta.headSha === sha && typeof repository === 'string' && latest.meta.repository === repository
+    && latest.subscriptions.includes(ticket.id) && !ticket.follows?.some(follow => follow.thread === thread && follow.closed)
+    && (!item || (item.status !== 'replaced' && item.pull?.state === 'open' && item.pull.sha === sha))
 }

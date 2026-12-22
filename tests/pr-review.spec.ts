@@ -56,6 +56,21 @@ it('tracks an already owned PR in a separate review without subscribing to its c
   expect(sent.map(args => args[3]).sort()).toEqual(['om_1', 'om_2'])
 })
 
+it('invalidates the old CI head without replacing the development baseline when review observes a new commit', async () => {
+  const dev = await h.acceptedTicket(feishu('1', '修复回归'))
+  await h.runTool(dev.sessionId, 'orchestrator_report', { state: 'progress', pr_number: 42, summary: 'Ready for review' })
+  const meta = () => h.runtime.store.threads.get('github:42')!.meta
+  const { developmentHead } = meta()
+  expect(developmentHead).toBeDefined()
+  const audit = await review()
+  const next = 'b'.repeat(40)
+  const gh = vi.spyOn(Commands.prototype, 'gh').mockResolvedValueOnce({ ...pull, head: { ...pull.head, sha: next } })
+  try {
+    await h.runTool(audit.session, 'orchestrator_report', { state: 'progress', pr_number: 42, summary: 'Checking' })
+  } finally { gh.mockRestore() }
+  expect(meta()).toMatchObject({ headSha: next, verifiedPull: { head_sha: next }, developmentHead })
+})
+
 it('hands back a new review on the development thread and notifies its Feishu topic once', async () => {
   const dev = await h.acceptedTicket(feishu('1', '修复回归'))
   await h.runTool(dev.sessionId, 'orchestrator_report', { state: 'ready', pr_number: 42, summary: 'Ready' })

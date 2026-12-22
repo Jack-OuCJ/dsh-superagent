@@ -575,6 +575,11 @@ it('keeps the reply address across a restart, delivers a pending message there o
   // A retry of a message the Session holds already delivers nothing more.
   await h.runtime.context(LOCAL_KIND).session('dispatcher-a', `${LOCAL}:${id}`, 'again', 'again', true)
   expect(again.woken()).toHaveLength(1)
+  // A pending human decision survives restart. Only the reply wakes the Worker.
+  expect(h.relays(ticket.worker)).toEqual([])
+  await again.reply({ text: 'Include desktop.', ticket_id: ticket.ticketId, thread: ticket.thread })
+  await h.runtime.idle()
+  expect(h.relays(ticket.worker)).toMatchObject([{ text: 'Include desktop.' }])
 
   // Once the Dispatcher's Session no longer exists, its tickets' messages go to the main Session, saying so.
   h.agents.delete('dispatcher-a')

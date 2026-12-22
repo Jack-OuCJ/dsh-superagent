@@ -1,6 +1,7 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { UserError, key, latestReport, reached, reviewInputEligible, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { recoveryState } from '../watchdog/recovery.ts'
 import { batchOf, inputMessage, sourceTrigger, triggerMessage, workerAssignment, workerSessionId } from '../executor/dsh.ts'
 import { githubReadRequest } from '../sources/github-read.ts'
 import { githubExecutionScope } from '../sources/github-pull.ts'
@@ -280,7 +281,8 @@ const ROUTES: readonly Route[] = [
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
         ...[...bound].filter(key => !subscribed.some(thread => thread.key === key)).map(key => marked(key, false))]
-      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry }
+      const watchdog = recoveryState(host.store, ticket)
+      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry, ...watchdog ? { watchdog } : {} }
     }
     if (section === 'assignments' || section === 'inputs') {
       if (part !== undefined) throw new Error('Unknown context resource')
