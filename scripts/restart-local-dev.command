@@ -59,6 +59,8 @@ desktop_responds() {
 
 reopen() {
   local i status new='' ids host monitor deadline
+  # A terminal started by the Electron host can inherit its Node-only mode.
+  unset ELECTRON_RUN_AS_NODE
   # The first launch can disappear. Always ask Launch Services again without
   # forcing a second instance, even if the first request returned an error.
   open -g "$app" || echo 'First open failed; retrying' >&2

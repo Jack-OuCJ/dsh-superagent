@@ -15,6 +15,10 @@ open() {
   [[ $# == 2 && $1 == -g && $2 == "$app" ]] || exit 90
   opens=$((opens + 1))
   echo "$elapsed" >> "$run/opens"
+  if printenv ELECTRON_RUN_AS_NODE >/dev/null; then
+    echo "open #$opens inherited ELECTRON_RUN_AS_NODE" >&2
+    exit 93
+  fi
   if [[ $scenario == first-error && $opens == 1 ]]; then return 1; fi
 }
 sleep() { elapsed=$((elapsed + $1)); }
@@ -85,6 +89,8 @@ run_case() {
   fi
   echo "ok: $scenario"
 }
+unset ELECTRON_RUN_AS_NODE
+ELECTRON_RUN_AS_NODE=1 run_case inherited-node-mode 0
 run_case host-gone 14
 run_case monitor-gone 14
 run_case second-open 0
