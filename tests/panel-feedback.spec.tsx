@@ -246,6 +246,11 @@ it('keeps merge, observed workflow, gaps, quality incidents and resampling disti
   const mixed = periods.map((p, i) => i === 1 ? { ...p, total: 11, incomparable: ['old-ticket'], missingVerification: ['old-ticket'],
     excluded: [{ ticket: 'old-ticket', workflow: 'new' }], M7: { verified: 10, delivered: 11, rate: 10/11 } } : p)
   await review({ ...next, decision: 'pause', violations: ['missingVerification'], groups: [{ ...next.groups[0], periods: mixed }] }, '延长观察')
+  for (const ticket of ['E0', 'new-excluded']) {
+    const currentFailure = mixed.map((p, i) => i === 1 ? { ...p, total: 12, missingVerification: [ticket],
+      excluded: [...p.excluded ?? [], { ticket: 'new-excluded', workflow: 'v3' }] } : p)
+    await review({ ...next, decision: 'pause', violations: ['missingVerification'], groups: [{ ...next.groups[0], periods: currentFailure }] }, '建议暂停并回退')
+  }
   const failed = periods.map((p, i) => i === 2 ? { ...p, M11: 1, escapes: ['incident'] } : p)
   await review({ ...next, decision: 'pause', violations: ['escapes'], groups: [{ ...next.groups[0], periods: failed }] }, '建议暂停并回退')
   await review(next, '独立复核并重新采样')

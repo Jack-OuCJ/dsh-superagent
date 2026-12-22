@@ -29,7 +29,14 @@ function compare(report: Report, original: Group, source: Report, merge: Merge, 
   // Quality counts include excluded Tickets. A mixed trial cannot by itself attribute an incident to the new workflow.
   const mixed = (p: typeof first) => p.incomparable.length > 0 || p.excluded?.some(row => row.workflow !== merge.workflow)
   const qualityDrop = group.shortfalls?.some(m => m === 'M6' || m === 'M10')
-  if ([first, last].some(p => periodIncident(p) && !mixed(p))) return 'rollback'
+  for (const p of [first, last]) {
+    if (!periodIncident(p)) continue
+    if (!mixed(p)) return 'rollback'
+    // Unlike defect IDs, the approval gaps are Ticket IDs: attribute those even in a mixed period.
+    const current = new Set(p.rows.map(row => row.ticket))
+    for (const row of p.excluded ?? []) if (row.workflow === merge.workflow) current.add(row.ticket)
+    if ([...p.missingVerification, ...p.missingReview, ...p.incomplete ?? []].some(ticket => current.has(ticket))) return 'rollback'
+  }
   if (qualityDrop) return mixed(first) || mixed(last) ? 'watch' : 'rollback'
   if (reportSafety(report).paused) return 'watch'
   const failedAt = incident ?? (reportSafety(source).paused ? source.asOf : undefined)
