@@ -1,4 +1,5 @@
 /** Scoped runtime context exposed to each Source kind, isolating Sources from direct Store or Engine access. */
+import { observedDelivery } from './acceptance.ts'
 import type { EngineForSources, ReceiveResult, Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import type { Commands } from '../infra/commands.ts'
@@ -6,12 +7,14 @@ import type { SetupProblem } from '../setup.ts'
 import type { SourceContext } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Outbox } from './outbox.ts'
+import { settingsPolicy } from '../policy.ts'
 import type { Store } from './store.ts'
 
 export interface SourceContextDeps {
-  readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
+  readonly store: Pick<Store, 'settings' | 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
+  readonly mayContinue?: SourceContext['tickets']['mayContinue']
   readonly outbox: Pick<Outbox, 'send'>
-  readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed'>
+  readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed' | 'recordAcceptance'>
   readonly commands: Commands
   readonly sources: SourceRegistry
   /** Throws when accessed before initial setup completes. */
@@ -62,7 +65,13 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     },
     tickets: {
       get: id => store.tickets.get(id),
+      mayContinue: deps.mayContinue,
       open: () => store.tickets.open(),
+      canDiagnoseCi: ticket => {
+        const settings = store.settings()
+        return !settings.paused && settings.eval.mode === 'auto' && settingsPolicy(settings, deps.sources).revalidate(ticket.mandate)
+      },
+      ...kind.kind === 'github' && { observeDelivery: fact => store.atomic(() => observedDelivery(store, deps.engine, fact)) },
       branchOwner: branch => store.tickets.branchOwner(branch),
       bindThread: (id, thread, own) => { deps.engine.bindThread(id, thread, own) },
       threadClosed: (thread, outcome, at) => { deps.engine.threadClosed(thread, outcome, at) },

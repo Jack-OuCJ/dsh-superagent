@@ -13,7 +13,7 @@ import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
-import { LOCAL } from '../../sources/local.ts'
+import { dispatcherOf, needsBaselineCheck, LOCAL } from '../../sources/local.ts'
 import { githubThreadTarget } from '../../sources/github-channel.ts'
 import { githubRepositoryScope, githubThread } from '../../sources/github-trigger.ts'
 import { chooseExecutionRepository, pinReviewThread } from '../../sources/github-pull.ts'
@@ -32,7 +32,8 @@ export interface MainToolsHost {
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
   /** The GitHub Source's context, whose verified repositories an accept may name for its ticket. */
-  readonly github: Pick<SourceContext, 'deployment' | 'configured' | 'threads'>
+  readonly github: Pick<SourceContext, 'deployment' | 'configured' | 'config' | 'threads'>
+  readonly mayContinue: NonNullable<SourceContext['tickets']['mayContinue']>
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -115,6 +116,22 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   // A stop of it for another ticket is the Engine's to judge.
   const earlier = decided.get(item.trigger_id)
   if (earlier && item.kind === 'ignore') return { refused: `Decided in this call with ${earlier}, whose Decision took its batch` }
+  if (item.kind === 'attach' || item.kind === 'stop') {
+    const trigger = host.store.triggers.get(item.trigger_id)
+    const session = dispatcherOf(trigger)
+    const target = host.store.tickets.get(item.ticket_id!)
+    if (session) {
+      if (!target || dispatcherOf(host.store.triggers.get(target.origin.triggerId)) !== session) {
+        return { refused: 'Keep Dispatcher follow-ups in the original Session' }
+      }
+      if (trigger?.meta.successorOf) return { refused: 'A successor requires a fresh accept; never reuse the old Mandate' }
+      if (item.kind === 'attach') {
+        if (target.ended) return { refused: 'Do not attach a Dispatcher request to an ended Ticket; offer a linked successor' }
+        if (!host.mayContinue(target)) return { refused: 'Dispatcher follow-up not authorized or processing paused' }
+        if (needsBaselineCheck(host.github, target)) return { refused: 'Dispatcher must verify the baseline with superagent_reply or choose a successor' }
+      }
+    }
+  }
   switch (item.kind) {
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId

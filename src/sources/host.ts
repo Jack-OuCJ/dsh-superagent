@@ -57,10 +57,15 @@ export interface SourceContext {
   }
   tickets: {
     get(id: string): Ticket | undefined
+    /** Permission to relay a CI diagnosis candidate; never authorizes a new ticket or a write. */
+    canDiagnoseCi?(ticket: Ticket): boolean
+    /** Re-evaluate an existing Mandate and pause state immediately before delivering a continuation. */
+    mayContinue?(ticket: Ticket): boolean
     /** Open tickets, newest first. */
     open(): Ticket[]
     /** The id of the ticket, ended ones included, that records `branch` as its own branch. */
     branchOwner(branch: string): string | undefined
+    observeDelivery?(fact: import('../core/acceptance.ts').PullFact): void
     /** Binds an open ticket to follow a Source Thread (`own` when opened by the ticket) so the Thread's close, not a ready report, ends the ticket. */
     bindThread(id: string, thread: ThreadRef, own: boolean): void
     /** Reports that a followed Thread closed at `at`; each open ticket following it ends once no `own` Thread remains open and no resumed work is still running. */

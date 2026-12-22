@@ -17,6 +17,22 @@
 .dt-form.dt-block { padding: 16px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 16px; gap: 16px; }
 .dt-block-title { display: flex; align-items: center; gap: 4px; margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
 .dt-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dt-feedback { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; font-size: 13px; line-height: 20px; overflow-wrap: anywhere; padding-top: 16px; border-top: 1px solid var(--dsw-alias-border-l3); }
+.dt-feedback summary { cursor: pointer; color: var(--dsw-alias-link); }
+.dt-modal.dt-review-modal { width: min(800px, 100%); }
+.dt-feedback.dt-review { padding: 4px; border: 0; }
+.dt-insight { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 12px; scroll-margin-top: 64px; }
+.dt-feedback [aria-pressed=true] { color: var(--dsw-alias-brand-primary); font-weight: 600; }
+.dt-feedback :focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.dt-feedback .dt-list { margin: 8px 0; }
+.dt-case { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 8px; }
+.dt-case .dt-input { flex: 1 1 180px; border: 1px solid var(--dsw-alias-border-l3); }
+.dt-case input[type=file] { max-width: 100%; }
+.dt-feedback select { font: inherit; color: inherit; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l3); padding: 5px; border-radius: 6px; max-width: 100%; }
+.dt-metrics { border-collapse: collapse; table-layout: fixed; width: 100%; text-align: right; font-variant-numeric: tabular-nums; }
+.dt-metrics :is(th, td) { padding: 6px 3px; border-bottom: 1px solid var(--dsw-alias-border-l3); }
+.dt-metrics th { font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.dt-metrics th:first-child { text-align: left; width: 32%; }
 .dt-section-title { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
 .dt-section-name { white-space: nowrap; }
 .dt-count { font-size: 14px; color: var(--dsw-alias-label-caption); font-variant-numeric: tabular-nums; font-weight: 400; }
@@ -31,6 +47,7 @@
 .dt-disclosure-body .dt-row-main { flex-basis: 0; }
 .dt-row-title { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; line-height: 20px; font-weight: 500; }
 .dt-open { max-width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; font-size: 14px; line-height: 20px; font-weight: 500; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-delivery-title { flex-wrap: wrap; overflow-wrap: anywhere; }
 .dt-open::after { content: ''; position: absolute; inset: 0; border-radius: 12px; }
 .dt-open:focus-visible { outline: none; }
 .dt-open-wrap { white-space: normal; }

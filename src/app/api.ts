@@ -4,6 +4,7 @@ import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { MasterRebindResult } from './master-command.ts'
 import type { HistoryView } from './settings-history.ts'
+import type { FeedbackAction, FeedbackHistory } from './feedback.ts'
 import type { OverviewView } from './views/overview.ts'
 import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
@@ -43,6 +44,8 @@ export interface Api {
   'POST cleanup/run': { body: { token: string }; response: { rows: Row[] } }
   'PUT main-session': { body: { sessionId: string; expectedMasterId: string }; response: MasterRebindResult }
   'GET overview': { response: OverviewView }
+  'GET feedback/:id': { response: FeedbackHistory }
+  'POST feedback/:id': { body: FeedbackAction; response: FeedbackHistory }
   'GET search': { query: { q: string }; response: SearchView }
   'GET sources': { response: SourceStatusView[] }
   'GET settings': { response: SettingsView }

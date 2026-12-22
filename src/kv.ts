@@ -2,9 +2,12 @@
  * Typed key-value store keys and key families grouped by the single component that owns and writes each family.
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
+import type { HeavyLease } from './executor/heavy-jobs.ts'
+import type { FeedbackHistory } from './app/feedback.ts'
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
+import type { CiFailure } from './sources/github-read.ts'
 import type { Retry } from './sources/github.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
@@ -25,16 +28,19 @@ function githubKeys(repository?: string) {
     cursor: family<string, [number: number]>(`${prefix}cursor:`),
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>(`${prefix}stream:`),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>(`${prefix}branch-ci`),
-    ci: family<{ fingerprint: string; revision: number }, [number: number]>(`${prefix}ci:`) }
+    ci: family<{ fingerprint: string; revision: number; activeFailures?: CiFailure[] }, [number: number]>(`${prefix}ci:`) }
 }
 
 export const KV = {
+  watchdog: family<import('./watchdog/recovery.ts').RecoveryState>('watchdog:'),
   /** Prevent a launch after a worktree removal starts, including across a crash. */
   cleanup: { removed: family<string>('cleanup:removed:'), trees: family<string[], [string, string]>('cleanup:trees:'),
     recovery: family<string, [string, string]>('cleanup:recovery:'), cleared: family<string>('cleanup:cleared:'), archived: family<string>('cleanup:archived:') },
   /** Release requests commit with receipt of a Trigger, before the associated review can close. */
   release: { inbox: family<{ ticketId: string; triggerId: string }>('release-input:'),
     proof: family<string, [ticket: string, trigger: string]>('release-checked:') },
+  /** Management panel: append-only decisions and implementation receipts by optimization id. */
+  feedback: { history: family<FeedbackHistory>('feedback:') },
   /** Store: current database schema version. */
   store: { schema: record<number>('schema') },
   /** Settings: current revision, per-block revision, and saved settings snapshots (including the current one). */
@@ -48,6 +54,8 @@ export const KV = {
   /** Runtime: the selected main Session, whether it was adopted rather than created by SuperAgent, and the qualified namespace of each verified additional GitHub repository. */
   runtime: { masterId: record<string>('master-id'), masterAdopted: record<boolean>('master-adopted'),
     githubNamespaces: record<Record<string, { key: string; repositoryId?: number }>>('github-namespaces') },
+  /** Active executor batch only. No command text, output or requests to replay. */
+  executor: { heavy: record<HeavyLease[]>('executor:heavy') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

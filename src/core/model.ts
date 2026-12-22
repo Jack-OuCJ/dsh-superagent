@@ -25,6 +25,8 @@ export interface Trigger {
   source: string
   /** Every thread the trigger belongs to; the first (`threads[0]`) is the primary thread that hosts its evaluation. */
   threads: ThreadRef[]
+  /** A directed reply narrows subscription fan-out, never creating a subscription or granting access. */
+  recipientTicketId?: string
   actor: ActorRef
   /** Source-declared: the event was written by a person rather than a bot, CI, or this agent. */
   human: boolean
@@ -34,6 +36,8 @@ export interface Trigger {
   text: string
   channel?: ChannelRef
   url?: string
+  /** Automated observations can only reach the subscribing Assignments they were collected for. */
+  assignmentIds?: string[]
   /** Source-native details for adapters; the core never interprets them. */
   meta: Record<string, unknown>
 }
@@ -278,6 +282,18 @@ export type TicketEndBy = 'executor' | 'human'
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string; retryRequested?: true }
+/** A single outstanding create operation, not permission to perform or repeat it. */
+export interface PendingPull {
+  repository: string
+  branch: string
+  sha: string
+  account: string
+  assignment: string
+  revision: number
+  version: string
+  /** Staged terms, not a bound delivery. Absent for execution-repository-only creates. */
+  delivery?: import('./acceptance.ts').PendingDelivery
+}
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   id: string
@@ -302,10 +318,16 @@ export interface Ticket {
    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
    */
   follows?: Follow[]
+  pendingPull?: PendingPull
+  /** Verified creation receipts survive restarts and later changes to a followed PR. */
+  pullReceipts?: (PendingPull & { number: number; thread: string; verifiedAt: string })[]
+  /** Optional negotiated deliverables; subscriptions alone never constitute evidence. */
+  acceptance?: import('./acceptance.ts').Acceptance
+  checkpoint?: import('./acceptance.ts').Acceptance['checkpoint']
   /** An administrator-configured deployment runs through its adapter, never a model Session. */
   releaseId?: string
   /** Independent manual review, never the development owner. Pinned at acceptance. */
-  review?: { number: number; repository: string; published?: { sha: string; receipt: string; consumed?: string; invalidated?: true; merged?: string } }
+  review?: { number: number; repository: string; confirmationFloor?: number; conflictAt?: string; invalidated?: true; published?: { sha: string; receipt: string; consumed?: string; invalidated?: true; merged?: string } }
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[]
   createdAt: string
@@ -323,6 +345,25 @@ export interface Ticket {
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
+
+/** Older tickets could seal a plan after binding a PR without its delivery item. */
+export function missingDeliveries(ticket: Ticket, plan = ticket.acceptance): Follow[] {
+  if (!plan) return []
+  const planned = new Set(plan.items.map(item => item.pull?.thread))
+  return ticket.follows?.filter(follow => follow.own && !planned.has(follow.thread)) ?? []
+}
+
+export function visibleAcceptance(ticket: Ticket): Ticket['acceptance'] {
+  const plan = ticket.acceptance
+  if (!plan || (!ticket.pendingPull && !missingDeliveries(ticket).length)) return plan
+  // Preserve the stored receipt, but it does not cover the full set of deliveries.
+  const { integration: _incomplete, ...visible } = plan
+  return plan.status === 'met' ? { ...visible, status: 'pending', partial: true } : visible
+}
+
+export function deliveriesMet(ticket: Ticket) {
+  return !ticket.pendingPull && (!ticket.acceptance || visibleAcceptance(ticket)?.status === 'met')
+}
 /**
  * What a ticket's Executor chose: its `name`, the short English name followed by the id prefix, which names its `directory`
  * under `<root>/<YYYYMMDD>/<name>` (local date of `createdAt`); `root`, the execution root in which the prepare command runs
@@ -340,6 +381,11 @@ export interface Execution {
 }
 /** The git branch a ticket's work goes on: the recorded one, else `agent/<name>` as before branches were recorded. */
 export const executionBranch = (execution: Pick<Execution, 'name' | 'branch'>): string => execution.branch ?? `agent/${execution.name}`
+
+/** Shared floor for intake, queued delivery and resource reads. A matching target is not proof of consent. */
+export function reviewInputEligible(ticket: Ticket, trigger: Trigger | undefined, context: boolean): boolean {
+  return !context && !!trigger?.human && (trigger.meta.targetTicket === undefined || trigger.meta.targetTicket === ticket.id)
+}
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended
@@ -359,6 +405,12 @@ export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) 
   }) || (input && (context || !trigger.threads.every(ref => thread(threadKey(ref))?.context?.includes(ticket.id))))
 }
 export const latestAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.at(-1)
+/** An Assignment id already includes the ticket identity and the execution round. */
+export function targetsAssignment(ticket: Ticket, trigger: Trigger): boolean {
+  if (!trigger.assignmentIds) return true
+  const assignment = latestAssignment(ticket)
+  return !!assignment && assignment.state !== 'ended' && trigger.assignmentIds.includes(assignment.id)
+}
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 export const latestReport = (ticket: Pick<Ticket, 'assignments'>): Assignment['report'] => ticket.assignments.findLast(assignment => assignment.report)?.report
 /**
@@ -379,4 +431,9 @@ export function waitsForPerson(ticket: Ticket): boolean {
   const report = latestAssignment(ticket)?.report
   if (!report || !holdsAutomatic(report.state)) return false
   return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
+}
+
+/** A delivery and an earlier report can share the same millisecond. Explicit holds take precedence. */
+export function deliveredSinceReport(assignment?: Assignment): boolean {
+  return !!assignment?.deliveredAt && !!assignment.report && assignment.deliveredAt >= assignment.report.at
 }

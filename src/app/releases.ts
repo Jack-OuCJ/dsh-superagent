@@ -2,16 +2,16 @@ import { z } from 'zod'
 import { key, UserError, latestAssignment, type DomainEvent, type Engine, type Ticket, type Trigger } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { allowedSender, listedBot } from '../policy.ts'
-import { githubRepositoryScope } from '../sources/github-trigger.ts'
-import { conversationReviews, parseReviewIntent, parseReviewRevocation, reviewReplyError, reviewReplyText } from '../sources/review-intent.ts'
+import { afterReviewConflict, conversationReviews, parseReviewIntent, parseReviewRevocation, reviewReplyError, reviewReplyText, reviewTarget } from '../sources/review-intent.ts'
 import type { SourceContext } from '../sources/host.ts'
 import type { Store } from './store.ts'
+import { recordDeployment } from './acceptance.ts'
 import { ReleaseLedger, type Release } from './release-ledger.ts'
 
 interface Host {
   store: Pick<Store, 'triggers' | 'tickets' | 'receipts' | 'get' | 'set' | 'delete' | 'keys' | 'afterCommit' | 'atomic' | 'settings'>
-  engine: Pick<Engine, 'assessRelease' | 'report'>
-  github: Pick<SourceContext, 'notify' | 'config' | 'commands' | 'deployment'>
+  engine: Pick<Engine, 'assessRelease' | 'report' | 'recordAcceptance'>
+  github: Pick<SourceContext, 'notify' | 'config' | 'commands' | 'deployment' | 'threads'>
   signal: AbortSignal
   paused(): boolean
   record(ticketId: string, fields: Record<string, string | boolean>): void
@@ -35,6 +35,11 @@ export class Releases {
   private requested = false
   private readonly executing = new Set<string>()
   constructor(private readonly host: Host, stateDir: string) { this.ledger = new ReleaseLedger(stateDir) }
+
+  completed(id: string): Release | undefined {
+    const grant = this.ledger.get(id)
+    return grant?.status === 'succeeded' ? grant : undefined
+  }
 
   start(): void {
     const timer = setInterval(() => this.refresh(), 10_000)
@@ -104,7 +109,8 @@ export class Releases {
       let result: string = error?.code ?? 'inactive'
       if (error?.code === 'ambiguous') {
         this.notice(triggerId, 'ambiguous', '请在原话题写明仓库全名和 PR 编号。')
-      } else if (intent && !error && !published.invalidated && ticket.ended?.by !== 'human') {
+      } else if (intent && !error && !published.invalidated && ticket.ended?.by !== 'human'
+        && (intent.deploy === undefined || afterReviewConflict(ticket, reply))) {
         const { repository, number } = review
         const origin = { ticketId, repository, number, source: reply.source, actor: reply.actor.id, at: reply.at }
         try {
@@ -157,11 +163,11 @@ export class Releases {
     const { store, github } = this.host
     const ticket = store.tickets.get(r.ticketId), review = ticket?.review?.published
     const reply = store.triggers.get(r.triggerId), settings = store.settings()
-    return !!ticket && ticket.ended?.by !== 'human' && !!reply?.human && reply.actor.id === r.actor && reply.source === r.source
+    return !!ticket && ticket.ended?.by !== 'human' && !!reply?.human && afterReviewConflict(ticket, reply) && reply.actor.id === r.actor && reply.source === r.source
       && conversationReviews(store, reply, r.number).find(t => t.review?.repository === r.repository)?.id === ticket.id
       && review?.receipt === r.receipt && review.sha === r.sha && !review.invalidated
       && !!allowedSender(settings, reply.actor) && !listedBot(settings, reply.actor) && !!github.config(reply.source)
-      && !!github.config('github') && !!githubRepositoryScope(github.deployment, r.repository)
+      && !!github.config('github') && ticket.review?.number === r.number && reviewTarget(github, ticket, 'deploy') === r.repository
   }
   private async reconcile(item: Release): Promise<void> {
     const { store, engine, github, signal } = this.host
@@ -258,6 +264,7 @@ export class Releases {
       const shared = r.status === 'cancelled' && r.executionId && this.ledger.pending().some(other =>
         other.id !== r.id && other.executionId === r.executionId && other.status !== 'cancelled')
       if (task && !task.ended && !shared) engine.report(task.id, { state: r.status === 'succeeded' ? 'ready' : 'dropped', summary: text })
+      if (r.status === 'succeeded') recordDeployment(store, engine, r)
       this.notice(r.triggerId, r.id, text)
     })
     const receipt = store.receipts.get(receiptId)

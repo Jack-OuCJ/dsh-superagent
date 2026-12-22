@@ -100,6 +100,7 @@ export interface PanelServer {
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
   person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
+  feedback?: Record<string, ApiResponse<'GET feedback/:id'>>
   requests: { path: string; method: string; body?: unknown }[]
   /** Requests with undeclared query params or invalid body presence; asserted empty after each test. */
   misuse: string[]
@@ -308,6 +309,13 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
   'PUT main-session': { body: true, answer: () => refuse(404, 'No Session registry in the panel fixture') },
   'GET overview': { answer: overviewView },
+  'GET feedback/:id': { answer: ({ params }) => server.feedback?.[params.id] ?? { events: [] } },
+  'POST feedback/:id': { body: true, answer: ({ params, body }) => {
+    const records = server.feedback ??= {}
+    const prior = records[params.id] ?? { events: [] }
+    return records[params.id] = { ...prior, events: [...prior.events, { ...body, at: Date.now() }],
+      ...body.action === 'link' && { ticket: body.ticket }, ...body.action === 'confirm' && { trigger: 'pending' } }
+  } },
   'GET search': { query: ['q'], answer: async ({ query }) => {
     const q = query.q ?? ''
     await server.searching?.(q)
