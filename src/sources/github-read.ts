@@ -22,7 +22,7 @@ export function ciCounts(snapshot: CiSnapshot): { failed: number; running: numbe
     running: snapshot.checks.filter(check => check.status !== 'completed').length + statuses.filter(status => status.state === 'pending').length,
   }
 }
-export function ciSummary(snapshot: CiSnapshot, where: string, read: string): string {
+export function ciSummary(snapshot: CiSnapshot, where: string, read: string, started: string[] = []): string {
   const checks = snapshot.checks.map(check => ({ name: check.name, failed: FAILING.has(check.conclusion ?? ''), running: check.status !== 'completed' }))
   const statuses = (snapshot.statuses ?? []).map(status => ({ name: status.context, failed: FAILING.has(status.state), running: status.state === 'pending' }))
   const results = [...checks, ...statuses]
@@ -34,11 +34,32 @@ export function ciSummary(snapshot: CiSnapshot, where: string, read: string): st
   const line = failed.length ? `CI failed ${failed.length}/${results.length} ${at}: ${names(failed)}${still}`
     : running.length ? `CI running ${running.length}/${results.length} ${at}: ${names(running)}`
       : `CI passed ${results.length}/${results.length} ${at}`
-  return `${line}\nRead ${read} for every check.`
+  const details = started.length ? `New failures: ${names(started)}\n` : ''
+  return `${line}\n${details}Read ${read} for every check.`
 }
 export function ciFailures(snapshot: CiSnapshot): string[] {
   return [...snapshot.checks.filter(check => FAILING.has(check.conclusion ?? '')).map(check => check.name),
     ...(snapshot.statuses ?? []).filter(status => FAILING.has(status.state)).map(status => status.context)].sort()
+}
+export type CiFailure = [head: string, kind: 'check' | 'status', name: string]
+/** Within a repository/PR cursor, only an observed recovery ends an episode. A pending or missing result is not a pass. */
+export function ciEpisodes(snapshot: CiSnapshot, previous: CiFailure[] = []) {
+  const active = new Map(previous.map(item => [JSON.stringify(item), item]))
+  const failed = new Map<string, CiFailure>(), recovered = new Set<string>()
+  const record = (kind: 'check' | 'status', name: string, result: string | null) => {
+    const item: CiFailure = [snapshot.head, kind, name]
+    const id = JSON.stringify(item)
+    if (result && FAILING.has(result)) failed.set(id, item)
+    else if (result === 'success' || result === 'neutral' || result === 'skipped') recovered.add(id)
+  }
+  for (const check of snapshot.checks) if (check.status === 'completed') record('check', check.name, check.conclusion)
+  for (const status of snapshot.statuses) record('status', status.context, status.state)
+  const started = [...failed].filter(([id]) => !active.has(id)).map(([, [, kind, name]]) => `${kind}: ${name}`)
+  // Multiple runs may have the same name. A concurrent success must not hide a failure.
+  for (const id of recovered) active.delete(id)
+  for (const [id, item] of failed) active.set(id, item)
+  const items = [...active.values()]
+  return { active: items, started, unresolved: items.some(([head]) => head === snapshot.head) }
 }
 export function ciFact(counts: { failed: number; running: number }): ThreadFact {
   if (counts.failed) return { label: { zh: 'CI 失败', en: 'CI failed' }, value: String(counts.failed), problem: true }

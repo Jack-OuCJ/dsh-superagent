@@ -57,6 +57,8 @@ export interface SourceContext {
   }
   tickets: {
     get(id: string): Ticket | undefined
+    /** Permission to relay a CI diagnosis candidate; never authorizes a new ticket or a write. */
+    canDiagnoseCi?(ticket: Ticket): boolean
     /** Re-evaluate an existing Mandate and pause state immediately before delivering a continuation. */
     mayContinue?(ticket: Ticket): boolean
     /** Open tickets, newest first. */

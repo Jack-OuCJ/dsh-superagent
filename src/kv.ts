@@ -7,6 +7,7 @@ import type { FeedbackHistory } from './app/feedback.ts'
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
+import type { CiFailure } from './sources/github-read.ts'
 import type { Retry } from './sources/github.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
@@ -27,7 +28,7 @@ function githubKeys(repository?: string) {
     cursor: family<string, [number: number]>(`${prefix}cursor:`),
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>(`${prefix}stream:`),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>(`${prefix}branch-ci`),
-    ci: family<{ fingerprint: string; revision: number }, [number: number]>(`${prefix}ci:`) }
+    ci: family<{ fingerprint: string; revision: number; activeFailures?: CiFailure[] }, [number: number]>(`${prefix}ci:`) }
 }
 
 export const KV = {

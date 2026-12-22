@@ -283,6 +283,14 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, regist
   if (source === 'report') ctx.threads.patch(thread, { developmentHead: key(ticketId, pr.head.sha) })
   return undefined
 }
+/** An existing development binding is necessary but not sufficient: recheck the live head and its repository. */
+export function pullOwner(ctx: SourceContext, pr: Pull): Ticket | undefined {
+  const scope = scopeOf(ctx)
+  if (!agentPull(pr, ctx.deployment, scope) || !pullInScope(ctx, pr, scope)) return undefined
+  const thread = threadKey(githubThread(pr.number, scope))
+  return ctx.tickets.open().find(ticket => !ticket.review && ticket.follows?.some(f => f.thread === thread && f.own && !f.closed)
+    && ownsBranch(ctx, ticket, pr.head.ref) && sameScope(boundPull(ctx, ticket, thread)?.scope, scope))
+}
 export function pullFact(ctx: SourceContext, pr: Pull): PullFact {
   const scope = scopeOf(ctx)
   if (!pullInScope(ctx, pr, scope) || !['open', 'closed'].includes(pr.state)) throw new UserError('notAdmissible', { reason: 'Unverified GitHub pull request' })
