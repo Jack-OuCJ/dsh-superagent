@@ -56,6 +56,7 @@ function ManualCleanup({ reload }: { reload: () => Promise<void> }) {
   const { t, call } = usePanel()
   const [items, setItems] = useState<ManualItems>()
   const [selected, setSelected] = useState(new Set<string>())
+  const [expandedDays, setExpandedDays] = useState(new Set<string>())
   const [preview, setPreview] = useState<ApiResponse<'POST cleanup/manual/preview'>>()
   const [accepted, setAccepted] = useState(false)
   const [results, setResults] = useState<Row[]>()
@@ -76,12 +77,18 @@ function ManualCleanup({ reload }: { reload: () => Promise<void> }) {
     for (const { ticket } of group) checked ? next.add(ticket) : next.delete(ticket)
     setSelected(next)
   }
+  function toggleDay(day: string) {
+    const next = new Set(expandedDays)
+    if (!next.delete(day)) next.add(day)
+    setExpandedDays(next)
+  }
   function close() {
     if (busy) return
     setAccepted(false)
     setResults(undefined)
     setItems(undefined)
     setSelected(new Set())
+    setExpandedDays(new Set())
     setPreview(undefined)
   }
   return <>
@@ -116,16 +123,20 @@ function ManualCleanup({ reload }: { reload: () => Promise<void> }) {
         {!items.length && <Hint>{t('none')}</Hint>}
         {[...Map.groupBy(items, item => item.day)].sort(([a], [b]) => b.localeCompare(a)).map(([day, group]) => {
           const count = group.filter(item => selected.has(item.ticket)).length
+          const expanded = expandedDays.has(day)
           return <section className="dt-section" key={day}>
             <div className="dt-switch-row">
-              {day ? <label className="dt-row-title">
+              {day && <label className="dt-row-title">
                 <input type="checkbox" disabled={busy} checked={count === group.length} aria-label={t('manualDay', { day })}
                   ref={box => { if (box) box.indeterminate = count > 0 && count < group.length }}
-                  onChange={event => toggle(group, event.target.checked)} />{t('manualDay', { day })}
-              </label> : <strong>{t('manualUnknown')}</strong>}
+                  onChange={event => toggle(group, event.target.checked)} />{t('manualSelectAll')}
+              </label>}
+              <button type="button" className="dt-row-title dt-manual-day" aria-expanded={expanded} onClick={() => toggleDay(day)}>
+                {day || t('manualUnknown')}<Icon name={expanded ? 'chevron-up' : 'chevron-down'} />
+              </button>
               <span className="dt-row-meta">{count} / {group.length}</span>
             </div>
-            {group.map(item => <label key={item.ticket} className="dt-row dt-link">
+            {expanded && group.map(item => <label key={item.ticket} className="dt-row dt-link">
               <input type="checkbox" disabled={busy} checked={selected.has(item.ticket)} aria-label={`${item.title} · ${item.ticket}`}
                 onChange={event => toggle([item], event.target.checked)} />
               <span className="dt-row-main"><span className="dt-event-text">{item.title} · {item.ticket}</span>

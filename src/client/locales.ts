@@ -380,6 +380,7 @@ const TEXT = {
   manualHint: ['按创建日期或工单删除整个工作区，不受清理时限限制。', 'Delete entire workspaces by creation date or Ticket, regardless of retention periods.'],
   manualSelect: ['仅列出已结束的工单。按工作区创建日期全选，或逐项勾选后预览。', 'Only ended Tickets are listed. Select a whole day by workspace creation date or choose individual Tickets to preview.'],
   manualDay: ['全选 {day}', 'Select all on {day}'],
+  manualSelectAll: ['全选', 'Select all'],
   manualUnknown: ['创建日期未知', 'Unknown creation date'],
   manualPreview: ['预览删除', 'Preview deletion'],
   manualSelected: ['已选 {count} 项', '{count} selected'],
