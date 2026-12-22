@@ -37,6 +37,11 @@ it('records merge and reviews only on the linked case and version, retaining pri
     expect((await post({ ...fresh, resampling: { ...resampling, violations: ['resample'] } })).status).toBe(400)
     expect((await post({ ...fresh, resampling: { ...resampling, historyId: 'another' } })).status).toBe(400)
     expect((await post(fresh)).status).toBe(200)
+    const newer = { ...merge, version: 'rev-3', workflow: 'workflow-d', mergedAt: '2026-09-01T00:00:00Z',
+      asOf: '2026-08-15T00:00:00Z', incidentSamples: fresh.samples }
+    expect((await post(newer)).status).toBe(200)
+    const oldProof = { ...resampling, cuts: ['2026-08-02', '2026-09-02', '2026-10-02', '2026-11-02'].map(day => day + 'T00:00:00Z') }
+    expect((await post({ ...fresh, version: newer.version, workflow: newer.workflow, asOf: '2026-12-01T00:00:00Z', resampling: oldProof })).status).toBe(400)
   } finally { await h.stop() }
 })
 

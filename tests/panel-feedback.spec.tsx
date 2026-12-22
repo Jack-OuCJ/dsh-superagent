@@ -243,6 +243,9 @@ it('keeps merge, observed workflow, gaps, quality incidents and resampling disti
   await review({ ...next, decision: 'pause', violations: ['escapes'] }, '延长观察')
   await review({ ...next, outside: { M7: { delivered: 2, verified: 1, rate: 0.5 }, missingVerification: [] } }, '延长观察')
   await review({ ...next, decision: 'hold', shortfalls: ['M6'], groups: [{ ...next.groups[0], shortfalls: ['M6'] }] }, '建议暂停并回退')
+  const mixed = periods.map((p, i) => i === 1 ? { ...p, total: 11, incomparable: ['old-ticket'], missingVerification: ['old-ticket'],
+    excluded: [{ ticket: 'old-ticket', workflow: 'new' }], M7: { verified: 10, delivered: 11, rate: 10/11 } } : p)
+  await review({ ...next, decision: 'pause', violations: ['missingVerification'], groups: [{ ...next.groups[0], periods: mixed }] }, '延长观察')
   const failed = periods.map((p, i) => i === 2 ? { ...p, M11: 1, escapes: ['incident'] } : p)
   await review({ ...next, decision: 'pause', violations: ['escapes'], groups: [{ ...next.groups[0], periods: failed }] }, '建议暂停并回退')
   await review(next, '独立复核并重新采样')
@@ -283,4 +286,15 @@ it('keeps recurrence and trend decisions separate even if both affect M4', async
   await click('继续观察')
   await click('连续退化'); await click('忽略建议')
   expect(new Set(server.requests.filter(r => r.method === 'POST').map(r => r.path)).size).toBe(2)
+})
+
+it('retains corrected verification evidence from the first trial even when the ratio is unchanged', async () => {
+  await mount()
+  for (const ticket of ['X', 'Y']) {
+    const report = cohort()
+    report.groups[0]!.periods[1]!.missingVerification = [ticket]
+    await load({ ...report, decision: 'pause' })
+    await click('M7 最终验证覆盖率'); await click('建议'); await click('继续观察')
+  }
+  expect(new Set(server.requests.filter(r => r.method === 'POST').map(r => (r.body as { evidence: string }).evidence)).size).toBe(2)
 })

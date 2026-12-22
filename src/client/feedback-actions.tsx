@@ -36,7 +36,7 @@ export function FeedbackActions({ group, report, rule, metric, selected, history
     async function load() {
       const id = 'OPT-' + await fingerprint([rules.version, rule, report.collector, group.key, group.periods[2].workflow, metric])
       const refs = await fingerprint([group.periods.map(p => p.rows.map(row => [row.ticket, row.refs])),
-        metric === 'M4' ? signals(report, group).events : group.periods[2].missingVerification])
+        metric === 'M4' ? signals(report, group).events : group.periods.map(p => p.missingVerification)])
       const evidence = `${rules.version}/${rule} · ${metric} · ${selected} · ${refs}`
       const record = await call('GET feedback/:id', { id })
       if (live) setEntry({ id, record, evidence })

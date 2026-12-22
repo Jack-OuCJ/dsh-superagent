@@ -1,6 +1,7 @@
 /** Human-entered receipts and pilot reviews are append-only facts, not instructions to the local Source. */
 import { UserError } from '../core/errors.ts'
 import { z } from 'zod'
+import { incidentWindow } from '../feedback-history.ts'
 import type { FeedbackAction, FeedbackHistory } from './feedback.ts'
 
 const label = z.string().trim().min(1).max(256)
@@ -31,17 +32,15 @@ export function checkReview(id: string, current: FeedbackHistory, action: Feedba
   if (!merge || action.version !== merge.version || action.workflow !== merge.workflow) throw new UserError('feedbackVersion')
   const last = current.events.findLast(event => event.action === 'review')
   if (Date.parse(action.asOf) < Date.parse(merge.mergedAt) || (last && Date.parse(action.asOf) < Date.parse(last.asOf))) throw new UserError('feedbackStale')
-  const incident = current.events.findLast(event => event.action === 'review' && event.verdict === 'rollback')
-    ?? current.events.find(event => event.action === 'merge' && event.incidentSamples)
+  const incident = incidentWindow(current.events)
   if (action.verdict !== 'retain' && action.verdict !== 'adjust') return
   if (new Set(action.samples).size !== 30) throw new UserError('feedbackResample')
   if (!incident) return
-  const prior = incident.action === 'review' ? incident.samples : incident.action === 'merge' ? incident.incidentSamples : undefined
   const proof = action.resampling
   const cuts = proof?.cuts.map(Date.parse)
   if (!proof || !cuts || proof.incidentAt !== incident.at || proof.historyId !== id
     || (proof.decision === 'expand') !== (action.verdict === 'retain')
     || cuts[1]! < Date.parse(merge.mergedAt) || cuts[0]! <= Date.parse(incident.asOf) || cuts[3]! > Date.parse(action.asOf)
     || cuts.some((cut, i) => i > 0 && cut <= cuts[i - 1]!)
-    || prior?.some(hash => action.samples.includes(hash))) throw new UserError('feedbackResample')
+    || action.samples.some(hash => incident.samples.has(hash))) throw new UserError('feedbackResample')
 }

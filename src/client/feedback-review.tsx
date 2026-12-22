@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import type { ApiRequest, ApiResponse } from '../app/api.ts'
+import { incidentWindow } from '../feedback-history.ts'
 import { Button, Input } from './controls.tsx'
 import { fingerprint, openReport, periodIncident, reportSafety, type Group, type Report } from './feedback-report.ts'
 import { usePanel } from './provider.tsx'
@@ -25,7 +26,11 @@ function compare(report: Report, original: Group, source: Report, merge: Merge, 
   if (first.workflow !== merge.workflow || Date.parse(cuts[1]!) < Date.parse(merge.mergedAt)
     || !trials.some(row => row.refs.length) || trials.some(row => old.has(row.ticket))
     || new Set(trials.map(row => row.ticket)).size !== trials.length) return 'inactive'
-  if (periodIncident(first) || periodIncident(last) || group.shortfalls?.some(m => m === 'M6' || m === 'M10')) return 'rollback'
+  // Quality counts include excluded Tickets. A mixed trial cannot by itself attribute an incident to the new workflow.
+  const mixed = (p: typeof first) => p.incomparable.length > 0 || p.excluded?.some(row => row.workflow !== merge.workflow)
+  const qualityDrop = group.shortfalls?.some(m => m === 'M6' || m === 'M10')
+  if ([first, last].some(p => periodIncident(p) && !mixed(p))) return 'rollback'
+  if (qualityDrop) return mixed(first) || mixed(last) ? 'watch' : 'rollback'
   if (reportSafety(report).paused) return 'watch'
   const failedAt = incident ?? (reportSafety(source).paused ? source.asOf : undefined)
   if (failedAt && (!report.history.includes(id) || Date.parse(cuts[0]!) <= Date.parse(failedAt))) return 'resample'
@@ -67,15 +72,13 @@ export function ReviewHistory({ events, id, report, group, evidence, busy, run }
     setPreview(undefined)
     try {
       const next = await openReport([file])
-      const incident = events.findLast(event => event.action === 'review' && event.verdict === 'rollback')
-        ?? events.find(event => event.action === 'merge' && event.incidentSamples)
+      const incident = incidentWindow(events)
       let verdict: Review['verdict'] = compare(next, group, report, merge, id, incident?.asOf)
       const matched = next.groups.find(g => JSON.stringify(g.key) === JSON.stringify(group.key))!
       const samples = await sampleIds(matched)
       const hash = await fingerprint(next)
       const favorable = verdict === 'retain' || verdict === 'adjust'
-      const prior = incident?.action === 'review' ? incident.samples : incident?.action === 'merge' ? incident.incidentSamples : undefined
-      if (favorable && (prior?.some(key => samples.includes(key)) || new Set(samples).size !== 30)) verdict = 'resample'
+      if (favorable && (samples.some(key => incident?.samples.has(key)) || new Set(samples).size !== 30)) verdict = 'resample'
       if (token === request.current) setPreview({ action: 'review', version: merge.version, workflow: merge.workflow, verdict,
         samples, ...incident && (verdict === 'retain' || verdict === 'adjust') && { resampling: {
           incidentAt: incident.at, historyId: id, violations: next.violations, cuts: next.cuts!, decision: verdict === 'retain' ? 'expand' : 'hold',
