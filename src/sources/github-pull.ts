@@ -249,8 +249,9 @@ export async function pullFacts(ctx: SourceContext, ticket: Ticket, follow: Foll
   return () => {
     if (boundPull(ctx, ticket, follow.thread)?.scope.repository !== scope.repository) return unavailable()
     if (facts) return { ...identity, ...facts }
+    const lastKnown = prior ?? (follow.closed && { state: follow.closed.outcome, closed_at: follow.closed.at })
     return { ...identity, state: 'unknown', verified_at: prior?.verified_at ?? null,
-      last_known: prior ?? (follow.closed && { state: follow.closed.outcome, closed_at: follow.closed.at }) }
+      ...lastKnown ? { last_known: lastKnown } : {} }
   }
 }
 

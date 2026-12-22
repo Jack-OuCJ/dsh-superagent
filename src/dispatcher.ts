@@ -52,9 +52,12 @@ async function status(host: SourceHost, session: string, target: z.infer<typeof 
     const reads = await Promise.all((initial.follows ?? []).filter(item => githubThreadAddress(item.thread)).map(item => pullFacts(ctx, initial, item)))
     const ticket = recheckDispatch(source(host), session, target, initial)
     const pulls = reads.map(read => read())
+    const successorOf = ctx.triggers.get(ticket.origin.triggerId)?.meta.successorOf
     return { ticket_id: ticket.id, title: ticket.title, state: ticket.ended ? 'ended' : 'open', ...ticketStage(ticket),
-      outcome: ticket.ended?.outcome, question: ticket.attention?.question, updated_at: ticket.updatedAt, verified_at: new Date().toISOString(),
-      successor_of: ctx.triggers.get(ticket.origin.triggerId)?.meta.successorOf, pulls }
+      ...ticket.ended ? { outcome: ticket.ended.outcome } : {},
+      ...ticket.attention ? { question: ticket.attention.question } : {},
+      updated_at: ticket.updatedAt, verified_at: new Date().toISOString(),
+      ...successorOf !== undefined ? { successor_of: successorOf } : {}, pulls }
   } catch (error) {
     if (error instanceof ReplyTargetError) return { refused: error.message }
     throw error

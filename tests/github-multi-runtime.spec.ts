@@ -1,3 +1,4 @@
+import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { dispatcherTools } from '../src/dispatcher.ts'
 import { registerWorktrees } from './fixtures/delivery.ts'
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
@@ -588,9 +589,10 @@ describe('GitHub multi-repository Runtime', () => {
     register()
     for (const repo of REPOSITORIES) await bind(repo)
     const [, reply, list] = dispatcherTools(h.runtime)
-    const query = () => list.run('dispatcher', { ticket_id: id })
+    const status = await list.run('dispatcher', { ticket_id: id })
+    expect(snapshotJsonValue(status)).toBeDefined()
+    expect(status).toMatchObject({ pulls: REPOSITORIES.map(repository => ({ repository, number: 42, head_sha: 'a'.repeat(40) })) })
     const follow = () => reply.run('dispatcher', { ticket_id: id, text: 'Continue with both changes.' })
-    expect(await query()).toMatchObject({ pulls: REPOSITORIES.map(repository => ({ repository, number: 42, head_sha: 'a'.repeat(40) })) })
     expect(await follow()).toMatchObject({ delivered_to: [{ ticket_id: id }] })
     gh.details.get(`${SECONDARY}/pulls/42`)!.head.sha = 'b'.repeat(40)
     await poll(h)

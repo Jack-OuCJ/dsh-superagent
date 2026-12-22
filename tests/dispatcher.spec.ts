@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { existsSync, renameSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { ticketCard } from '../src/app/cards.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { key } from '../src/core/index.ts'
@@ -39,7 +40,11 @@ async function dispatcher(id: string) {
   applyDispatcher({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() },
     tools: { register: (tool: { name: string }) => { tools.set(tool.name, tool as never); return () => {} } },
     systemPrompt: { section: (section: never) => { sections.push(section); return () => {} } } } as never)
-  const call = (name: string): Run => args => tools.get(name)!.execute(args, { agent, signal: new AbortController().signal })
+  const call = (name: string): Run => async args => {
+    const result = await tools.get(name)!.execute(args, { agent, signal: new AbortController().signal })
+    expect(snapshotJsonValue(result), `${name}: value is not lossless JSON`).toBeDefined()
+    return result
+  }
   return { id, agent, sections, tools, dispatch: call('superagent_dispatch'), reply: call('superagent_reply'), list: call('superagent_dispatches'),
     /** The texts of the ticket messages that woke the Session. */
     woken: () => h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === id && call.mode === 'queue').map(call => call.text),
@@ -103,6 +108,7 @@ it('runs a dispatch end to end in its Dispatcher Session: question, answer on th
   expect(mainInjected()).toEqual([])
 
   await ask(ticket, 'Desktop too?')
+  expect(await a.list({ thread: ticket.thread })).toMatchObject({ stage: 'person', action: 'answer', question: 'Desktop too?' })
   expect(a.woken()).toEqual([expect.stringMatching(new RegExp(`^dsh-superagent ticket ${ticket.ticketId} reply on thread ${ticket.thread} “Fix the footer”:\\n\\nDesktop too\\?`))])
   expect(a.woken()[0]).toContain(`superagent_reply (thread ${ticket.thread})`)
 
@@ -127,6 +133,37 @@ it('runs a dispatch end to end in its Dispatcher Session: question, answer on th
   expect(a.injected().at(-1)).toContain('On it: desktop too.')
   expect(a.woken().at(-1)).toContain('PR #7 is ready for review.')
   expect(mainInjected()).toEqual([])
+})
+
+it('reads a running ticket by ID or thread without changing it or starting work', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const { ticketId, thread } = await dispatched(a, 'Fix footer')
+  const before = structuredClone(h.runtime.store.tickets.list())
+  const triggers = () => h.runtime.store.read.triggers({ source: LOCAL }, 0, 50).items
+  const original = triggers()
+  h.deliveries.mockClear()
+  expect(await a.list({})).toMatchObject({ dispatches: [{ thread, tickets: [{ ticket_id: ticketId }] }] })
+  for (const target of [{ ticket_id: ticketId }, { thread }]) {
+    expect(await a.list(target)).toStrictEqual({ ticket_id: ticketId, title: 'Fix footer', state: 'open', stage: 'working',
+      updated_at: expect.any(String), verified_at: expect.any(String), pulls: [] })
+  }
+  await h.runtime.idle()
+  expect(h.runtime.store.tickets.list()).toStrictEqual(before)
+  expect(triggers()).toStrictEqual(original)
+  expect(h.candidates()).toEqual([])
+  expect(h.deliveries).not.toHaveBeenCalled()
+})
+
+it.each(['blocked', 'failed'])('reports a %s ticket without inventing a question or outcome', async state => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  await h.runTool(t.worker, 'orchestrator_report', { state, summary: 'Cannot proceed' })
+  const status = await a.list({ ticket_id: t.ticketId })
+  expect(status).toMatchObject({ state: 'open', stage: 'person', action: state })
+  expect(status).not.toHaveProperty('question')
+  expect(status).not.toHaveProperty('outcome')
 })
 
 const draft = { state: 'open', draft: true, html_url: 'https://github.com/acme/widgets/pull/42', user: { login: 'agent-bot' },
@@ -194,6 +231,23 @@ it('refreshes expired evidence by GET only; failures and mismatched identities a
     expect(gh.mock.calls).toEqual(Array(3).fill([['api', 'repos/acme/widgets/pulls/42']]))
     expect(h.deliveries).not.toHaveBeenCalled()
   } finally { vi.useRealTimers() }
+})
+
+it('distinguishes an unavailable PR without observations from a verified or previously seen PR', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  h.runtime.engine.bindThread(t.ticketId, { source: 'github', id: '42' }, true)
+  h.runtime.context(githubKind).threads.patch('github:42', { repository: 'acme/widgets', isPr: true })
+  const gh = vi.mocked(Commands.prototype.gh).mockClear().mockRejectedValueOnce(new Error('offline'))
+  h.deliveries.mockClear()
+  const before = structuredClone(h.runtime.store.tickets.list())
+  const status = await a.list({ thread: t.thread })
+  expect(status.pulls).toStrictEqual([{ repository: 'acme/widgets', number: 42, url: draft.html_url, state: 'unknown', verified_at: null }])
+  expect(gh.mock.calls).toEqual([[['api', 'repos/acme/widgets/pulls/42']]])
+  await h.runtime.idle()
+  expect(h.runtime.store.tickets.list()).toStrictEqual(before)
+  expect(h.deliveries).not.toHaveBeenCalled()
 })
 
 it('does not return evidence when GitHub access disappears during a refresh or consult the remote again', async () => {
