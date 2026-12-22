@@ -7,7 +7,9 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, sep } from 'node:path'
 import { z } from 'zod'
-import { key, liveTicket, type Ticket } from '../core/index.ts'
+import { key, liveTicket, runningAssignment, type Ticket } from '../core/index.ts'
+import { registry } from '../executor/background.ts'
+import { HeavyJobs, HEAVY_JOB_GUIDANCE } from '../executor/heavy-jobs.ts'
 import { mandateInstructions, ticketOfSession, workerSessionId } from '../executor/dsh.ts'
 import { WorkerDelegation, workerErrorDetail } from '../executor/delegation.ts'
 import { delegatedRepository, homeRoot } from '../executor/repositories.ts'
@@ -169,6 +171,21 @@ export class Sessions {
       this.updateModelHealth()
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
+    const heavy = new HeavyJobs(() => registry(ctx), this.host.lifetime, this.host.store)
+    ctx.on('tools/execute', (exec, next) => {
+      const { agent, name } = exec
+      if (!agent || (name !== 'bash' && name !== 'pwsh')) return next()
+      const binding = this.bindings.get(agent)
+      const id = binding?.subagent ?? ticketOfSession(agent.id)
+      if (!id || !binding?.work) return next()
+      return heavy.execute(id, exec, () => {
+        if (this.bindings.get(agent) !== binding || binding.pendingRequirement || !binding.work?.permits(name)) return
+        const ticket = this.host.store.tickets.get(id)
+        const assignment = ticket && liveTicket(ticket) && runningAssignment(ticket)
+        // A pre-change command must not start even if the delegate read the revision while queued.
+        return assignment ? key(assignment.id, String(ticket.acceptance?.revision ?? 1)) : undefined
+      }, next)
+    })
     // Covers the Worker's delegation proxy and native calls by its descendants, including resumed Sessions.
     ctx.on('tools/pre-execute', async (exec, next) => {
       const { agent, arguments: args } = exec
@@ -400,7 +417,7 @@ export class Sessions {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? `\n\n${HEAVY_JOB_GUIDANCE}${mandateInstructions(current.mandate)}` : ''}`
     }, ...(master ? { complete: true } : {}) }))
     const workspace = ticket?.execution?.directory
     await this.installSkills(agent, binding, workspace)
@@ -480,6 +497,8 @@ export class Sessions {
       return !!ticket && liveTicket(ticket)
     }, local, binding.subagent ? undefined : this.delegation)
     binding.disposers.push(binding.work.dispose)
+    if (binding.subagent) binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-heavy-jobs', order: 9998,
+      interpolate: false, text: () => HEAVY_JOB_GUIDANCE }))
     binding.work.refresh(store.settings().executor.workerTools)
   }
   /**

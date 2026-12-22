@@ -11,6 +11,7 @@ import type { Store } from './store.ts'
 
 export interface SourceContextDeps {
   readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
+  readonly mayContinue?: SourceContext['tickets']['mayContinue']
   readonly outbox: Pick<Outbox, 'send'>
   readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed' | 'recordAcceptance'>
   readonly commands: Commands
@@ -63,6 +64,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     },
     tickets: {
       get: id => store.tickets.get(id),
+      mayContinue: deps.mayContinue,
       open: () => store.tickets.open(),
       ...kind.kind === 'github' && { observeDelivery: fact => store.atomic(() => observedDelivery(store, deps.engine, fact)) },
       branchOwner: branch => store.tickets.branchOwner(branch),

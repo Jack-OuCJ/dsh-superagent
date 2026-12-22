@@ -15,7 +15,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { Engine, holdsAutomatic, key, latestAssignment, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
-import { allowedSender, settingsPolicy } from '../policy.ts'
+import { mayContinueDispatch, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import { Cleanup } from './cleanup.ts'
@@ -290,7 +290,8 @@ export class Runtime extends Service implements SourceHost {
         return engine.receive(trigger)
       }, evaluateDue }, effects, health: this.runtimeHealth, lifetime: this.lifetime,
         configured: () => setup.configured(), closing: () => this.closing() })
-      this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
+      const mayContinue = (ticket: Ticket) => mayContinueDispatch(store.settings(), sources, ticket.mandate)
+      this.sourceDeps = { store, mayContinue, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
         mainSession: (id, text, summary) => sessions.prompt(this.masterId, `source:${id}`, text, { inject: summary }),
@@ -305,7 +306,7 @@ export class Runtime extends Service implements SourceHost {
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         record: (id, fields) => observed(store.tickets.get(id), 'release.state', fields),
         problem: () => ctx.logger.warn('dsh-superagent: deployment evidence unavailable; reconciliation pending') }, machine.stateDir)
-      this.toolHost = { release: this.releases,
+      this.toolHost = { mayContinue, release: this.releases,
         verifyDelivery: (execution, signal, repository, artifact) => verifyDeliveryRepository(ctx, execution, signal, () => setup.workerEnvironment, repository, artifact),
         reported: (ticket, changed) => {
           if (changed) store.afterCommit(() => sessions.requirementsChanged(ticket))
