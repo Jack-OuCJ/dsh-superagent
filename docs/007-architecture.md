@@ -202,7 +202,11 @@ That context supplies deployment and commands, setup readiness (`ready`, `config
 
 `WorkerSlots` reserves capacity before a launch or a delivery that wakes an idle worker. A human message can use one slot beyond `maxWorkers`, and wakes have priority over launches. `activeCount` supplies panel load.
 
-Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
+The Watchdog observes running Assignments without Debug. An overdue checkpoint (30 minutes without evidence or its declared review time) raises a Worker health warning, not a wake. A separate credential-free process monitors a private heartbeat pipe. On disconnect or six missed 10-second pulses it writes a local alert to stderr and `watchdog-alerts.log` in the state directory, and attempts a desktop notification on macOS/Linux. It cannot restart the host.
+
+Before creating an execution-repository PR, the Worker reports `progress` with `pending_pull` (exact branch head SHA), then reports the number. If the response is lost, only a unique open match for the original account, repository, branch, version and SHA can be bound automatically. The Engine records the receipt with the binding. Unknown outcomes never authorize a write; check the remote and report the verified number. This is a protocol, not interception of arbitrary shell commands.
+
+Launch retries, step retries, Session wakes, host interruption recovery and receipt lookups share three attempts across restarts. A committed model response resets the consecutive failure count, not the checkpoint or acceptance state. Exhaustion uses a single attention receipt for the local or Feishu channel, independent of model availability. For other origins the independent monitor alerts the operator locally without posting to a repository. A transport timeout while a job is running does not start the ordinary unattended-job timer. Automatic PR CI inputs are checked against the latest head before delivery. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
 
 `install` subscribes to Session events; `dispose` unsubscribes. A turn end normally reports waiting, except after readiness or while human action is required. Errors report failed. At startup, `resume` reports interrupted Assignments through `assignmentInterrupted` and requeues pending launches that do not wait for a person, oldest Ticket first.
 
@@ -371,6 +375,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
+| `src/watchdog/recovery.ts` | Watchdog health snapshots, waits, version fences and the persisted consecutive failure budget |
+| `src/watchdog/pull.ts` | Pending creation reports and read-only PR reconciliation through the GitHub Source |
+| `src/watchdog/heartbeat.ts`, `src/watchdog/heartbeat-monitor.ts` | Runtime heartbeat and isolated monitor for local alerts on host loss |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/executor/delegation.ts` | Manages the Worker's separate delegation Agent and routes native delegation tools and child messages |
@@ -463,6 +470,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/worker-execution.spec.ts` | Execution identity for Workers, delegation Sessions and restored subagents, with unavailable policy and lineage checks |
+| `tests/ci-watchdog.spec.ts` | Reject stale PR CI across head and execution changes |
+| `tests/heartbeat.spec.ts` | Out-of-process heartbeat, outage cycles and clean shutdown |
+| `tests/hold-watchdog.spec.ts`, `tests/pull-watchdog.spec.ts` | Held inputs, uncertain PR receipts and restart races |
 | `tests/worker-recovery.spec.ts` | Worker request retries, Session wake deduplication, cancellation, handoff and exhausted recovery |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/dispatch-token.spec.ts` | The dispatch token's creation, owner-only mode, reuse and replacement, and the exact Bearer match |

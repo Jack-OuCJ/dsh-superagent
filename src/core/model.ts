@@ -34,6 +34,8 @@ export interface Trigger {
   text: string
   channel?: ChannelRef
   url?: string
+  /** Automated observations can only reach the subscribing Assignments they were collected for. */
+  assignmentIds?: string[]
   /** Source-native details for adapters; the core never interprets them. */
   meta: Record<string, unknown>
 }
@@ -278,6 +280,16 @@ export type TicketEndBy = 'executor' | 'human'
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string; retryRequested?: true }
+/** A single outstanding create operation, not permission to perform or repeat it. */
+export interface PendingPull {
+  repository: string
+  branch: string
+  sha: string
+  account: string
+  assignment: string
+  revision: number
+  version: string
+}
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   id: string
@@ -302,6 +314,9 @@ export interface Ticket {
    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
    */
   follows?: Follow[]
+  pendingPull?: PendingPull
+  /** Verified creation receipts survive restarts and later changes to a followed PR. */
+  pullReceipts?: (PendingPull & { number: number; thread: string; verifiedAt: string })[]
   /** Optional negotiated deliverables; subscriptions alone never constitute evidence. */
   acceptance?: import('./acceptance.ts').Acceptance
   checkpoint?: import('./acceptance.ts').Acceptance['checkpoint']
@@ -367,6 +382,12 @@ export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) 
   }) || (input && (context || !trigger.threads.every(ref => thread(threadKey(ref))?.context?.includes(ticket.id))))
 }
 export const latestAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.at(-1)
+/** An Assignment id already includes the ticket identity and the execution round. */
+export function targetsAssignment(ticket: Ticket, trigger: Trigger): boolean {
+  if (!trigger.assignmentIds) return true
+  const assignment = latestAssignment(ticket)
+  return !!assignment && assignment.state !== 'ended' && trigger.assignmentIds.includes(assignment.id)
+}
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 export const latestReport = (ticket: Pick<Ticket, 'assignments'>): Assignment['report'] => ticket.assignments.findLast(assignment => assignment.report)?.report
 /**
@@ -387,4 +408,9 @@ export function waitsForPerson(ticket: Ticket): boolean {
   const report = latestAssignment(ticket)?.report
   if (!report || !holdsAutomatic(report.state)) return false
   return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
+}
+
+/** A delivery and an earlier report can share the same millisecond. Explicit holds take precedence. */
+export function deliveredSinceReport(assignment?: Assignment): boolean {
+  return !!assignment?.deliveredAt && !!assignment.report && assignment.deliveredAt >= assignment.report.at
 }

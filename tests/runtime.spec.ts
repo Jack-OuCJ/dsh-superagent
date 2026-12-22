@@ -2299,6 +2299,8 @@ it('gives the Assignment a restart starts the messages the replaced one had deli
   const inbox = (agents.get(sessionId)! as unknown as { inbox: { nextTurn: unknown[]; nextStep: unknown[] } }).inbox
   inbox.nextTurn.length = 0; inbox.nextStep.length = 0
   const next = await restart()
+  // The restarted Executor revalidates the original Feishu scope before delivery.
+  next.sources.register(feishuKind)
   await next.ready; await next.idle()
   expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'running'])
   expect(sent()).toBe(2)

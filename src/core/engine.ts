@@ -37,6 +37,10 @@ export class Engine {
     this.intake = new Intake(options, this.tickets)
   }
 
+  recordPullCreation(ticketId: string, pending: NonNullable<Ticket['pendingPull']>, receipt?: { number: number; thread: string }): void {
+    this.repo.atomic(() => this.tickets.recordPullCreation(ticketId, pending, receipt))
+  }
+
   recordAcceptance(ticketId: string, next: NonNullable<Ticket['acceptance']>): void {
     this.repo.atomic(() => this.tickets.recordAcceptance(ticketId, next))
   }
@@ -179,6 +183,10 @@ export class Engine {
 
   // The Executor
 
+  inputDiscarded(ticketId: string, assignmentId: string, inputId: string): void {
+    this.repo.atomic(() => this.assignments.discarded(ticketId, assignmentId, inputId))
+  }
+
   /**
    * The Executor's fact that an Assignment runs; the Inputs that wait for it go out.
    * @throws UserError when the ticket is unknown.
@@ -288,5 +296,5 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
-export type EngineForExecutor = Pick<Engine, 'wake' | 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'recordReview' | 'recordAcceptance' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository' | 'reply'>
+export type EngineForExecutor = Pick<Engine, 'wake' | 'assignmentStarted' | 'inputDiscarded' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+  | 'assignmentInterrupted' | 'recordPullCreation' | 'recordReview' | 'recordAcceptance' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository' | 'reply'>
