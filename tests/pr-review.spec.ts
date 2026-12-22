@@ -369,7 +369,8 @@ it.each([{ state: 'CLOSED' }, { isDraft: true }, { mergeStateStatus: 'BLOCKED' }
 it.each([
   { shared: false, text: '确认合并 #42' }, { shared: true, text: '确认合并 #42' },
   { shared: true, text: '确认合并 #42 并部署到测试环境' },
-])('confirms a Dispatcher report only with a real user reply: %j', async ({ shared, text }) => {
+  { shared: true, direct: true, text: '确认合并 #42 并部署到测试环境' },
+])('confirms a Dispatcher report only with a real user reply: %j', async ({ shared, text, direct }) => {
   install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
   await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
   await h.controller.create({ sessionId: 'dispatcher' })
@@ -381,13 +382,22 @@ it.each([
   const dispatcher = () => h.deliveries.mock.calls.flatMap(([message]) => message.sessionId === 'dispatcher' ? [message.text] : [])
   expect(dispatcher()).toEqual([expect.stringContaining('评分 96')])
   if (shared) {
-    const other = await h.acceptedTicket(feishu('10', '另一个工单'))
-    h.runtime.engine.bindThread(other.ticket.id, { source: LOCAL, id: request.thread.slice('local:'.length) }, false)
-    const message = await answer.run('dispatcher', { ticket_id: other.ticket.id, text: '开发对话' })
+    const thread = { source: LOCAL, id: request.thread.slice('local:'.length) }
+    const foreign = await h.acceptedTicket(feishu('10', '另一个工单'))
+    h.runtime.engine.bindThread(foreign.ticket.id, thread, false)
+    expect(await answer.run('dispatcher', { ticket_id: foreign.ticket.id, text: '开发对话' })).toHaveProperty('refused')
+    const dev = await dispatch.run('dispatcher', { title: '开发', body: '修复页脚' })
+    await h.runtime.idle()
+    const accepted = await h.route({ kind: 'accept', trigger_id: dev.trigger_id, title: '开发', session_title: '开发',
+      branch: 'fix/footer', worktree_name: 'footer', acknowledgement: '修复页脚。' })
+    await h.runtime.idle()
+    const id = (accepted.ticket as { ticket_id: string }).ticket_id
+    h.runtime.engine.bindThread(id, thread, false)
+    const message = await answer.run('dispatcher', { thread: request.thread, ticket_id: id, text: '开发对话' })
     if (!('trigger_id' in message)) throw new Error(message.refused)
-    expect(message.delivered_to.map(item => item.ticket_id)).toEqual([other.ticket.id])
+    expect(message.delivered_to.map(item => item.ticket_id)).toEqual([id])
   }
-  const args = { ticket_id: audit.id, text }
+  const args = { ticket_id: audit.id, text, direct }
   const invented = await answer.run('dispatcher', args)
   if (!('trigger_id' in invented)) throw new Error(invented.refused)
   await expect(h.runTool(audit.session, merge, { trigger_id: invented.trigger_id })).rejects.toThrow(/confirmation/)
@@ -413,6 +423,10 @@ it.each([
   await h.runtime.sendReplies()
   expect(dispatcher()).toEqual([expect.stringContaining('评分 96'),
     ...text.includes('部署') ? [expect.stringContaining('未配置部署入口')] : [], expect.stringContaining('已合并')])
+  if (direct) {
+    expect(await answer.run('dispatcher', { ...args, text: '继续之前的开发。' })).toMatchObject({ refused: expect.any(String) })
+    expect((await h.api('GET', `tickets/${audit.id}`)).body.assignments).toHaveLength(1)
+  }
 })
 
 it('tracks the review before its first report, including a merge during review', async () => {

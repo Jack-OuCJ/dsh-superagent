@@ -166,6 +166,11 @@ export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Se
   }
   return effects
 }
+/** Dispatcher continuations always require the current owner, including follow-up Mandates. */
+export function mayContinueDispatch(settings: Settings, sources: SourceScope, mandate: Mandate): boolean {
+  return !settings.paused && !!allowedSender(settings, mandate.actor) && settingsPolicy(settings, sources).revalidate(mandate)
+}
+
 /** Build the active Policy for gating incoming Triggers and revalidating existing Ticket Mandates. */
 export function settingsPolicy(settings: Settings, sources: SourceScope): Policy {
   const version = policyVersion(settings)

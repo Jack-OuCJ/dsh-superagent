@@ -1,3 +1,4 @@
+import { dispatcherTools } from '../src/dispatcher.ts'
 import { registerWorktrees } from './fixtures/delivery.ts'
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -149,9 +150,11 @@ async function localDispatch(h: Host) {
 const repositoryOf = (h: Host, id: string) =>
   h.runtime.ticketEnvironment(h.runtime.store.tickets.get(id)!).find(item => item.key === 'DSH_SUPERAGENT_GITHUB_REPOSITORY')?.value
 
-async function deliveryFixture() {
+async function deliveryFixture(dispatcher?: string) {
   const gh = fakeGithub(), h = await start(gh), dispatch = await localDispatch(h)
-  const trigger = await dispatch('Update widgets and docs together')
+  const title = 'Update widgets and docs together'
+  const trigger = dispatcher ? (await dispatcherTools(h.runtime)[0].run(dispatcher, { title, body: title })).trigger_id : await dispatch(title)
+  await h.runtime.idle()
   const { ticket: card } = await h.route(acceptArgs(trigger, 'pair')) as { ticket: { ticket_id: string } }
   await h.runtime.idle()
   const id = card.ticket_id, session = `worker-${id}`
@@ -173,6 +176,38 @@ async function deliveryFixture() {
 }
 
 describe('GitHub multi-repository Runtime', () => {
+  it('keeps both registered #42s distinct for Dispatcher reads and checks both heads before continuation', async () => {
+    const { h, id, gh, register, bind, read } = await deliveryFixture('dispatcher')
+    register()
+    for (const repo of REPOSITORIES) await bind(repo)
+    const [, reply, list] = dispatcherTools(h.runtime)
+    const query = () => list.run('dispatcher', { ticket_id: id })
+    const follow = () => reply.run('dispatcher', { ticket_id: id, text: 'Continue with both changes.' })
+    expect(await query()).toMatchObject({ pulls: REPOSITORIES.map(repository => ({ repository, number: 42, head_sha: 'a'.repeat(40) })) })
+    expect(await follow()).toMatchObject({ delivered_to: [{ ticket_id: id }] })
+    gh.details.get(`${SECONDARY}/pulls/42`)!.head.sha = 'b'.repeat(40)
+    await poll(h)
+    expect(await read()).toMatchObject({ acceptance: { items: [{ pull: { sha: 'a'.repeat(40) } }, { pull: { sha: 'b'.repeat(40) }, evidence: [] }] } })
+    expect(await follow()).toMatchObject({ refused: expect.stringMatching(/baseline/) })
+  })
+
+  it('keeps a replaced PR in history without using it as a continuation baseline', async () => {
+    const { h, id, gh, register, bind, submit } = await deliveryFixture('dispatcher')
+    register(); await bind(SECONDARY)
+    const old = gh.details.get(`${SECONDARY}/pulls/42`)!
+    const current = pull(SECONDARY, 43, 'agent-bot', old.head.ref)
+    current.head.sha = 'c'.repeat(40)
+    gh.details.set(`${SECONDARY}/pulls/43`, current)
+    await submit({ item: { id: 'new-docs', replaces: 'docs', repository: SECONDARY, criterion: 'updated', endpoint: 'merged' } }, 43)
+    const [, reply, list] = dispatcherTools(h.runtime)
+    old.head.sha = 'b'.repeat(40)
+    const follow = () => reply.run('dispatcher', { ticket_id: id, text: 'Continue with the replacement.' })
+    expect(await follow()).toMatchObject({ delivered_to: [{ ticket_id: id }] })
+    expect(await list.run('dispatcher', { ticket_id: id })).toMatchObject({ pulls: [{ number: 42 }, { number: 43 }] })
+    current.head.sha = 'd'.repeat(40)
+    expect(await follow()).toMatchObject({ refused: expect.stringMatching(/baseline/) })
+  })
+
   it('rehashes a registered local artifact before accepting ready', async () => {
     const { h, id, session, submit } = await deliveryFixture()
     const local = join(realpathSync(h.directory), 'local-artifacts')
@@ -340,12 +375,24 @@ describe('GitHub multi-repository Runtime', () => {
     await expect(submit({ change: { ...change, trigger } })).rejects.toThrow(/follow-up/)
     await expect(submit({ change: { ...change, requirement: 'Deploy now' } })).rejects.toThrow(/follow-up/)
     await expect(submit({ change: { ...change, requirement: 'change widget color' } })).rejects.toThrow(/follow-up/)
+    const other = await h.acceptedTicket(feishu('busy', 'Another build'))
+    const build = (owner: string, body: () => unknown) => h.ctx.waterfall('tools/execute', {
+      agent: h.agents.get(owner), name: 'bash', arguments: { command: 'pnpm build' }, signal: new AbortController().signal,
+    } as never, (async () => ({ value: await body() })) as never)
+    const done = Promise.withResolvers<void>(), stale = vi.fn()
+    const running = build(other.sessionId, () => done.promise)
+    const queued = build('delegate', stale)
     await submit({ change })
     expect(await gate()).toMatchObject({ kind: 'deny' })
     await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'delegate',
       text: expect.stringContaining('Only change widget color') })))
     h.step('delegate')
     expect(await gate()).toMatchObject({ kind: 'allow' })
+    // Reading the change does not make an already queued command current.
+    done.resolve()
+    await running
+    await expect(queued).rejects.toMatchObject({ code: 'heavyJobStale' })
+    expect(stale).not.toHaveBeenCalled()
     const older = localReply('Earlier choice', origin.threads[0]!.id, '', new Date(Date.parse(reply.at) - 100).toISOString(), 'backfilled')
     h.runtime.receive(older); await h.runtime.idle(); h.step(session)
     await expect(submit({ change: { ...change, revision: 2, trigger: older.id, requirement: older.text } })).rejects.toThrow(/stale/i)
