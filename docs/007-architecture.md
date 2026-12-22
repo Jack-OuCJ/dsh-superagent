@@ -257,7 +257,7 @@ Each model request binds the Session to the current prompt revision. The revisio
 ## Dependency rules
 
 - **Explicit, narrow dependencies.** Each class receives an interface that names what it uses, mostly as `Pick` types of other classes: `ExecutorHost`, `AssessorHost`, `SessionsHost`, `SettingsHost`, `SetupHost`, `PassesHost` and `OutboxHost` for the core classes, and `HttpHost`, `MainToolsHost`, `ExecutorToolsHost`, `ResourceHost`, `LinkHost` and `SourceContextDeps` for the glue, with the Engine as the `Pick` of the role that calls it. The Runtime passes itself only behind such an interface. A Source plugin injects the `orchestrator` service, which its type names as a `SourceHost`: the registry and `context(kind)`; its kind's code sees only its `SourceContext`.
-- **What may import what.** `src/core` imports nothing outside itself apart from Node's hashing, and does no I/O. `src/sources` imports nothing from `src/app`. The panel imports only types from the host side, and the plain values of `src/admission.ts`, `src/limits.ts`, `src/setup.ts`, `src/navigation.ts`, `src/sources/host.ts`, `src/core/errors.ts`, `src/core/reasons.ts` and the filter lists of `src/app/api.ts`.
+- **What may import what.** `src/core` imports nothing outside itself apart from Node's hashing, and does no I/O. `src/sources` imports nothing from `src/app`. The panel imports only types from the host side, and the plain values of `src/admission.ts`, `src/limits.ts`, `src/feedback-history.ts`, `src/setup.ts`, `src/navigation.ts`, `src/sources/host.ts`, `src/core/errors.ts`, `src/core/reasons.ts` and the filter lists of `src/app/api.ts`.
 - **One writer per state.** Each kind of state has one writer, and the others read it or ask that writer.
 
   | State | Writer |
@@ -319,6 +319,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/index.ts` | The core's exports |
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
 | `src/cleanup-settings.ts` | Retention and scan interval validation shared by the panel and Runtime |
+| `src/feedback-history.ts` | Shared incident window and failed sample exclusions for the panel and host |
+| `src/app/feedback.ts`, `feedback-review.ts` | Optimization histories behind GET and POST `feedback/:id`. Only a confirmed scope can produce a local dispatch. |
 | `src/app/cleanup.ts` | Schedules scans, binds one-use confirmations to previews and records each cleanup step by Ticket and end time |
 | `src/app/cleanup-worker.ts`, `cleanup-workspace.ts` | Check Worker ownership, activity and pull requests before authorizing one workspace operation at a time |
 | `src/app/cleanup-history.ts` | Reads archived Worker conversations without starting an Agent or recreating a workspace |
@@ -404,6 +406,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
+| `src/client/feedback-actions.tsx`, `feedback-review.tsx` | Case identity, explicit decisions, manual merge receipts and comparison of follow-up reports against the expected workflow. |
 | `src/client/feedback.tsx`, `feedback-report.ts`, `feedback-demo.ts` | Engineering review on the overview. Open one authorized, de-identified `pilot.py` JSON report and optionally matching `aggregate.py` replay files together (up to 101 files, 8 MiB total). The panel reads them in memory, shows the report's decision and separate candidate signals, and discards the selection on close or navigation. Replay examples replace the selection with synthetic data. |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
@@ -478,7 +481,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the Worker execution environment, the plugin entry |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
-| `tests/panel-feedback.spec.tsx` | Local report selection, deployment timing, verification and sample gaps, candidate thresholds and read-only replay navigation |
+| `tests/feedback-runtime.spec.ts`, `feedback-review.spec.ts` | Optimization decisions, Ticket ownership and replay across restarts |
+| `tests/panel-feedback.spec.tsx` | Scoped confirmation, follow-up comparison, local report selection, deployment timing, verification and sample gaps, candidate thresholds and read-only replay navigation |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |

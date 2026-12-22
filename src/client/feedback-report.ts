@@ -56,6 +56,12 @@ export function value(p: Period, metric: typeof efficiency[number]) {
 }
 export type Report = z.infer<typeof report>
 
+export async function fingerprint(input: unknown) {
+  const bytes = new TextEncoder().encode(JSON.stringify(input))
+  const hash = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('')
+}
+
 export async function openReport(files: File[]): Promise<Report> {
   if (files.length > 101 || files.reduce((sum, file) => sum + file.size, 0) > 8 * 1024 * 1024) throw new Error('Oversized report')
   const data: unknown[] = await Promise.all(files.map(async file => JSON.parse(await file.text())))
@@ -103,4 +109,20 @@ export function signals(report: Report, group: Group) {
   const events = [...evidence.values()]
   const affected = new Set(events.filter(e => e.extra && window.has(e.ticket)).map(e => e.ticket)).size
   return { events, changes, regressions, affected, recurring: window.size === rules.window && last.clockTrusted !== false && affected >= rules.recurrence }
+}
+
+/** Report-wide safety takes precedence, but cannot identify the cause of an incident. */
+export function reportSafety(report: Report) {
+  const audits = report.groups.flatMap(g => g.periods.map(p => p.M7))
+  if (report.outside) audits.push(report.outside.M7)
+  const delivered = audits.reduce((n, audit) => n + audit.delivered, 0)
+  const verified = audits.reduce((n, audit) => n + audit.verified, 0)
+  const paused = report.violations.length > 0 || report.decision === 'pause' || verified < delivered
+    || !!report.outside?.missingVerification.length || report.groups.some(g => g.periods.some(periodIncident))
+  return { delivered, verified, paused }
+}
+
+export function periodIncident(p: Period) {
+  return !!(p.M7.verified < p.M7.delivered || p.missingVerification.length || p.missingReview.length
+    || p.incomplete?.length || p.escapes.length || p.M11)
 }

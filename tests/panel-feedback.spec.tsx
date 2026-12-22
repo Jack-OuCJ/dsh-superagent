@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
+import { webcrypto } from 'node:crypto'
 import { act } from 'react'
-import { expect, it } from 'vitest'
+import { beforeEach, expect, it } from 'vitest'
 import type { Period } from '../src/client/feedback-report.ts'
-import { all, click, field, mount, settle, text, usePanel } from './fixtures/panel.tsx'
+import { all, click, field, find, mount, settle, text, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
+beforeEach(() => { Object.defineProperty(crypto, 'subtle', { configurable: true, value: webcrypto.subtle }) })
 const asOf = '2026-04-12T00:00:00Z'
 const cuts = [1, 2, 3, 4].map(month => `2026-0${month}-01T00:00:00Z`)
 function period(workflow: string, prefix: string, valid = 10): Period {
@@ -171,4 +173,133 @@ it('opens a separate review dialog with consistent query counts and readable dep
   expect(text()).toContain('到期未启动')
   expect(text()).toContain('资源忙')
   expect(text()).not.toContain('noCohort')
+})
+
+function regression() {
+  const report = cohort()
+  for (const [i, p] of report.groups[0]!.periods.entries()) {
+    p.M1 = i ? 800000 : 600000
+    p.M11 = 0
+  }
+  return { ...report, decision: 'hold', shortfalls: ['M1'], gaps: [] }
+}
+async function advice() {
+  await mount()
+  await load(regression())
+  await click('建议')
+}
+
+it('requires an explicit scope and confirmation, never treating evidence or reading advice as a dispatch', async () => {
+  await advice()
+  expect(text()).toMatch(/OPT-[0-9a-f]{64}/)
+  expect(find('确认范围并派单')).toHaveProperty('disabled', true)
+  await type(field('实施范围'), '减少构建等待')
+  expect(server.requests.every(r => r.method === 'GET')).toBe(true)
+  await click('确认范围并派单')
+  const posts = server.requests.filter(r => r.method === 'POST')
+  expect(posts).toHaveLength(1)
+  expect(posts[0]?.body).toMatchObject({ action: 'confirm', confirmed: true, scope: '减少构建等待', asOf })
+  expect(JSON.stringify(posts)).not.toContain('event-C0')
+  expect(text()).toContain('等待派单结果')
+})
+
+it('keeps merge, observed workflow, gaps, quality incidents and resampling distinct under one linked Ticket', async () => {
+  await advice()
+  await type(field('已有工单编号'), 't1')
+  await click('关联工单')
+  await click('历史')
+  expect(text()).toContain('实施工单 · t1')
+  await type(field('合入版本'), 'revision-42')
+  await type(field('预期流程指纹'), 'v3')
+  await type(field('合入时间（含时区）'), '2026-04-15T10:00:00Z')
+  await click('登记合入')
+  expect(text()).toContain('尚未证实启用')
+  expect(text()).not.toContain('建议保留')
+  const periods = [period('new', 'D'), period('v3', 'E'), period('v3', 'F')]
+  for (const [i, p] of periods.entries()) {
+    p.M11 = 0
+    if (i) { p.M1 = 450000; p.M2 = 700000; p.M3 = 24 }
+    p.M4 = { perTicket: 2 - i, perJob: (2 - i) / 2 }
+    p.M5 = Object.fromEntries(p.rows.map(row => [row.ticket, 0.01]))
+  }
+  const next = { ...regression(), decision: 'expand', shortfalls: [], asOf: '2026-08-20T00:00:00Z',
+    cuts: [4, 5, 6, 7].map(month => `2026-0${month}-01T00:00:00Z`), groups: [{ key: ['feature', 'L2', 'model-a'], periods }] }
+  const review = async (value: unknown, expected: string) => {
+    const input = field<HTMLInputElement>('打开后续报告')
+    Object.defineProperty(input, 'files', { configurable: true, value: [new File([JSON.stringify(value)], 'followup.json')] })
+    await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })) })
+    await settle()
+    expect(all('[role="status"]').some(el => el.textContent?.includes(expected))).toBe(true)
+    await click('追加复核记录')
+  }
+  const unused = periods.map((p, i) => i ? { ...p, workflow: 'different' } : p)
+  await review({ ...next, groups: [{ ...next.groups[0], periods: unused }] }, '尚未证实启用')
+  await review({ ...next, decision: 'extend', gaps: ['quality'] }, '延长观察')
+  await review({ ...next, groups: [{ ...next.groups[0], periods: periods.map(p => ({ ...p, M5: {} })) }] }, '延长观察')
+  await review(next, '建议保留')
+  await review({ ...next, decision: 'hold', shortfalls: ['M1'] }, '建议调整')
+  const reused = periods.map((p, i) => i ? period('v3', 'C') : p).map(p => ({ ...p, M11: 0 }))
+  await review({ ...next, groups: [{ ...next.groups[0], periods: reused }] }, '尚未证实启用')
+  await review({ ...next, decision: 'pause', violations: ['escapes'] }, '延长观察')
+  await review({ ...next, outside: { M7: { delivered: 2, verified: 1, rate: 0.5 }, missingVerification: [] } }, '延长观察')
+  await review({ ...next, decision: 'hold', shortfalls: ['M6'], groups: [{ ...next.groups[0], shortfalls: ['M6'] }] }, '建议暂停并回退')
+  const mixed = periods.map((p, i) => i === 1 ? { ...p, total: 11, incomparable: ['old-ticket'], missingVerification: ['old-ticket'],
+    excluded: [{ ticket: 'old-ticket', workflow: 'new' }], M7: { verified: 10, delivered: 11, rate: 10/11 } } : p)
+  await review({ ...next, decision: 'pause', violations: ['missingVerification'], groups: [{ ...next.groups[0], periods: mixed }] }, '延长观察')
+  for (const ticket of ['E0', 'new-excluded']) {
+    const currentFailure = mixed.map((p, i) => i === 1 ? { ...p, total: 12, missingVerification: [ticket],
+      excluded: [...p.excluded ?? [], { ticket: 'new-excluded', workflow: 'v3' }] } : p)
+    await review({ ...next, decision: 'pause', violations: ['missingVerification'], groups: [{ ...next.groups[0], periods: currentFailure }] }, '建议暂停并回退')
+  }
+  const failed = periods.map((p, i) => i === 2 ? { ...p, M11: 1, escapes: ['incident'] } : p)
+  await review({ ...next, decision: 'pause', violations: ['escapes'], groups: [{ ...next.groups[0], periods: failed }] }, '建议暂停并回退')
+  await review(next, '独立复核并重新采样')
+  await click('异常'); await click('历史')
+  for (const label of ['revision-42', '建议保留', '延长观察', '建议调整', '建议暂停并回退']) expect(text()).toContain(label)
+  expect(server.requests.some(r => (r.body as { action?: string })?.action === 'confirm')).toBe(false)
+})
+
+it('does not dispatch or offer confirmation from simulated, untraceable or incomplete candidates', async () => {
+  await mount()
+  const emptyRefs = regression()
+  emptyRefs.groups[0]!.periods[1]!.rows[0]!.refs = []
+  for (const item of [{ ...regression(), gaps: ['simulation'] }, { ...regression(), gaps: ['quality'] }, emptyRefs]) {
+    await load(item)
+    await click('建议')
+    expect(all('button').some(el => el.textContent === '确认范围并派单')).toBe(false)
+    expect(server.requests.some(r => r.path.includes('feedback/'))).toBe(false)
+  }
+})
+
+it('lets a nine-of-ten quality incident link remediation independently of efficiency sampling', async () => {
+  await mount()
+  const last = { ...period('new', 'C', 9), missingVerification: ['gap'], M7: { delivered: 10, verified: 9, rate: 0.9 } }
+  await load({ ...cohort(last), decision: 'pause', violations: ['missingVerification'] })
+  await click('建议')
+  expect(find('关联工单')).toBeDefined()
+  expect(text()).not.toContain('确认范围并派单')
+})
+
+it('keeps recurrence and trend decisions separate even if both affect M4', async () => {
+  await mount()
+  const report = regression()
+  for (const [i, p] of report.groups[0]!.periods.entries()) p.M4.perTicket = i ? 3 : 2
+  const replays = [1, 2, 3].map(i => ({ sample: { ticket: `C${i}`, workflow: 'new', collector: 'v2', refs: [`event-C${i}`] },
+    segments: [{ jobs: [{ job: 'job', mode: 'background', queries: [{ call: 'call', trigger: 'none', result: 'extra', terminal: true }] }] }] }))
+  await load({ ...report, replays })
+  await click('M4 多余查询 / 单'); await click('建议')
+  await click('继续观察')
+  await click('连续退化'); await click('忽略建议')
+  expect(new Set(server.requests.filter(r => r.method === 'POST').map(r => r.path)).size).toBe(2)
+})
+
+it('retains corrected verification evidence from the first trial even when the ratio is unchanged', async () => {
+  await mount()
+  for (const ticket of ['X', 'Y']) {
+    const report = cohort()
+    report.groups[0]!.periods[1]!.missingVerification = [ticket]
+    await load({ ...report, decision: 'pause' })
+    await click('M7 最终验证覆盖率'); await click('建议'); await click('继续观察')
+  }
+  expect(new Set(server.requests.filter(r => r.method === 'POST').map(r => (r.body as { evidence: string }).evidence)).size).toBe(2)
 })
