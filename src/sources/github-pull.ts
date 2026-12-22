@@ -126,14 +126,32 @@ export function matchesPendingPull(ctx: SourceContext, pending: PendingPull, pr:
     && agentPull(pr, ctx.deployment, scope) && pullInScope(ctx, pr, scope)
 }
 
-/** Query just this head. Unlike normal polling, a malformed page must not turn ambiguity into a unique match. */
-export async function findPendingPull(ctx: SourceContext, pending: PendingPull, signal: AbortSignal): Promise<Pull | undefined> {
+/** Query just this head. Unlike normal polling, malformed or missing pages cannot prove absence or uniqueness. */
+async function pendingHead(ctx: SourceContext, pending: PendingPull, signal: AbortSignal, state: 'open' | 'all') {
   const head = encodeURIComponent(`${pending.repository.split('/')[0]}:${pending.branch}`)
   const schema = PullSchema.extend({ number: z.int().positive() })
-  const pages = await ctx.commands.withSignal(signal).api(z.array(z.array(schema)),
-    `pulls?state=open&head=${head}&per_page=100`, '--paginate', '--slurp')
-  const matches = pages.flat().filter(pr => matchesPendingPull(ctx, pending, pr))
+  const pages = await ctx.commands.withSignal(signal).api(z.array(z.array(schema)).min(1),
+    `pulls?state=${state}&head=${head}&per_page=100`, '--paginate', '--slurp')
+  return pages.flat()
+}
+
+export async function findPendingPull(ctx: SourceContext, pending: PendingPull, signal: AbortSignal): Promise<Pull | undefined> {
+  const pulls = await pendingHead(ctx, pending, signal, 'open')
+  const matches = pulls.filter(pr => matchesPendingPull(ctx, pending, pr))
   return matches.length === 1 ? matches[0] : undefined
+}
+
+/** A correction needs positive evidence of absence, not merely failure to identify one unique PR. */
+export async function pendingPullAbsent(ctx: SourceContext, ticket: Ticket, pending: PendingPull, signal: AbortSignal) {
+  // A creation may already have closed. Treat that history as inconclusive, not a missing PR.
+  const pulls = await pendingHead(ctx, pending, signal, 'all')
+  if (!pulls.length) return true
+  // A different SHA alone may just mean the unacknowledged PR was pushed again.
+  // Ignore only known owned PRs: polling cannot add a binding during a pending creation.
+  const owned = new Set(ticket.follows?.filter(f => f.own && !f.closed).map(f => f.thread))
+  const sha = pulls[0]!.head.sha
+  return /^[a-f0-9]{40}$/.test(sha) && sha !== pending.sha && pulls.every(pr =>
+    matchesPendingPull(ctx, { ...pending, sha }, pr) && owned.has(pullFact(ctx, pr).thread))
 }
 /**
  * True when a branch belongs to the ticket: it is the branch recorded for the ticket, such as `fix/workdir-injection`, or its last

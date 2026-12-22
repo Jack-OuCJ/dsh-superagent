@@ -1,7 +1,7 @@
 import { ArtifactMismatch } from '../executor/repositories.ts'
 import { isDeepStrictEqual } from 'node:util'
 import { applyAcceptance, artifactInvalidated, observeAcceptance, requiredIds, type AcceptanceUpdate, type PullFact } from '../core/acceptance.ts'
-import { UserError, followupOwners, liveTicket, threadKey, type Ticket } from '../core/index.ts'
+import { UserError, followupOwners, liveTicket, missingDeliveries, runningAssignment, threadKey, type PendingPull, type Ticket } from '../core/index.ts'
 import { chooseExecutionRepository, claimPull, pullFact, readPull } from '../sources/github-pull.ts'
 import { githubRepositoryScope } from '../sources/github-trigger.ts'
 import type { SourceContext } from '../sources/host.ts'
@@ -45,7 +45,7 @@ function verifiedRelease(store: Storage, grant: Release) {
 
 function refused(reason: string) { return new UserError('notAdmissible', { reason }) }
 
-function scoped(ctx: SourceContext, ticket: Ticket, repository: string): SourceContext {
+export function deliveryGithub(ctx: SourceContext, ticket: Ticket, repository: string): SourceContext {
   const origin = ctx.triggers.get(ticket.origin.triggerId), ref = origin?.threads[0]
   if (!origin) throw refused('Unknown delivery origin')
   const choice = chooseExecutionRepository(ctx.deployment, origin, ref && ctx.threads.get(threadKey(ref)), repository)
@@ -55,17 +55,36 @@ function scoped(ctx: SourceContext, ticket: Ticket, repository: string): SourceC
   return { ...ctx, repositoryScope: scope, commands: scope.legacyKeys ? ctx.commands : ctx.commands.forRepository(scope.repository) }
 }
 
+export function checksFullPlan(update: AcceptanceUpdate | undefined, ready: boolean) {
+  return ready || !!update?.seal || !!update?.integration
+}
+
 /** Read only the requested binding, or refresh the version set before accepting evidence or a final result. */
 export async function prepareAcceptance(host: ExecutorToolsHost, ticket: Ticket, update: AcceptanceUpdate | undefined,
-  number: number | null | undefined, ready: boolean, signal: AbortSignal) {
+  number: number | null | undefined, ready: boolean, signal: AbortSignal, creating = false) {
+  const staged = ticket.pendingPull?.delivery
+  if (number && staged) {
+    if (!isDeepStrictEqual(staged.item, update?.item) || (staged.integrationRequired !== undefined
+      && update?.integrationRequired !== undefined && update.integrationRequired !== staged.integrationRequired)) {
+      throw refused('Confirm the pending PR with the same delivery declaration')
+    }
+    update = { ...update, integrationRequired: staged.integrationRequired ?? update?.integrationRequired }
+  }
   let previous = ticket.acceptance
   if (!update && !previous) return
   if (ticket.review || ticket.releaseId || !ticket.execution || ticket.mandate.strength !== 'explicit') throw refused('Expected an explicit development ticket')
   const item = update?.item
   if (item?.endpoint === 'artifact' && item.repository.includes('/')) throw refused('A local artifact requires its registered local name')
-  if (!!number !== (!!item && item.endpoint !== 'artifact')) throw refused('Bind each PR with its delivery item and pr_number')
+  let delivery: PendingPull['delivery']
+  if (creating && update) {
+    if (!item || item.endpoint === 'artifact' || Object.keys(update).some(key => key !== 'item' && key !== 'integrationRequired')) {
+      throw refused('Register pending_pull only with a PR delivery item and optional integrationRequired')
+    }
+    delivery = { ...update, item }
+  } else if (!!number !== (!!item && item.endpoint !== 'artifact')) throw refused('Bind each PR with its delivery item and pr_number')
   const targets = new Map<string, { repository: string; number?: number; artifact?: string; fingerprint?: string }>()
-  const refresh = previous && (ready || update?.integration || update?.seal) ? requiredIds(previous) : new Set<string>()
+  const fullPlan = checksFullPlan(update, ready)
+  const refresh = previous && fullPlan ? requiredIds(previous) : new Set<string>()
   const joint = update?.integration ?? (ready && previous?.integrationRequired ? previous.integration : undefined)
   for (const stamp of joint?.versions ?? []) refresh.add(stamp.id)
   // A new dependency can promote a formerly optional prerequisite into the required set.
@@ -77,9 +96,13 @@ export async function prepareAcceptance(host: ExecutorToolsHost, ticket: Ticket,
     }
   }
   if (item) targets.set(item.id, { ...item, ...number && { number } })
+  const authorize = (current: Ticket) => {
+    if (host.permitted?.(current) !== true) throw refused('No active development assignment authorized for delivery')
+  }
+  if (targets.size) authorize(ticket)
   const reads: { id: string; github: SourceContext; pull: Awaited<ReturnType<typeof readPull>>; fact: PullFact }[] = []
   for (const [id, target] of targets) {
-    const github = target.number ? scoped(host.github, ticket, target.repository) : undefined
+    const github = target.number || delivery ? deliveryGithub(host.github, ticket, target.repository) : undefined
     if (!host.verifyDelivery) throw refused('Workspace verification unavailable')
     if (!github && (!target.artifact || !target.fingerprint)) throw refused('A local artifact requires a path and SHA-256')
     try {
@@ -113,11 +136,21 @@ export async function prepareAcceptance(host: ExecutorToolsHost, ticket: Ticket,
       reads.push({ id, github, pull, fact })
     }
   }
-  return () => {
+  // The receipt and the plan must use the same scoped read, even when other items were refreshed.
+  const binding = reads.find(read => read.id === item?.id)
+  const commit = () => {
     const { store } = host
     const current = store.tickets.get(ticket.id)
     if (!current || !liveTicket(current) || !isDeepStrictEqual(current.acceptance, previous)
       || !isDeepStrictEqual(current.execution, ticket.execution)) throw refused('Delivery changed during verification; re-read the ticket')
+    if (targets.size) authorize(current)
+    if (delivery) {
+      if (runningAssignment(current)?.id !== runningAssignment(ticket)?.id || !isDeepStrictEqual(current.mandate, ticket.mandate)) {
+        throw refused('Assignment changed during verification; re-read the ticket')
+      }
+      deliveryGithub(host.github, current, delivery.item.repository)
+      return previous
+    }
     if ((ready || update?.seal || update?.evidence || update?.integration || update?.change) && current.inputs.some(input =>
       input.kind === 'trigger' && input.human && !input.context && (input.readAt === null || current.undelivered.includes(input.id)))) {
       throw refused('Unread follow-up; reconcile the current requirements before reporting evidence')
@@ -140,17 +173,24 @@ export async function prepareAcceptance(host: ExecutorToolsHost, ticket: Ticket,
         if (!last || last.at >= trigger.at || position(prior.trigger) >= position(trigger.id)) throw refused('Stale requirement follow-up')
       }
     }
-    let next = previous, binding: PullFact | undefined
-    for (const { id, github, pull, fact } of reads) {
-      scoped(host.github, current, fact.repository)
+    let next = previous
+    for (const { github, pull, fact } of reads) {
+      deliveryGithub(host.github, current, fact.repository)
       const bound = current.follows?.some(follow => follow.thread === fact.thread)
       if (fact.state !== 'open' && !bound) throw refused('Cannot bind a closed PR')
       const refusal = claimPull(github, ticket.id, pull, true)
       if (refusal) throw refused(refusal)
-      if (item?.id === id) binding = fact
     }
-    if (update) next = applyAcceptance(next, update, binding)
+    // Repair only a missing, already owned obligation. Never open a sealed plan to unrelated items.
+    if (next?.sealed && binding && item && !item.replaces && item.required !== false
+      && missingDeliveries(current, next).some(f => f.thread === binding.fact.thread)) {
+      next = applyAcceptance({ ...next, sealed: false }, { ...update, seal: true }, binding.fact)
+    } else if (update) next = applyAcceptance(next, update, binding?.fact)
     if (!next) throw refused('Missing delivery plan')
+    if (fullPlan && (next.items.length || next.integrationRequired)) {
+      const [missing] = missingDeliveries(current, next)
+      if (missing) throw refused(`Register a delivery item for ${missing.thread} before joint verification or sealing the plan`)
+    }
     const evidence = update?.evidence
     if (evidence?.kind === 'deployment') {
       const grant = host.release?.completed?.(evidence.receipt)
@@ -164,4 +204,5 @@ export async function prepareAcceptance(host: ExecutorToolsHost, ticket: Ticket,
     host.engine.recordAcceptance(ticket.id, next)
     return next
   }
+  return { commit, delivery, binding }
 }

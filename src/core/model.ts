@@ -291,6 +291,8 @@ export interface PendingPull {
   assignment: string
   revision: number
   version: string
+  /** Staged terms, not a bound delivery. Absent for execution-repository-only creates. */
+  delivery?: import('./acceptance.ts').PendingDelivery
 }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
@@ -343,6 +345,25 @@ export interface Ticket {
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
+
+/** Older tickets could seal a plan after binding a PR without its delivery item. */
+export function missingDeliveries(ticket: Ticket, plan = ticket.acceptance): Follow[] {
+  if (!plan) return []
+  const planned = new Set(plan.items.map(item => item.pull?.thread))
+  return ticket.follows?.filter(follow => follow.own && !planned.has(follow.thread)) ?? []
+}
+
+export function visibleAcceptance(ticket: Ticket): Ticket['acceptance'] {
+  const plan = ticket.acceptance
+  if (!plan || (!ticket.pendingPull && !missingDeliveries(ticket).length)) return plan
+  // Preserve the stored receipt, but it does not cover the full set of deliveries.
+  const { integration: _incomplete, ...visible } = plan
+  return plan.status === 'met' ? { ...visible, status: 'pending', partial: true } : visible
+}
+
+export function deliveriesMet(ticket: Ticket) {
+  return !ticket.pendingPull && (!ticket.acceptance || visibleAcceptance(ticket)?.status === 'met')
+}
 /**
  * What a ticket's Executor chose: its `name`, the short English name followed by the id prefix, which names its `directory`
  * under `<root>/<YYYYMMDD>/<name>` (local date of `createdAt`); `root`, the execution root in which the prepare command runs

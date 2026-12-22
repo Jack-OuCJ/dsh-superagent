@@ -229,11 +229,12 @@ const ROUTES: readonly Route[] = [
       if (!ticket) throw new UserError('unknownTicket')
       const origin = sourceTrigger(host, ticket), ref = origin?.threads[0]
       const scope = githubExecutionScope(commands.deployment, origin, ref && host.store.threads.get(threadKey(ref)), ticket.execution?.repository)
-      if (!scope) throw new Error('The ticket\'s execution repository is not an unambiguous configured GitHub repository')
       const named = /^github\/repos\/([\w.-]+\/[\w.-]+)\/(?:pulls|issues)\/([1-9]\d*)(?:\/|$)/.exec(read.resource)
       const bound = named && !ticket.review && ticket.acceptance?.items.find(item => item.repository === named[1]
         && item.pull?.number === Number(named[2]) && ticket.follows?.some(follow => follow.thread === item.pull?.thread))
-      commands = commands.forRepository(bound ? bound.repository : scope.repository)
+      const repository = bound ? bound.repository : scope?.repository
+      if (!repository) throw new Error('The ticket\'s execution repository is not an unambiguous configured GitHub repository')
+      commands = commands.forRepository(repository)
     }
     const target = githubReadRequest(commands, read.resource, !!ticketId)
     return sourcePage(read, 'github', target.fetch, target.repository)

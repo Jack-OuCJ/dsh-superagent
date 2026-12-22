@@ -45,6 +45,8 @@ it('records one PR intent before creation and refuses manual replay or replaceme
 const confirm = (pr_number: number) => report({ state: 'progress', summary: 'PR created', pr_number })
 it('requires the registered commit even after manual retry, and refuses to re-register a verified creation', async () => {
   await report(progress)
+  const read = () => h.runTool(session, 'orchestrator_read', { resource: `ticket/${id}` })
+  expect((await read()).pending_pull).toEqual({ repository, branch, sha })
   const assignment = current().pendingPull!.assignment
   await report({ state: 'failed', summary: 'No response' })
   h.runtime.engine.retryTicket(id)
@@ -54,6 +56,7 @@ it('requires the registered commit even after manual retry, and refuses to re-re
   expect(current().follows).toBeUndefined()
   await confirm(42)
   await confirm(42)
+  expect(await read()).not.toHaveProperty('pending_pull')
   expect(current().pendingPull).toBeUndefined()
   expect(current().pullReceipts).toMatchObject([{ number: 42, assignment, sha }])
   await expect(report(progress)).rejects.toThrow(/already verified/i)

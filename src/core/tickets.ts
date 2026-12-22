@@ -2,7 +2,7 @@
 import type { Acceptance } from './acceptance.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, targetsAssignment, threadKey, waitsForPerson } from './model.ts'
+import { deliveriesMet, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, targetsAssignment, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -110,7 +110,7 @@ export class Tickets extends EnginePart {
    * once every one it follows closed. Planned deliveries end as completed only when met; legacy tickets use the latest close.
    */
   followsDone(ticket: Ticket): Follow['closed'] | { outcome: 'completed'; at: string } {
-    if (ticket.acceptance && ticket.acceptance.status !== 'met') return undefined
+    if (!deliveriesMet(ticket)) return undefined
     const follows = ticket.follows ?? []
     const own = follows.filter(item => item.own)
     const counted = own.length ? own : follows
