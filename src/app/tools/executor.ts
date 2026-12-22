@@ -7,6 +7,7 @@ import { checkedImText, IM_WORDS, sameName } from '../../infra/text.ts'
 import { chooseExecutionRepository, claimPull, readPull, threadInScope, ticketScopeOf, type Pull } from '../../sources/github-pull.ts'
 import { githubThreadAddress, SOURCE } from '../../sources/github-trigger.ts'
 import type { SourceContext } from '../../sources/host.ts'
+import { pendingConfirmation, registerPendingPull } from '../../watchdog/pull.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
@@ -15,10 +16,11 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { publishReview, reviewMergeTool, ReviewSchema } from './review.ts'
 
 export interface ExecutorToolsHost {
+  permitted?(ticket: Ticket): boolean
   verifyDelivery?(execution: NonNullable<Ticket['execution']>, signal: AbortSignal, repository: string, artifact?: { artifact: string; fingerprint: string }): Promise<void>
   readonly release?: { completed?(id: string): import('../release-ledger.ts').Release | undefined; beforeMerge(ticketId: string, triggerId: string): void; refresh(): void }
   reported?(ticket: Ticket, changed?: boolean): void
-  readonly engine: Pick<EngineForExecutor, 'report' | 'recordAcceptance' | 'recordReview' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository'>
+  readonly engine: Pick<EngineForExecutor, 'report' | 'recordPullCreation' | 'recordAcceptance' | 'recordReview' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic' | 'receipts' | 'settings' | 'triggers' | 'threads'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
@@ -151,10 +153,13 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report progress, ready, blocked, failed or dropped. Only for an explicitly requested Dispatcher code-only draft, use handoff with pr_number and verification details.',
+      description: 'Report progress, ready, blocked, failed or dropped. Only for an explicitly requested Dispatcher code-only draft, use handoff with pr_number and verification details.'
+        + (ticket.review ? '' : ' Register pending_pull before PR creation. Never replay uncertain writes.'),
       schema: z.object({
         state: z.enum(['progress', 'handoff', 'ready', 'blocked', 'failed', 'dropped']),
         handoff: HandoffSchema.optional(),
+        ...ticket.review ? {} : { pending_pull: z.string().regex(/^[0-9a-f]{40}$/).optional()
+          .describe('Progress: execution repo ticket branch SHA. Then report pr_number.') },
         acceptance: AcceptanceUpdateSchema.optional().describe('Explicit development only. Register each agreed item with its canonical owner/name and pr_number (local artifact: registered name, artifact relative file path and SHA-256 fingerprint). Omit outer repository. Set seal=true once the list is complete (implicit on ready). Record verification against the exact SHA and item revision. For confirmed changes quote the requester’s entire exact follow-up in change.requirement, with its trigger and the prior plan revision. Re-read ticket before writes and notify affected delegates.'),
         summary: z.string().min(1),
         ...ticket.review ? { review: ReviewSchema.optional().describe('Publish an independent review with state=ready and pr_number. Keep the full report and JSON in summary.') } : {},
@@ -171,24 +176,40 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           throw new UserError('handoffFields')
         }
         if ((args.acceptance || current.acceptance) && (args.repository || args.handoff)) throw new UserError('notAdmissible', { reason: 'Delivery items cannot change execution repository or draft handoff' })
+        if (args.pending_pull && (args.state !== 'progress' || args.pr_number || args.acceptance || args.human_action || args.reply_to_trigger_id)) {
+          throw new UserError('notAdmissible', { reason: 'Register pending_pull separately with progress before PR creation' })
+        }
         const commit = await prepareAcceptance(host, current, args.acceptance, args.pr_number, args.state === 'ready', signal)
         const change = args.repository !== undefined ? repositoryChange(host.github, current, args.repository) : undefined
         const target = change ? withRepository(current, change.repository) : current
-        const github = !commit && args.pr_number != null ? executionGithub(host.github, target) : undefined
+        const github = (!commit || current.pendingPull) && args.pr_number != null ? executionGithub(host.github, target) : undefined
         const pull = github && args.pr_number != null ? await readPull(github, args.pr_number, signal) : undefined
         // Record the repository, claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and the receipt or relay commits with its report.
         return host.store.atomic(() => {
           if (!commit && host.store.tickets.get(ticketId)?.acceptance) throw new UserError('notAdmissible', { reason: 'Delivery plan changed; re-read the ticket' })
+          if (args.state === 'ready' && !args.pr_number && host.store.tickets.get(ticketId)?.pendingPull) {
+            throw new UserError('notAdmissible', { reason: 'Verify the pending PR with pr_number before reporting ready' })
+          }
+          const confirm = args.pr_number ? pendingConfirmation(host, current, github, pull) : undefined
           const acceptance = commit?.()
+          if (confirm && acceptance) {
+            const fact = acceptance.items.find(item => item.id === args.acceptance?.item?.id)?.pull
+            if (!pull || !fact || fact.repository !== pull.repository || fact.number !== pull.number || fact.sha !== pull.head.sha || fact.state !== 'open') {
+              throw new UserError('notAdmissible', { reason: 'Delivery differs from the pending PR' })
+            }
+          }
           const receipt = args.handoff && draftReceipt(host, host.store.tickets.get(ticketId)!, pull, args.handoff)
           // A retry cannot bind a second PR, even if both drafts use the ticket branch.
           const previous = receipt && host.store.receipts.get(receipt.id)
           if (previous && previous.draftUrl !== receipt?.draftUrl) throw new UserError('handoffPull')
           // The ticket may have followed a PR while the PR was read: check the move again.
           const moved = args.repository !== undefined ? repositoryChange(host.github, host.store.tickets.get(ticketId) ?? current, args.repository) : undefined
+          if (moved && host.store.tickets.get(ticketId)?.pendingPull) throw new UserError('notAdmissible', { reason: 'Verify pending PR before switching repositories' })
           if (moved) host.engine.executionRepository(ticketId, moved.repository)
-          const refused = github && pull && claimPull(github, ticketId, pull)
+          const pending = typeof args.pending_pull === 'string' ? registerPendingPull(host, host.store.tickets.get(ticketId)!, args.pending_pull) : undefined
+          const refused = !commit && github && pull && claimPull(github, ticketId, pull)
           if (refused) throw new Error(refused)
+          confirm?.()
           if (previous) return { reported: true, notification: 'source', status: previous.status, reused: true }
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
@@ -209,7 +230,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'
           const repository = args.repository !== undefined ? { repository: ticketScopeOf(host.github, updated)?.repository ?? '' } : {}
-          return { reported: true, notification, ...repository, ...acceptance && { acceptance }, ...(updated.attention ? { attention: updated.attention } : {}) }
+          return { reported: true, notification, ...repository, ...pending && { pending_pull: pending }, ...acceptance && { acceptance }, ...(updated.attention ? { attention: updated.attention } : {}) }
         })
       },
     }),

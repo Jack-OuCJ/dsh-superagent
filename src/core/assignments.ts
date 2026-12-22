@@ -1,11 +1,21 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { holdsAutomatic, latestAssignment, liveTicket, runningAssignment, waitsForPerson } from './model.ts'
+import { deliveredSinceReport, holdsAutomatic, latestAssignment, liveTicket, runningAssignment } from './model.ts'
 import type { ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
-import { automatic, type Tickets } from './tickets.ts'
+import { holdsInputs, humanFollowup, type Tickets } from './tickets.ts'
+
+const pendingReply = (ticket: Ticket) => ticket.inputs.some(input => humanFollowup(input) && ticket.undelivered.includes(input.id))
+/** Preserve the history but retire superseded wakes, including those queued by older versions. */
+function retireAutomatic(ticket: Ticket) {
+  ticket.undelivered = ticket.undelivered.filter(id => {
+    const input = ticket.inputs.find(item => item.id === id)
+    return humanFollowup(input) || input?.kind === 'policy-changed'
+  })
+  if (!pendingReply(ticket)) delete ticket.delivery
+}
 
 /** What an Assignment reports: a worker's report, or the Executor's own (`waiting` after an idle turn, `failed` after an error). */
 export interface WorkerReport {
@@ -50,14 +60,26 @@ export class Assignments extends EnginePart {
   delivered(ticketId: string, assignmentId: string, inputIds: string[]): void {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
-    ticket.undelivered = ticket.undelivered.filter(id => !inputIds.includes(id)); ticket.updatedAt = this.now()
+    // An in-flight delivery may finish after a question or handoff retired its Input.
+    const delivered = new Set(inputIds.filter(id => ticket.undelivered.includes(id)))
+    if (!delivered.size) return
+    ticket.undelivered = ticket.undelivered.filter(id => !delivered.has(id)); ticket.updatedAt = this.now()
     const assignment = runningAssignment(ticket)!
     assignment.deliveredAt = ticket.updatedAt
-    delete assignment.questionHandoff
     for (const input of ticket.inputs) {
-      if (input.kind === 'trigger' && inputIds.includes(input.id)) { input.readAt ??= null; input.deliveredTo = assignmentId }
+      if (input.kind !== 'trigger' || !delivered.has(input.id)) continue
+      if (humanFollowup(input)) delete assignment.questionHandoff
+      input.readAt ??= null; input.deliveredTo = assignmentId
     }
     delete ticket.delivery
+    this.repo.tickets.save(ticket)
+  }
+  /** Retire a superseded automatic wake without claiming it reached the Session. */
+  discarded(ticketId: string, assignmentId: string, inputId: string): void {
+    const ticket = this.running(ticketId, assignmentId)
+    if (!ticket || !ticket.undelivered.includes(inputId) || humanFollowup(ticket.inputs.find(item => item.id === inputId))) return
+    ticket.undelivered = ticket.undelivered.filter(id => id !== inputId)
+    if (!ticket.undelivered.length) delete ticket.delivery
     this.repo.tickets.save(ticket)
   }
   /** Records when the worker's Session of an open ticket took `inputIds` into a step, from which its model reads them. */
@@ -75,23 +97,29 @@ export class Assignments extends EnginePart {
   }
   deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
     const ticket = this.running(ticketId, assignmentId)
-    if (!ticket || (!ticket.undelivered.length && latestAssignment(ticket)?.report?.state === 'handoff')) return
+    if (!ticket || (holdsInputs(ticket) && !pendingReply(ticket))) return
     ticket.delivery = { error: error.slice(0, 300), at: this.now() }
     this.repo.tickets.save(ticket)
   }
   /**
-   * Handles a running assignment interrupted by a host restart: restarts it with a recovery note unless its latest report is
-   * `waiting`, `handoff`, `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its
-   * session and flushes any waiting undelivered inputs.
+   * Restart interrupted work with a recovery note. Keep an idle or held Assignment instead: a question or a hold awaiting
+   * a person takes precedence over delivery timestamps, which can include earlier context in the same millisecond.
    */
   interrupted(ticketId: string, assignmentId: string): void {
     const ticket = this.running(ticketId, assignmentId)
     const running = ticket && runningAssignment(ticket)
     if (!ticket || !running) return
     const report = running.report
-    const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
-    const settled = (!busy && (report?.state === 'waiting' || report?.state === 'ready' || holdsAutomatic(report?.state)))
-      || (report?.state === 'handoff' && waitsForPerson(ticket))
+    const busy = deliveredSinceReport(running)
+    if (holdsInputs(ticket)) {
+      if (ticket.undelivered.length) {
+        retireAutomatic(ticket)
+        this.repo.tickets.save(ticket)
+        if (pendingReply(ticket)) this.options.executor.deliver(ticket, running)
+      }
+      return
+    }
+    const settled = !busy && (report?.state === 'waiting' || report?.state === 'ready' || holdsAutomatic(report?.state))
     if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
   }
@@ -140,10 +168,7 @@ export class Assignments extends EnginePart {
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
-    if (holdsAutomatic(report.state)) {
-      ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
-      if (report.state === 'handoff' && !ticket.undelivered.length) delete ticket.delivery
-    }
+    if (holdsInputs(ticket)) retireAutomatic(ticket)
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome

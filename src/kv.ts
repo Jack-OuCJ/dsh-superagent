@@ -29,6 +29,7 @@ function githubKeys(repository?: string) {
 }
 
 export const KV = {
+  watchdog: family<import('./watchdog/recovery.ts').RecoveryState>('watchdog:'),
   /** Prevent a launch after a worktree removal starts, including across a crash. */
   cleanup: { removed: family<string>('cleanup:removed:'), trees: family<string[], [string, string]>('cleanup:trees:'),
     recovery: family<string, [string, string]>('cleanup:recovery:'), cleared: family<string>('cleanup:cleared:'), archived: family<string>('cleanup:archived:') },

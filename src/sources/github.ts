@@ -1,6 +1,6 @@
 /** GitHub source kind definition, notification and repository polling loops, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
-import { key, threadKey, type Thread, type Trigger } from '../core/index.ts'
+import { key, latestAssignment, threadKey, type Thread, type Trigger } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { CliError, validItems, type Tally } from '../infra/commands.ts'
@@ -471,12 +471,15 @@ async function readIssue(ctx: SourceContext, round: Round, number: number) {
 function pull(ctx: SourceContext, round: Round, number: number): Promise<Pull> {
   let read = round.pulls.get(number)
   if (!read) {
+    const thread = numberedThread(ctx, number)
+    const before = ctx.threads.get(thread)?.meta.headSha
     read = readPull(ctx, number, round.signal).then(async pr => {
       const linked = githubLocation(pr.html_url)
       if (linked && (linked.number !== number || !linked.pr || !inRepository(ctx, linked.repository))) {
         throw new Error('GitHub returned a PR from outside the requested thread')
       }
-      if (!stopped(ctx, round)) await observePull(ctx, pr)
+      // A concurrent report may already have verified a newer head. Do not roll it back with this response.
+      if (!stopped(ctx, round) && ctx.threads.get(thread)?.meta.headSha === before) await observePull(ctx, pr)
       return pr
     })
     round.pulls.set(number, read)
@@ -509,17 +512,24 @@ export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, 
   const numbers = [...new Set(ctx.tickets.open().flatMap(ticket => pullNumbersFor(ticket, active, true)))]
   for (const number of numbers) {
     if (stopped(ctx, round)) return
-    if (!threadInScope(ctx, numberedThread(ctx, number))) continue
+    const thread = numberedThread(ctx, number)
+    if (!threadInScope(ctx, thread)) continue
+    // A retry during either GitHub read must not retarget this observation to the new Assignment.
+    const assignmentIds = (ctx.threads.get(thread)?.subscriptions ?? []).flatMap(id => {
+      const ticket = ctx.tickets.get(id)
+      return ticket && !ticket.ended ? latestAssignment(ticket)?.id ?? [] : []
+    })
     try {
       const pr = await pull(ctx, round, number)
-      if (!stopped(ctx, round) && pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, number, pr)
+      if (!stopped(ctx, round) && pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, number, pr, assignmentIds)
     } catch (error) { if (!stopped(ctx, round)) failed(ctx, round, number, error) }
   }
 }
 /** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
-async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<void> {
+async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull, assignmentIds: string[]): Promise<void> {
   const snapshot = await pullChecks(ctx.commands.withSignal(round.signal), pr.head.sha, round.tally)
-  if (stopped(ctx, round)) return
+  // A newer pull observation may have superseded the commit while GitHub was returning checks.
+  if (stopped(ctx, round) || ctx.threads.get(numberedThread(ctx, number))?.meta.headSha !== snapshot.head) return
   const fingerprint = key(JSON.stringify(snapshot))
   const checkpoint = round.keys.ci(number)
   const previous = ctx.state.get(checkpoint)
@@ -527,7 +537,7 @@ async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: 
   const revision = previous ? previous.revision + 1 : 0
   if (previous) {
     const summary = ciSummary(snapshot, `PR #${number}`, readResource(ctx, `pulls/${number}/checks`))
-    await receiveGithub(ctx, ciTrigger(pr, revision, summary, scope(ctx)))
+    await receiveGithub(ctx, { ...ciTrigger(pr, revision, summary, scope(ctx)), assignmentIds })
   }
   ctx.state.set(checkpoint, { fingerprint, revision })
   ctx.threads.describe(numberedThread(ctx, number), { facts: { ci: ciFact(ciCounts(snapshot)) } })
