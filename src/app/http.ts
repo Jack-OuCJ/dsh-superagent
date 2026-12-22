@@ -17,6 +17,7 @@ import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health, SourceContext } from '../sources/host.ts'
 import { DispatchSchema, LOCAL, LOCAL_KIND, dispatchLocal } from '../sources/local.ts'
 import { bearerMatches } from './dispatch-token.ts'
+import { feedback, recordFeedback } from './feedback.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
@@ -161,11 +162,16 @@ const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().no
 /** Routes that answer 202: the work they take in goes on after the answer. */
 const ACCEPTED: ReadonlySet<string> = new Set<keyof Api>(['POST triggers'])
 
+function localSource(runtime: HttpHost, panel = false): SourceContext {
+  if (!runtime.sources.kind(LOCAL)) throw panel ? new UserError('feedbackMissing') : new RouteError(404, 'The local Source is not installed')
+  const source = runtime.context(LOCAL_KIND)
+  if (!source.config(LOCAL)) throw panel ? new UserError('feedbackOff') : new RouteError(409, 'The local Source is off')
+  return source
+}
+
 /** Takes in a dispatch from a Session on this machine as a local Trigger on a new Thread. */
 async function dispatch(runtime: HttpHost, body: (maxBytes?: number) => Promise<unknown>): Promise<{ trigger_id: string }> {
-  if (!runtime.sources.kind(LOCAL)) throw new RouteError(404, 'The local Source is not installed')
-  const source = runtime.context(LOCAL_KIND)
-  if (!source.config(LOCAL)) throw new RouteError(409, 'The local Source is off')
+  const source = localSource(runtime)
   const request = DispatchSchema.safeParse(await body(256 * 1024))
   if (!request.success) {
     throw new RouteError(400, `Invalid dispatch: ${request.error.issues.map(issue => `${issue.path.join('.') || 'body'}: ${issue.message}`).join('; ')}`)
@@ -182,6 +188,8 @@ function routes(ctx: Context, runtime: HttpHost): Routes {
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
     'GET state': () => stateView(runtime),
+    'GET feedback/:id': ({ params }) => feedback(store, params.id),
+    'POST feedback/:id': async ({ params, body }) => recordFeedback(store, params.id, await body(), () => localSource(runtime, true)),
     'GET cleanup': () => runtime.cleanup.status(),
     'GET cleanup/archives': () => archivedWorkers(ctx, store),
     'GET cleanup/archives/:id': async ({ params, query }) => {

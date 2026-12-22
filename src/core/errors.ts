@@ -1,5 +1,16 @@
 /** User-facing error codes mapped to their category ('missing' or 'refused') and English message template. */
 export const USER_ERRORS = {
+  feedbackLink: ['refused', 'Link an implementation Ticket first'],
+  feedbackMerge: ['refused', 'Record a new revision with a later merge time'],
+  feedbackVersion: ['refused', 'Review does not match the current merge'],
+  feedbackStale: ['refused', 'Stale report'],
+  feedbackResample: ['refused', 'Reopen history and resample after independent review'],
+  feedbackScope: ['refused', 'No matching implementation scope was dispatched'],
+  feedbackPending: ['refused', 'Implementation dispatch is awaiting routing'],
+  feedbackLinked: ['refused', 'Optimization already linked to another Ticket'],
+  feedbackOff: ['refused', 'The local Source is off'],
+  feedbackMissing: ['missing', 'The local Source is not installed'],
+  feedbackInput: ['refused', 'Check the optimization ID, dates and fields; remove any credentials'],
   unknownTicket: ['missing', 'Unknown ticket'],
   unknownProblem: ['missing', 'Unavailable Eval not found'],
   unknownTrigger: ['missing', 'Unknown trigger'],

@@ -6,6 +6,12 @@ import type { Dropped, Receipt, TimelinePlace } from './store.ts'
 export function storeReads(db: DatabaseSync) {
   const values = <T>(sql: string, ...parameters: SQLInputValue[]): T[] => db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   return {
+  /** Earliest implementation Ticket explicitly titled with the complete optimization id, including ended work. */
+  optimizationTicket: (id: string): string | undefined => {
+    const row = db.prepare(`SELECT id FROM ticket WHERE value -> '$.review' IS NULL AND value -> '$.releaseId' IS NULL
+      AND (' ' || (value ->> '$.title') || ' ') GLOB ? ORDER BY rowid LIMIT 1`).get(`*[^a-zA-Z0-9_]${id}[^a-zA-Z0-9_]*`)
+    return row && String(row.id)
+  },
   /** Newest first by arrival (`rowid`) order rather than trigger timestamp. */
   recentTriggers: (offset = 0, limit = 50): Trigger[] => db.prepare('SELECT value FROM trigger ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset).map(row => JSON.parse(String(row.value)) as Trigger),
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */

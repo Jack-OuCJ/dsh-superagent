@@ -3,6 +3,7 @@
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
 import type { HeavyLease } from './executor/heavy-jobs.ts'
+import type { FeedbackHistory } from './app/feedback.ts'
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
@@ -37,6 +38,8 @@ export const KV = {
   /** Release requests commit with receipt of a Trigger, before the associated review can close. */
   release: { inbox: family<{ ticketId: string; triggerId: string }>('release-input:'),
     proof: family<string, [ticket: string, trigger: string]>('release-checked:') },
+  /** Management panel: append-only decisions and implementation receipts by optimization id. */
+  feedback: { history: family<FeedbackHistory>('feedback:') },
   /** Store: current database schema version. */
   store: { schema: record<number>('schema') },
   /** Settings: current revision, per-block revision, and saved settings snapshots (including the current one). */
