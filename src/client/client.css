@@ -171,6 +171,8 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-cleanup-modal .dt-modal-footer { flex-wrap: wrap; }
 .dt-cleanup-modal .dt-modal-footer [role=status] { margin-right: auto; }
 .dt-cleanup-modal label { cursor: pointer; }
+.dt-manual-day { flex: 1; min-height: 36px; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; }
+.dt-manual-day:hover { color: var(--dsw-alias-brand-primary); }
 .dt-cleanup-modal input[type=checkbox] { flex-shrink: 0; margin: 3px 0; accent-color: var(--dsw-alias-brand-primary); }
 .dt-md { display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
 .dt-md p, .dt-md ul, .dt-md ol { margin: 0; }
