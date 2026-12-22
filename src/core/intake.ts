@@ -36,6 +36,7 @@ export class Intake extends EnginePart {
       if (!thread.lastAt || trigger.at > thread.lastAt) thread.lastAt = trigger.at
       thread.correlated = [...new Set([...thread.correlated, ...keys.filter(other => other !== thread.key)])]
       const subscribers = this.ticketsOnThread(thread)
+        .filter(ticket => trigger.recipientTicketId === undefined || ticket.id === trigger.recipientTicketId)
       const development = subscribers.some(ticket => !ticket.review && !ticket.releaseId)
       for (const ticket of subscribers) {
         const ticketId = ticket.id

@@ -8,7 +8,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { WorkerDelegation } from './delegation.ts'
 
 /** What the Executor uses of DSH's job registry: the jobs a Session can see, their events, a wait for one and a kill. */
-interface Jobs {
+export interface Jobs {
   list(caller: string): readonly { id: string; owner?: string; status: string; label?: string }[]
   wait(id: string, timeoutMs: number, caller: string, signal?: AbortSignal): Promise<{ status: string }>
   kill(id: string, caller: string, reason?: string): unknown
@@ -27,7 +27,7 @@ const DRAIN_LIMIT_MS = 10_000
 /** How long one wait that collects a job's end runs; one that ends with the job running is followed by the next. */
 const COLLECT_WAIT_MS = 10 * 60_000
 
-const registry = (ctx: Context): Jobs | undefined => ctx.get('jobs') as Jobs | undefined
+export const registry = (ctx: Context): Jobs | undefined => ctx.get('jobs') as Jobs | undefined
 const subagentsOf = (ctx: Context): Subagents | undefined => ctx.get('subagents') as Subagents | undefined
 const running = (status: string) => status === 'running' || status === 'stopping'
 /** The jobs the Session owns that run, but those in `except`, such as the ones left to a person. */

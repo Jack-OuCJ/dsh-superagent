@@ -6,9 +6,10 @@ import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
 import { githubNumber, githubThreadTarget, githubUrlMatches } from './github-channel.ts'
 import { githubContextRepository } from './github-read.ts'
-import { githubPage, githubRepositoryScope, githubThread, githubThreadAddress, primaryGithubScope,
+import { githubLocation, githubPage, githubRepositoryScope, githubThread, githubThreadAddress, primaryGithubScope,
   SOURCE, UserSchema, type GithubRepositories, type GithubScope } from './github-trigger.ts'
 import type { SourceContext } from './host.ts'
+import type { GithubConfig } from './github.ts'
 
 const PullSchema = z.looseObject({
   title: z.string().optional(), state: z.string(), html_url: z.string(), user: UserSchema,
@@ -153,11 +154,93 @@ const ownsBranch = (ctx: Pick<SourceContext, 'tickets'>, ticket: Pick<Ticket, 'i
 }
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 
+/** A PR observation is independent of a Ticket's outcome or the time its Worker last reported. */
+const Observation = z.object({ repository: z.string(), number: z.number(), state: z.enum(['open', 'merged', 'closed']),
+  head_sha: z.string().min(1), verified_at: z.iso.datetime() })
+function observation(ctx: SourceContext, pr: Pull, scope: GithubScope) {
+  if (!githubLocation(pr.html_url) || !pullInScope(ctx, pr, scope) || !pr.head.sha
+    || !['open', 'closed'].includes(pr.state)) return
+  return Observation.parse({ repository: scope.repository, number: pr.number, head_sha: pr.head.sha,
+    state: pr.merged || pr.merged_at ? 'merged' : pr.state, verified_at: new Date().toISOString() })
+}
+
+/** A shared PR's query cache and CI version must advance together, even on a review-only report. */
+function observedHead(ctx: SourceContext, pr: Pull, scope: GithubScope) {
+  const verifiedPull = observation(ctx, pr, scope)
+  return { verifiedPull, headSha: verifiedPull?.state === 'open' ? verifiedPull.head_sha : undefined }
+}
+
+/** Only a bound, still configured PR can be queried. A bare legacy key alone is not repository evidence. */
+function boundPull(ctx: SourceContext, ticket: Ticket, key: string) {
+  const thread = ctx.threads.get(key)
+  const config = ctx.config<GithubConfig>(SOURCE)
+  if (!config || !ctx.configured() || !thread || thread.meta.isPr === false
+    || !(thread.meta.repository || githubThreadAddress(key)?.repository || githubLocation(thread.meta.url))) return
+  const target = githubThreadTarget(key, ctx.deployment, thread)
+  if (!target?.number) return
+  // Only a verified delivery binding can extend the legacy single-repository read scope.
+  const registered = ticket.acceptance?.items.find(item => item.pull?.thread === key && item.pull.number === target.number)
+  const scope = registered ? githubRepositoryScope(ctx.deployment, registered.repository) : ticketScopeOf(ctx, ticket)
+  if (!scope || target.repository !== scope.repository) return
+  const names = scope.legacyKeys ? [config.repository] : config.additionalRepositories.map(item => item.repository)
+  if (!names.some(name => githubRepositoryScope(ctx.deployment, name)?.repository === scope.repository)) return
+  const prior = Observation.safeParse(thread.meta.verifiedPull).data
+  return { scope, number: target.number, ttl: config.pollSeconds * 1000,
+    prior: prior?.repository === scope.repository && prior.number === target.number ? prior : undefined }
+}
+
+/** No observePull here: an on-demand read must never bind, end, wake or otherwise modify a Ticket. */
+async function checkPull(ctx: SourceContext, scope: GithubScope, number: number) {
+  const commands = ctx.commands.forRepository(scope.repository).withSignal(AbortSignal.timeout(10_000))
+  const raw = await commands.api(PullSchema, `pulls/${number}`)
+  if (raw.number !== undefined && raw.number !== number) return
+  if (raw.base !== undefined) {
+    const base = z.object({ repo: z.object({ full_name: z.string() }) }).parse(raw.base)
+    if (!sameScope(githubRepositoryScope(ctx.deployment, base.repo.full_name), scope)) return
+  }
+  const pr = { ...raw, number, repository: scope.repository }
+  const facts = observation({ ...ctx, commands, repositoryScope: scope }, pr, scope)
+  if (facts) return { facts, pr }
+}
+
+/** Polling a later head is not evidence that this Worker developed or verified it. */
+export async function matchesDevelopmentHead(ctx: SourceContext, ticket: Ticket, follow: Follow) {
+  const bound = boundPull(ctx, ticket, follow.thread)
+  if (!bound || !follow.own || follow.closed) return () => false
+  const { scope, number } = bound
+  const verified = await checkPull(ctx, scope, number).catch(() => undefined)
+  return () => {
+    const current = boundPull(ctx, ticket, follow.thread)
+    if (!verified || verified.facts.state !== 'open' || current?.scope.repository !== scope.repository
+      || !agentPull(verified.pr, ctx.deployment, scope) || !ownsBranch(ctx, ticket, verified.pr.head.ref)) return false
+    const reported = ctx.threads.get(follow.thread)?.meta.developmentHead
+    return reported === key(ticket.id, verified.pr.head.sha) && current.prior?.state === 'open' && current.prior.head_sha === verified.pr.head.sha
+  }
+}
+
+/** Defer disclosure until every concurrent read has settled and the caller has rechecked its Session. */
+export async function pullFacts(ctx: SourceContext, ticket: Ticket, follow: Follow) {
+  const bound = boundPull(ctx, ticket, follow.thread)
+  const unavailable = () => ({ state: 'unknown', verified_at: null })
+  if (!bound) return unavailable
+  const { scope, number, prior, ttl } = bound
+  const identity = { repository: scope.repository, number, url: githubPage(scope.repository, number, true) }
+  const age = prior && Date.now() - Date.parse(prior.verified_at)
+  const facts = prior && age !== undefined && age >= 0 && age < ttl ? prior
+    : (await checkPull(ctx, scope, number).catch(() => undefined))?.facts
+  return () => {
+    if (boundPull(ctx, ticket, follow.thread)?.scope.repository !== scope.repository) return unavailable()
+    if (facts) return { ...identity, ...facts }
+    return { ...identity, state: 'unknown', verified_at: prior?.verified_at ?? null,
+      last_known: prior ?? (follow.closed && { state: follow.closed.outcome, closed_at: follow.closed.at }) }
+  }
+}
+
 /**
  * Validates and binds an open PR to a ticket when the PR is either the ticket's origin PR or an agent-authored PR on the ticket's branch, allowing one development owner and independent lifecycle-only reviews.
  * Returns an error message when binding is rejected, or undefined when the PR is bound or when the PR is not open (which is not an error).
  */
-export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, registeredDelivery = false): string | undefined {
+export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, registeredDelivery = false, source: 'report' | 'poll' | 'reconcile' = 'report'): string | undefined {
   const ticket = ctx.tickets.get(ticketId)
   if (!ticket || !liveTicket(ticket)) return 'Ticket ended because its PR was closed'
   const scope = scopeOf(ctx)
@@ -180,6 +263,7 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, regist
       || !ticket.follows?.some(follow => follow.thread === thread && !follow.closed) || opened) {
       return 'PR does not match the independent review target or belongs to the reviewing ticket'
     }
+    ctx.threads.patch(thread, observedHead(ctx, pr, scope))
     return undefined
   }
   if (!started && !opened) {
@@ -193,9 +277,10 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, regist
   if (pr.state === 'open' && (!follow || follow.closed || (opened && !follow.own))) {
     ctx.atomic(() => {
       ctx.tickets.bindThread(ticketId, ref, opened)
-      ctx.threads.patch(thread, { repository: scope.repository, number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login, headSha: pr.head.sha })
+      ctx.threads.patch(thread, { repository: scope.repository, number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login, ...observedHead(ctx, pr, scope) })
     })
-  } else if (follow) ctx.threads.patch(thread, { headSha: pr.state === 'open' ? pr.head.sha : undefined })
+  } else if (source !== 'poll') ctx.threads.patch(thread, observedHead(ctx, pr, scope))
+  if (source === 'report') ctx.threads.patch(thread, { developmentHead: key(ticketId, pr.head.sha) })
   return undefined
 }
 export function pullFact(ctx: SourceContext, pr: Pull): PullFact {
@@ -215,7 +300,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   const scope = scopeOf(ctx)
   if (!pullInScope(ctx, pr, scope)) return ended
   const ref = githubThread(pr.number, scope), thread = threadKey(ref)
-  ctx.threads.patch(thread, { repository: scope.repository, headSha: ended ? undefined : pr.head.sha })
+  ctx.threads.patch(thread, { repository: scope.repository, ...observedHead(ctx, pr, scope) })
   ctx.tickets.observeDelivery?.(pullFact(ctx, pr))
   if (ended) closePull(ctx, pr, scope)
   else {
@@ -226,7 +311,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)
     const other = ticket?.follows?.some(item => !item.closed && item.thread !== thread && githubThreadAddress(item.thread))
     // One polled PR cannot prove a unique match for a pending creation; leave it to the scoped lookup or numbered report.
-    if (ticket && !ticket.pendingPull && (reopened || !other)) claimPull(ctx, ticket.id, pr)
+    if (ticket && !ticket.pendingPull && (reopened || !other)) claimPull(ctx, ticket.id, pr, false, 'poll')
   }
   ctx.threads.describe(thread, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
   return ended

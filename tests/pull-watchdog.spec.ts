@@ -126,6 +126,10 @@ it('after losing a successful create response, reopens SQLite and binds exactly 
   await restart()
   expect(current().pullReceipts).toMatchObject([{ repository, branch, sha, number: 42, thread: 'github:42' }])
   expect(current().pendingPull).toBeUndefined()
+  // A recovered receipt supplies a fresh read, not an explicit Worker development report.
+  const meta = h.runtime.store.threads.get('github:42')!.meta
+  expect(meta).toMatchObject({ headSha: sha, verifiedPull: { head_sha: sha, state: 'open' } })
+  expect(meta.developmentHead).toBeUndefined()
   await restart()
   expect(current().pullReceipts).toHaveLength(1)
   expect(requests).toEqual([['api', list, '--paginate', '--slurp']])

@@ -2,6 +2,7 @@
  * Typed key-value store keys and key families grouped by the single component that owns and writes each family.
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
+import type { HeavyLease } from './executor/heavy-jobs.ts'
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
@@ -49,6 +50,8 @@ export const KV = {
   /** Runtime: the selected main Session, whether it was adopted rather than created by SuperAgent, and the qualified namespace of each verified additional GitHub repository. */
   runtime: { masterId: record<string>('master-id'), masterAdopted: record<boolean>('master-adopted'),
     githubNamespaces: record<Record<string, { key: string; repositoryId?: number }>>('github-namespaces') },
+  /** Active executor batch only. No command text, output or requests to replay. */
+  executor: { heavy: record<HeavyLease[]>('executor:heavy') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

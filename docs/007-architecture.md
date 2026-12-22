@@ -380,6 +380,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/watchdog/heartbeat.ts`, `src/watchdog/heartbeat-monitor.ts` | Runtime heartbeat and isolated monitor for local alerts on host loss |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
+| `src/executor/heavy-jobs.ts` | `HeavyJobs`: FIFO admission across Tickets, shared Worker and subagent batches, and reconciliation with the host job registry after a restart |
 | `src/executor/delegation.ts` | Manages the Worker's separate delegation Agent and routes native delegation tools and child messages |
 | `src/executor/repositories.ts` | Reads the Ticket's `.repos.tsv`, checks worktree identities and branches or non-Git roots, and resolves registered roots for delegation |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
@@ -450,6 +451,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/github-multi-runtime.spec.ts`, `tests/github-multi-routing.spec.ts`, `tests/github-multi-pull.spec.ts`, `tests/github-watch-repos.spec.ts` | Isolated GitHub repositories: polling, admission, Worker environment, repository context, replies, PR ownership and CI |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
+| `tests/heavy-jobs.spec.ts` | Heavy job admission across Worker trees, including promoted jobs, Web batches, cancellation, lost results and restart |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/acceptance.spec.ts`, `tests/delivery-repository.spec.ts` | Delivery criteria, evidence invalidation and registered remote identity |
 | `tests/repository-context.spec.ts` | Ticket repository refresh and validation, delegated root checks, project rules, and skill precedence in a scoped registry |

@@ -144,7 +144,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_trigger_handback',
-      description: 'Hand back a message that asks for work beyond this ticket or for another one, for a fresh assessment; once per message. queued is false while another ticket still decides it, and for a message that was never this ticket\'s to decide, such as a bot\'s, which is assessed without it.',
+      description: 'Hand back work beyond this ticket or for another one once per message. queued=false if another ticket still decides it or this ticket never did (e.g. bots).',
       schema: z.object({
         trigger_id: z.string().min(1),
         reason: z.string().trim().min(1).max(300).describe('One sentence on what it asks for beyond this ticket.'),
@@ -153,14 +153,14 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report progress, ready, blocked, failed or dropped. Only for an explicitly requested Dispatcher code-only draft, use handoff with pr_number and verification details.'
+      description: 'Report status. Use handoff with pr_number and checks only for an explicitly requested Dispatcher code-only draft.'
         + (ticket.review ? '' : ' Register pending_pull before PR creation. Never replay uncertain writes.'),
       schema: z.object({
         state: z.enum(['progress', 'handoff', 'ready', 'blocked', 'failed', 'dropped']),
         handoff: HandoffSchema.optional(),
         ...ticket.review ? {} : { pending_pull: z.string().regex(/^[0-9a-f]{40}$/).optional()
           .describe('Progress: execution repo ticket branch SHA. Then report pr_number.') },
-        acceptance: AcceptanceUpdateSchema.optional().describe('Explicit development only. Register each agreed item with its canonical owner/name and pr_number (local artifact: registered name, artifact relative file path and SHA-256 fingerprint). Omit outer repository. Set seal=true once the list is complete (implicit on ready). Record verification against the exact SHA and item revision. For confirmed changes quote the requester’s entire exact follow-up in change.requirement, with its trigger and the prior plan revision. Re-read ticket before writes and notify affected delegates.'),
+        acceptance: AcceptanceUpdateSchema.optional().describe('Explicit development only. Per item: canonical owner/name + pr_number or registered local name + relative artifact path + SHA-256. Omit outer repository. Seal complete lists (implicit on ready). Verify exact SHA and item revision. For confirmed changes put the full verbatim follow-up in change.requirement with trigger and prior revision. Re-read before writes; notify affected delegates.'),
         summary: z.string().min(1),
         ...ticket.review ? { review: ReviewSchema.optional().describe('Publish an independent review with state=ready and pr_number. Keep the full report and JSON in summary.') } : {},
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),

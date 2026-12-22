@@ -25,6 +25,8 @@ export interface Trigger {
   source: string
   /** Every thread the trigger belongs to; the first (`threads[0]`) is the primary thread that hosts its evaluation. */
   threads: ThreadRef[]
+  /** A directed reply narrows subscription fan-out, never creating a subscription or granting access. */
+  recipientTicketId?: string
   actor: ActorRef
   /** Source-declared: the event was written by a person rather than a bot, CI, or this agent. */
   human: boolean

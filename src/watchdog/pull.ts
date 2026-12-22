@@ -61,7 +61,7 @@ export async function reconcilePendingPull(host: Host, ticket: Ticket, signal: A
   if (!pull || signal.aborted) return false
   return host.store.atomic(() => {
     const target = current()
-    if (!target || !matchesPendingPull(target, pending, pull) || claimPull(target, ticket.id, pull)) return false
+    if (!target || !matchesPendingPull(target, pending, pull) || claimPull(target, ticket.id, pull, false, 'reconcile')) return false
     host.engine.recordPullCreation(ticket.id, pending, pullFact(target, pull))
     return true
   })
