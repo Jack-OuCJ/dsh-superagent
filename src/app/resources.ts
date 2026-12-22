@@ -1,7 +1,7 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
-import { batchOf, inputMessage, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { UserError, key, latestReport, reached, reviewInputEligible, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { batchOf, inputMessage, sourceTrigger, triggerMessage, workerAssignment, workerSessionId } from '../executor/dsh.ts'
 import { githubReadRequest } from '../sources/github-read.ts'
 import { githubExecutionScope } from '../sources/github-pull.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
@@ -92,9 +92,16 @@ function list<T>({ offset, limit }: Read, fetch: (offset: number, count: number)
   const items = fetch(offset, size + 1)
   return { items: items.slice(0, size), next_offset: items.length > size ? offset + size : null }
 }
+const reviewContextDenied = () => new UserError('notAdmissible', { reason: 'Independent reviews cannot read surrounding messages' })
 /** Check whether a worker session's ticket is authorized to read a trigger (via delivery, ticket origin, or followed thread). */
-const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean => reached(ticket, trigger, key => host.store.threads.get(key))
-  || ticket.origin.triggerIds.includes(trigger.id) || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref)))
+const readable = (host: ResourceHost, ticket: Ticket, trigger: Trigger): boolean => {
+  const origin = ticket.origin.triggerIds.includes(trigger.id)
+  // Tracking a PR's lifecycle and sharing a request channel grant no access to their history.
+  if (ticket.review) return origin ? reviewInputEligible(ticket, trigger, false) : ticket.inputs.some(input =>
+    input.kind === 'trigger' && input.triggerId === trigger.id && reviewInputEligible(ticket, trigger, !!input.context))
+  return origin || reached(ticket, trigger, key => host.store.threads.get(key))
+    || trigger.threads.some(ref => ticket.follows?.some(follow => follow.thread === threadKey(ref)))
+}
 const trigger = (host: ResourceHost, id: string, ticketId?: string): Trigger => {
   const found = host.store.triggers.get(id)
   if (!found) throw new UserError('unknownTrigger')
@@ -138,6 +145,7 @@ const ROUTES: readonly Route[] = [
     const thread = host.store.threads.get(rest)
     const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
     // Worker Sessions may only read threads their own ticket subscribes to or follows.
+    if (ticket?.review) throw reviewContextDenied()
     if (!thread || (ticketId && !(thread.subscriptions.includes(ticketId) || ticket?.follows?.some(follow => follow.thread === rest)))) {
       throw new Error('Unknown or inaccessible thread')
     }
@@ -206,6 +214,9 @@ const ROUTES: readonly Route[] = [
     const source = trigger(read.host, read.rest.split('/')[0]!, read.ticketId)
     const ref = feishuRef(source)
     if (!ref) throw new Error('A Feishu source trigger is required')
+    if (read.ticketId && read.host.store.tickets.get(read.ticketId)?.review && read.resource !== `feishu/${source.id}/message`) {
+      throw reviewContextDenied()
+    }
     const commands = read.host.commands.withSignal(read.signal)
     return sourcePage(read, 'feishu', () => feishuRead(commands, ref, read.resource, read.host.feishuPageSize()))
   }],
@@ -218,7 +229,10 @@ const ROUTES: readonly Route[] = [
       const origin = sourceTrigger(host, ticket), ref = origin?.threads[0]
       const scope = githubExecutionScope(commands.deployment, origin, ref && host.store.threads.get(threadKey(ref)), ticket.execution?.repository)
       if (!scope) throw new Error('The ticket\'s execution repository is not an unambiguous configured GitHub repository')
-      commands = commands.forRepository(scope.repository)
+      const named = /^github\/repos\/([\w.-]+\/[\w.-]+)\/(?:pulls|issues)\/([1-9]\d*)(?:\/|$)/.exec(read.resource)
+      const bound = named && !ticket.review && ticket.acceptance?.items.find(item => item.repository === named[1]
+        && item.pull?.number === Number(named[2]) && ticket.follows?.some(follow => follow.thread === item.pull?.thread))
+      commands = commands.forRepository(bound ? bound.repository : scope.repository)
     }
     const target = githubReadRequest(commands, read.resource, !!ticketId)
     return sourcePage(read, 'github', target.fetch, target.repository)
@@ -236,17 +250,18 @@ const ROUTES: readonly Route[] = [
       : disposition
     // Omit card preview and self-reference because this resource returns the full text.
     const { preview: _preview, chars: _chars, read: _read, ...card } = triggerCard(found, visible)
+    const source = { ...card, ...await host.sourceLink(found, signal), acknowledgement: host.store.replyStatus(key('ack', found.id)) ?? 'not_requested',
+      ...text(read, found.text) }
+    if (ticket?.review) return { ...source, ...ref ? { context: { message: feishuReferences(ref).message } } : {} }
     const parent = found.source === 'feishu' && typeof found.meta.parentId === 'string' ? found.meta.parentId : undefined
     const repliedTo = shown(parent ? host.store.triggers.get(feishuTriggerId(parent)) : undefined)
     const neighbours = host.store.read.neighbours(threadKey(found.threads[0]!), found.at, found.id)
     const around = { before: shown(neighbours.before), after: shown(neighbours.after) }
-    return { ...card, ...await host.sourceLink(found, signal), acknowledgement: host.store.replyStatus(key('ack', found.id)) ?? 'not_requested',
-      ...(ref ? { context: feishuReferences(ref) } : {}),
+    return { ...source, ...(ref ? { context: feishuReferences(ref) } : {}),
       ...(offset === 0 ? {
         ...repliedTo ? { replied_to: triggerLine(repliedTo) } : {},
         around: { ...around.before ? { before: triggerLine(around.before) } : {}, ...around.after ? { after: triggerLine(around.after) } : {} },
-      } : {}),
-      ...text(read, found.text) }
+      } : {}) }
   }],
   ['ticket/', async read => {
     const { host, resource, rest, ticketId, signal } = read
@@ -280,7 +295,11 @@ const ROUTES: readonly Route[] = [
       // Render the input on demand with its resolved source link, matching either its short key or full input ID.
       const input = ticket.inputs.find(item => key(item.id) === part || item.id === part)
       const trigger = input?.kind === 'trigger' ? host.store.triggers.get(input.triggerId) : undefined
-      const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await host.sourceLink(trigger, signal), input.note) : undefined
+      const review = ticketId && ticket.review
+      if (review && (input?.kind === 'note' || (input?.kind === 'trigger' && !reviewInputEligible(ticket, trigger, !!input.context)))) {
+        throw new UserError('notReached')
+      }
+      const card = trigger && input?.kind === 'trigger' ? triggerMessage(trigger, await host.sourceLink(trigger, signal), review ? undefined : input.note) : undefined
       const message = input && inputMessage(input, card)
       if (message === undefined) throw new Error('Unknown ticket input')
       body = message
@@ -294,7 +313,7 @@ const ROUTES: readonly Route[] = [
       if (!report) throw new Error('Unknown assignment report')
       body = report.summary
     } else if (part !== undefined) throw new Error('Unknown context resource')
-    else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
+    else if (section === 'assignment') body = ticketId ? workerAssignment(ticket) : ticket.execution?.assignment ?? ''
     else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
     else if (section === 'transcript') {
       body = (await transcript(host, id)).flatMap((event, index) => {

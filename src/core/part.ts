@@ -15,6 +15,8 @@ export interface EngineOptions {
   outbox: Outbox
   /** Explains why the original target of an already-queued candidate can no longer execute work. */
   acceptUnavailable?: (trigger: Trigger) => Reason | undefined
+  /** Recognize explicit replies to a review on a shared development thread. Never grants authority. */
+  reviewReply?: (ticket: Ticket, trigger: Trigger) => boolean
   /** Records separately handled release requests in the same transaction as the input. */
   retainRelease?: (trigger: Trigger, tickets: Ticket[]) => boolean
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket

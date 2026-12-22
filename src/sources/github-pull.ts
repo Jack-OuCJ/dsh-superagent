@@ -1,6 +1,7 @@
 /** Pull request binding, lifecycle observation, and terminal IM notification helpers. */
+import type { PullFact } from '../core/acceptance.ts'
 import { z } from 'zod'
-import { key, liveTicket, threadKey, type Follow, type OutboundMessage, type Thread, type ThreadFact, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, key, liveTicket, threadKey, type Follow, type OutboundMessage, type Thread, type ThreadFact, type Ticket, type Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import { sameName } from '../infra/text.ts'
 import { githubNumber, githubThreadTarget, githubUrlMatches } from './github-channel.ts'
@@ -153,8 +154,11 @@ function boundPull(ctx: SourceContext, ticket: Ticket, key: string) {
   if (!config || !ctx.configured() || !thread || thread.meta.isPr === false
     || !(thread.meta.repository || githubThreadAddress(key)?.repository || githubLocation(thread.meta.url))) return
   const target = githubThreadTarget(key, ctx.deployment, thread)
-  const scope = ticketScopeOf(ctx, ticket)
-  if (!target?.number || !scope || target.repository !== scope.repository) return
+  if (!target?.number) return
+  // Only a verified delivery binding can extend the legacy single-repository read scope.
+  const registered = ticket.acceptance?.items.find(item => item.pull?.thread === key && item.pull.number === target.number)
+  const scope = registered ? githubRepositoryScope(ctx.deployment, registered.repository) : ticketScopeOf(ctx, ticket)
+  if (!scope || target.repository !== scope.repository) return
   const names = scope.legacyKeys ? [config.repository] : config.additionalRepositories.map(item => item.repository)
   if (!names.some(name => githubRepositoryScope(ctx.deployment, name)?.repository === scope.repository)) return
   const prior = Observation.safeParse(thread.meta.verifiedPull).data
@@ -213,17 +217,21 @@ export async function pullFacts(ctx: SourceContext, ticket: Ticket, follow: Foll
  * Validates and binds an open PR to a ticket when the PR is either the ticket's origin PR or an agent-authored PR on the ticket's branch, allowing one development owner and independent lifecycle-only reviews.
  * Returns an error message when binding is rejected, or undefined when the PR is bound or when the PR is not open (which is not an error).
  */
-export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, reported = true): string | undefined {
+export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, registeredDelivery = false, source: 'report' | 'poll' = 'report'): string | undefined {
   const ticket = ctx.tickets.get(ticketId)
   if (!ticket || !liveTicket(ticket)) return 'Ticket ended because its PR was closed'
   const scope = scopeOf(ctx)
   if (!pullInScope(ctx, pr, scope)) return 'PR does not belong to the configured GitHub repository'
   const origin = ctx.triggers.get(ticket.origin.triggerId)
   const ticketScope = executionScopeOf(ctx, origin, ticket.execution?.repository)
-  if (!sameScope(ticketScope, scope) || ticket.follows?.some(item => githubThreadAddress(item.thread) && !threadInScope(ctx, item.thread))) {
+  const multi = registeredDelivery && !ticket.review && !githubOrigin(origin) && ticket.mandate.strength === 'explicit'
+  if (!multi && (!sameScope(ticketScope, scope) || ticket.follows?.some(item => githubThreadAddress(item.thread) && !threadInScope(ctx, item.thread)))) {
     return 'PR belongs to a different repository than the ticket'
   }
   const ref = githubThread(pr.number, scope), thread = threadKey(ref)
+  if (ticket.acceptance && !registeredDelivery && !ticket.acceptance.items.some(item => item.pull?.thread === thread)) {
+    return 'Register a delivery item before binding another PR'
+  }
   const started = origin?.meta.isPr === true && origin.threads[0] && threadKey(origin.threads[0]) === thread
     && githubNumber(origin.meta.number) === pr.number && (origin.source === SOURCE || origin.source === 'github-issue')
   const opened = agentPull(pr, ctx.deployment, scope) && ownsBranch(ctx, ticket, pr.head.ref)
@@ -249,8 +257,14 @@ export function claimPull(ctx: SourceContext, ticketId: string, pr: Pull, report
       ctx.threads.patch(thread, { repository: scope.repository, number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login })
     })
   }
-  if (reported) ctx.threads.patch(thread, { verifiedPull: observation(ctx, pr, scope), developmentHead: key(ticketId, pr.head.sha) })
+  if (source === 'report') ctx.threads.patch(thread, { verifiedPull: observation(ctx, pr, scope), developmentHead: key(ticketId, pr.head.sha) })
   return undefined
+}
+export function pullFact(ctx: SourceContext, pr: Pull): PullFact {
+  const scope = scopeOf(ctx)
+  if (!pullInScope(ctx, pr, scope) || !['open', 'closed'].includes(pr.state)) throw new UserError('notAdmissible', { reason: 'Unverified GitHub pull request' })
+  return { repository: scope.repository, number: pr.number, thread: threadKey(githubThread(pr.number, scope)),
+    state: pr.merged ? 'merged' : pr.state === 'open' ? 'open' : 'closed', sha: pr.head.sha, draft: !!pr.draft }
 }
 /**
  * Reconciles a polled PR's open/merged/closed state and auto-merge fact with any bound or branch-matching ticket.
@@ -264,6 +278,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   if (!pullInScope(ctx, pr, scope)) return ended
   const ref = githubThread(pr.number, scope), thread = threadKey(ref)
   ctx.threads.patch(thread, { repository: scope.repository, verifiedPull: observation(ctx, pr, scope) })
+  ctx.tickets.observeDelivery?.(pullFact(ctx, pr))
   if (ended) closePull(ctx, pr, scope)
   else {
     const candidates = agentPull(pr, ctx.deployment, scope) ? ctx.tickets.open().filter(ticket =>
@@ -272,7 +287,7 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
     // A PR the ticket followed until it closed, and that is open again, is followed again.
     const reopened = ticket?.follows?.some(item => item.thread === thread && item.closed)
     const other = ticket?.follows?.some(item => !item.closed && item.thread !== thread && githubThreadAddress(item.thread))
-    if (ticket && (reopened || !other)) claimPull(ctx, ticket.id, pr, false)
+    if (ticket && (reopened || !other)) claimPull(ctx, ticket.id, pr, false, 'poll')
   }
   ctx.threads.describe(thread, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
   return ended
@@ -282,10 +297,24 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
  * Their subscription to the PR stays so a later human comment there resumes the ticket.
  */
 function closePull(ctx: SourceContext, pr: Pull, scope: GithubScope): void {
-  const ref = githubThread(pr.number, scope), key = threadKey(ref)
-  if (!ctx.tickets.open().some(ticket => ticket.follows?.some(follow => follow.thread === key && !follow.closed))) return
+  const ref = githubThread(pr.number, scope), thread = threadKey(ref)
+  const following = ctx.tickets.open().filter(ticket => ticket.follows?.some(follow => follow.thread === thread && !follow.closed))
+  if (!following.length) return
   const at = pr.merged_at ?? pr.closed_at ?? new Date().toISOString()
-  ctx.tickets.threadClosed(ref, pr.merged ? 'merged' : 'closed', at)
+  ctx.atomic(() => {
+    ctx.tickets.threadClosed(ref, pr.merged ? 'merged' : 'closed', at)
+    for (const ticket of following) {
+      const plan = ticket.acceptance
+      if (plan?.status !== 'decision' || !plan.items.some(item => item.pull?.thread === thread && item.status === 'decision')) continue
+      const request = ctx.triggers.get(ticket.origin.triggerId)
+      if (!request?.channel || request.channel.source === SOURCE) continue
+      const link = `[${scope.repository}#${pr.number}](${pr.html_url})`
+      const text = /\p{Script=Han}/u.test(request.text)
+        ? `必要交付 ${link} 已关闭，未合并。请确认用哪个 PR 替代，或是否撤回这项要求。`
+        : `Required ${link} closed without merging. Which replacement PR should count, or should this requirement be withdrawn?`
+      ctx.notify({ id: key('delivery-decision', ticket.id, thread, at), channel: request.channel, text, kind: 'notice', ticketId: ticket.id })
+    }
+  })
 }
 /**
  * Builds idempotent outbound notices for IM conversations when a ticket ends with its PR (selecting the last-closed PR it
@@ -295,6 +324,17 @@ function closePull(ctx: SourceContext, pr: Pull, scope: GithubScope): void {
 export function pullEndNotices(ticket: Ticket, request: string, repository: string,
   storedRepository: (thread: string) => string | undefined = () => undefined, origins: Trigger[] = []): OutboundMessage[] {
   const outcome = ticket.ended?.outcome
+  if (ticket.acceptance) {
+    const origin = origins.find(trigger => trigger.id === ticket.origin.triggerId)
+    const channel = origin?.channel
+    if (outcome !== 'completed' || ticket.acceptance.status !== 'met' || !channel || channel.source === SOURCE
+      || ticket.assignments.at(-1)?.report?.state === 'ready') return []
+    const links = ticket.acceptance.items.flatMap(({ required, status, pull }) => required !== false && status === 'met' && pull?.state === 'merged'
+      ? [`[${pull.repository}#${pull.number}](${githubPage(pull.repository, pull.number, true)})`] : [])
+    if (!links.length) return []
+    const text = /\p{Script=Han}/u.test(request) ? `必要交付已达标，已合并：${links.join('、')}。` : `Required deliveries accepted. Merged: ${links.join(', ')}.`
+    return [{ id: key('delivery-completed', ticket.id, ...links), channel, text, kind: 'notice', ticketId: ticket.id }]
+  }
   const follows = (ticket.follows ?? []).filter(item => item.closed && githubThreadAddress(item.thread))
   const latest = (items: Follow[]) => items.sort((a, b) => a.closed!.at.localeCompare(b.closed!.at)).at(-1)
   const follow = latest(follows.filter(item => item.own)) ?? latest(follows)

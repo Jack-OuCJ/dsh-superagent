@@ -170,10 +170,16 @@ function repositoryAvailable(ctx: RepositoryAccess, ticket: Ticket) {
   return !name || (ctx.configured() && !!ctx.config('github') && !!githubRepositoryScope(ctx.deployment, name))
 }
 
+/** Replaced PRs stay readable as history, but only current deliveries gate further work. */
+function activePulls(ticket: Ticket) {
+  const replaced = new Set(ticket.acceptance?.items.filter(item => item.status === 'replaced').map(item => item.pull?.thread))
+  return ticket.follows?.filter(item => !item.closed && !replaced.has(item.thread) && githubThreadAddress(item.thread)) ?? []
+}
+
 /** Synchronous routing cannot verify a PR head. Require the Dispatcher continuation path instead. */
 export function needsBaselineCheck(ctx: RepositoryAccess, ticket: Ticket) {
   return !repositoryAvailable(ctx, ticket) || !!latestAssignment(ticket)?.startedAt && !workspaceExists(ticket)
-    || ticket.follows?.some(item => !item.closed && githubThreadAddress(item.thread))
+    || activePulls(ticket).length > 0
 }
 /**
  * The Thread a reply in Dispatcher Session `session` continues: the one `thread` names, or the one ticket `ticket_id`
@@ -260,7 +266,7 @@ export async function replyLocal(ctx: SourceContext, session: string,
       }
     }
     check(selected)
-    const pulls = selected.follows?.filter(item => githubThreadAddress(item.thread) && !item.closed) ?? []
+    const pulls = activePulls(selected)
     if (!selected.ended && pulls.length) {
       const matched = await Promise.all(pulls.map(follow => matchesDevelopmentHead(ctx, selected, follow)))
       const current = recheckDispatch(ctx, session, target, selected)

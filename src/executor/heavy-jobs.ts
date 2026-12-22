@@ -28,7 +28,7 @@ function workload(command: string): Kind | undefined {
   return declared
 }
 
-export const HEAVY_JOB_GUIDANCE = `Start heavy shell commands (including custom scripts) with a separate comment line: # superagent:build, # superagent:suite (full tests), # superagent:gui or # superagent:web (isolated server). One job per Worker tree; the host queues and resumes automatically. Keep servers attached; only their GUI checks share the slot.`
+export const HEAVY_JOB_GUIDANCE = `Heavy shell jobs (also scripts): first line # superagent:build, # superagent:suite (full tests), # superagent:gui or # superagent:web (isolated server). Auto-queued per Worker tree. Keep servers attached; only their GUI tests share the slot.`
 
 export interface HeavyLease { kind: Kind; ticket: string; assignment: string; owner: string; jobId?: string }
 
@@ -116,7 +116,7 @@ export class HeavyJobs {
     await this.acquire(lease, signal)
     try {
       signal.throwIfAborted()
-      if (current() !== assignment) throw new UserError('mandateRevoked')
+      if (current() !== assignment) throw new UserError('heavyJobStale')
       this.save()
       const result = await next()
       lease.jobId = (result.value as { jobId?: string })?.jobId

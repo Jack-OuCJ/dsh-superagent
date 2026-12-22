@@ -1,4 +1,5 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
+import type { Acceptance } from './acceptance.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
@@ -104,14 +105,16 @@ export class Tickets extends EnginePart {
   }
   /**
    * How a ticket that follows Threads is done with them: once no Thread it opened (`own`) is still open, or, when it opened none,
-   * once every one it follows closed. It ends as the latest close among those Threads did; undefined while it is not done.
+   * once every one it follows closed. Planned deliveries end as completed only when met; legacy tickets use the latest close.
    */
-  followsDone(ticket: Ticket): Follow['closed'] {
+  followsDone(ticket: Ticket): Follow['closed'] | { outcome: 'completed'; at: string } {
+    if (ticket.acceptance && ticket.acceptance.status !== 'met') return undefined
     const follows = ticket.follows ?? []
     const own = follows.filter(item => item.own)
     const counted = own.length ? own : follows
     if (!counted.length || counted.some(item => !item.closed)) return undefined
-    return counted.map(item => item.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+    const last = counted.map(item => item.closed!).sort((a, b) => a.at.localeCompare(b.at)).at(-1)!
+    return ticket.acceptance ? { at: last.at, outcome: 'completed' } : last
   }
   /**
    * The Trigger to attach to a ticket, once the ticket may take it.
@@ -437,6 +440,7 @@ export class Tickets extends EnginePart {
   note(ticketId: string, text: string): Ticket {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (ticket.review) throw new UserError('notAdmissible', { reason: 'Independent reviews cannot receive notes from other work' })
     const at = this.now()
     this.addInput(ticket, { id: key('input', ticketId, 'note', at, text), kind: 'note', text, at })
     return this.require(ticketId)
@@ -467,6 +471,33 @@ export class Tickets extends EnginePart {
     const updated: Ticket = { ...ticket, execution: repository ? { ...execution, repository } : execution, updatedAt: this.now() }
     this.repo.tickets.save(updated)
     return updated
+  }
+  /** Keep the review fence and the version that invalidated it in the same transaction. */
+  recordAcceptance(ticketId: string, next: Acceptance) {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    for (const before of ticket.acceptance?.items ?? []) {
+      if (!before.pull || before.status === 'replaced') continue
+      const after = next.items.find(item => item.id === before.id)
+      if (after?.revision === before.revision && after.status !== 'replaced' && after.pull?.sha === before.pull.sha) continue
+      const reviews = this.repo.tickets.reviews?.(before.pull.number) ?? this.repo.tickets.list()
+      for (const other of reviews) {
+        const review = other.review
+        if (!review || review.number !== before.pull.number || review.repository !== before.repository || review.invalidated) continue
+        review.invalidated = true
+        if (review.published) review.published.invalidated = true
+        this.repo.tickets.save(other)
+      }
+    }
+    if (next.checkpoint) {
+      if (ticket.checkpoint && Date.parse(next.checkpoint.verifiedAt) < Date.parse(ticket.checkpoint.verifiedAt)) {
+        throw new UserError('notAdmissible', { reason: 'Stale checkpoint' })
+      }
+      ticket.checkpoint = next.checkpoint
+    }
+    if (next.items.length || next.integrationRequired) ticket.acceptance = next
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
   }
   /** A review has one immutable publication. Only a live review can consume a confirmation. */
   recordReview(ticketId: string, update: ReviewUpdate): void {

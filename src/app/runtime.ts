@@ -41,6 +41,7 @@ import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
+import { parseReviewIntent, parseReviewRevocation } from '../sources/review-intent.ts'
 import { githubChannelRepository, githubThreadTarget } from '../sources/github-channel.ts'
 import { githubContextRepository } from '../sources/github-read.ts'
 import { githubRepositoryScope, recordedRepository } from '../sources/github-trigger.ts'
@@ -58,6 +59,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { modelCatalog } from './host-reads.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { verifyDeliveryRepository } from '../executor/repositories.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
@@ -237,6 +239,11 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, acceptUnavailable: trigger => githubReady(trigger) ? undefined : { code: 'githubRepositoryUnavailable' },
+        reviewReply: (ticket, trigger) => {
+          const parent = sources.repliesTo(trigger), review = ticket.review
+          return !!parent && ticket.origin.triggerIds.includes(parent)
+            || !!review && !!(parseReviewIntent(trigger.text, review.number, review.repository) ?? parseReviewRevocation(trigger.text))
+        },
         retainRelease: (trigger, tickets) => this.releases.retain(trigger, tickets),
         prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           this.releases.event(event)
@@ -299,13 +306,16 @@ export class Runtime extends Service implements SourceHost {
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         record: (id, fields) => observed(store.tickets.get(id), 'release.state', fields),
         problem: () => ctx.logger.warn('dsh-superagent: deployment evidence unavailable; reconciliation pending') }, machine.stateDir)
-      this.toolHost = { mayContinue, release: this.releases, reported: ticket => {
-        const report = latestAssignment(ticket)?.report
-        if (report && (report.state === 'ready' || holdsAutomatic(report.state))) {
-          if (report.state !== 'ready') store.afterCommit(() => { pausedWorkers.add(ticket.id) })
-          observed(ticket, report.state === 'ready' ? 'ticket.ready' : 'ticket.paused', { at: report.at, status: report.state })
-        }
-      }, context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+      this.toolHost = { mayContinue, release: this.releases,
+        verifyDelivery: (execution, signal, repository, artifact) => verifyDeliveryRepository(ctx, execution, signal, () => setup.workerEnvironment, repository, artifact),
+        reported: (ticket, changed) => {
+          if (changed) store.afterCommit(() => sessions.requirementsChanged(ticket))
+          const report = latestAssignment(ticket)?.report
+          if (report && (report.state === 'ready' || holdsAutomatic(report.state))) {
+            if (report.state !== 'ready') store.afterCommit(() => { pausedWorkers.add(ticket.id) })
+            observed(ticket, report.state === 'ready' ? 'ticket.ready' : 'ticket.paused', { at: report.at, status: report.state })
+          }
+        }, context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }

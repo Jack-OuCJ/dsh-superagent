@@ -37,6 +37,10 @@ export class Engine {
     this.intake = new Intake(options, this.tickets)
   }
 
+  recordAcceptance(ticketId: string, next: NonNullable<Ticket['acceptance']>): void {
+    this.repo.atomic(() => this.tickets.recordAcceptance(ticketId, next))
+  }
+
   // Sources
 
   /**
@@ -276,7 +280,7 @@ export class Engine {
 }
 
 /** What Sources ask and tell the Engine. */
-export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
+export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed' | 'recordAcceptance'>
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */
@@ -285,4 +289,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'wake' | 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'recordReview' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository' | 'reply'>
+  | 'assignmentInterrupted' | 'recordReview' | 'recordAcceptance' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository' | 'reply'>

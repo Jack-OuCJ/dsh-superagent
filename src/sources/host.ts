@@ -63,6 +63,7 @@ export interface SourceContext {
     open(): Ticket[]
     /** The id of the ticket, ended ones included, that records `branch` as its own branch. */
     branchOwner(branch: string): string | undefined
+    observeDelivery?(fact: import('../core/acceptance.ts').PullFact): void
     /** Binds an open ticket to follow a Source Thread (`own` when opened by the ticket) so the Thread's close, not a ready report, ends the ticket. */
     bindThread(id: string, thread: ThreadRef, own: boolean): void
     /** Reports that a followed Thread closed at `at`; each open ticket following it ends once no `own` Thread remains open and no resumed work is still running. */
