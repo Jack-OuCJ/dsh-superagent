@@ -1,5 +1,7 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
+import { AcceptanceUpdateSchema } from '../acceptance-schema.ts'
+import { prepareAcceptance } from '../acceptance.ts'
 import { UserError, followupOwners, key, liveTicket, threadKey, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { checkedImText, IM_WORDS, sameName } from '../../infra/text.ts'
 import { chooseExecutionRepository, claimPull, readPull, threadInScope, ticketScopeOf, type Pull } from '../../sources/github-pull.ts'
@@ -13,9 +15,10 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { publishReview, reviewMergeTool, ReviewSchema } from './review.ts'
 
 export interface ExecutorToolsHost {
-  readonly release?: { beforeMerge(ticketId: string, triggerId: string): void; refresh(): void }
-  reported?(ticket: Ticket): void
-  readonly engine: Pick<EngineForExecutor, 'report' | 'recordReview' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository'>
+  verifyDelivery?(execution: NonNullable<Ticket['execution']>, signal: AbortSignal, repository: string, artifact?: { artifact: string; fingerprint: string }): Promise<void>
+  readonly release?: { completed?(id: string): import('../release-ledger.ts').Release | undefined; beforeMerge(ticketId: string, triggerId: string): void; refresh(): void }
+  reported?(ticket: Ticket, changed?: boolean): void
+  readonly engine: Pick<EngineForExecutor, 'report' | 'recordAcceptance' | 'recordReview' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext' | 'executionRepository'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic' | 'receipts' | 'settings' | 'triggers' | 'threads'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
@@ -121,6 +124,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         reason: z.string().trim().min(1).max(300).describe('How it relates, in one sentence.'),
       }).strict(),
       execute: async args => host.store.atomic(() => {
+        if (ticket.review) throw new UserError('notAdmissible', { reason: 'Independent reviews cannot follow threads for context' })
         const at = args.thread.indexOf(':')
         if (at < 1 || at === args.thread.length - 1) throw new Error('A thread key is <source>:<id>, such as github:<number>')
         const source = args.thread.slice(0, at)
@@ -151,6 +155,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       schema: z.object({
         state: z.enum(['progress', 'handoff', 'ready', 'blocked', 'failed', 'dropped']),
         handoff: HandoffSchema.optional(),
+        acceptance: AcceptanceUpdateSchema.optional().describe('Explicit development only. Register each agreed item with its canonical owner/name and pr_number (local artifact: registered name, artifact relative file path and SHA-256 fingerprint). Omit outer repository. Set seal=true once the list is complete (implicit on ready). Record verification against the exact SHA and item revision. For confirmed changes quote the requester’s entire exact follow-up in change.requirement, with its trigger and the prior plan revision. Re-read ticket before writes and notify affected delegates.'),
         summary: z.string().min(1),
         ...ticket.review ? { review: ReviewSchema.optional().describe('Publish an independent review with state=ready and pr_number. Keep the full report and JSON in summary.') } : {},
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
@@ -165,12 +170,16 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if ((args.state === 'handoff') !== !!args.handoff || (args.handoff && (args.human_action || args.reply_to_trigger_id || args.question_for_trigger_id))) {
           throw new UserError('handoffFields')
         }
+        if ((args.acceptance || current.acceptance) && (args.repository || args.handoff)) throw new UserError('notAdmissible', { reason: 'Delivery items cannot change execution repository or draft handoff' })
+        const commit = await prepareAcceptance(host, current, args.acceptance, args.pr_number, args.state === 'ready', signal)
         const change = args.repository !== undefined ? repositoryChange(host.github, current, args.repository) : undefined
         const target = change ? withRepository(current, change.repository) : current
-        const github = args.pr_number != null ? executionGithub(host.github, target) : undefined
+        const github = !commit && args.pr_number != null ? executionGithub(host.github, target) : undefined
         const pull = github && args.pr_number != null ? await readPull(github, args.pr_number, signal) : undefined
         // Record the repository, claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and the receipt or relay commits with its report.
         return host.store.atomic(() => {
+          if (!commit && host.store.tickets.get(ticketId)?.acceptance) throw new UserError('notAdmissible', { reason: 'Delivery plan changed; re-read the ticket' })
+          const acceptance = commit?.()
           const receipt = args.handoff && draftReceipt(host, host.store.tickets.get(ticketId)!, pull, args.handoff)
           // A retry cannot bind a second PR, even if both drafts use the ticket branch.
           const previous = receipt && host.store.receipts.get(receipt.id)
@@ -185,7 +194,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
-          host.reported?.(updated)
+          host.reported?.(updated, !!args.acceptance?.change)
           if (receipt) {
             host.github.notify(receipt)
             return { reported: true, notification: 'source', status: host.store.replyStatus(receipt.id) }
@@ -200,7 +209,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           if (relay) host.sessions.relay(relay.id, relay.text)
           const notification = relay ? 'orchestrator' : 'internal_only'
           const repository = args.repository !== undefined ? { repository: ticketScopeOf(host.github, updated)?.repository ?? '' } : {}
-          return { reported: true, notification, ...repository, ...(updated.attention ? { attention: updated.attention } : {}) }
+          return { reported: true, notification, ...repository, ...acceptance && { acceptance }, ...(updated.attention ? { attention: updated.attention } : {}) }
         })
       },
     }),

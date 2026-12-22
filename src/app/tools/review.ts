@@ -3,9 +3,9 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { followupOwners, liveTicket, UserError, type Ticket } from '../../core/index.ts'
 import { checkedImText } from '../../infra/text.ts'
-import { conversationReviews, parseReviewIntent, parseReviewRevocation, reviewReplyError, reviewReplyText } from '../../sources/review-intent.ts'
+import { afterReviewConflict, conversationReviews, parseReviewIntent, parseReviewRevocation, reviewReplyError, reviewReplyText, reviewTarget } from '../../sources/review-intent.ts'
 import { ticketScopeOf, type Pull } from '../../sources/github-pull.ts'
-import { githubRepositoryScope, reviewConfirmation } from '../../sources/github-trigger.ts'
+import { reviewConfirmation } from '../../sources/github-trigger.ts'
 import type { ExecutorToolsHost } from './executor.ts'
 import { tool } from './tool.ts'
 
@@ -23,6 +23,7 @@ export function publishReview(host: ExecutorToolsHost, ticket: Ticket, pull: Pul
   const origin = host.github.triggers.get(ticket.origin.triggerId)
   if (!review || !origin?.channel || !['local', 'feishu'].includes(origin.source) || pull?.number !== review.number
     || pull.state !== 'open' || pull.merged || pull.draft || !liveTicket(ticket)) throw refusal('Review requires its open, non-draft PR and original channel')
+  if (review.invalidated || review.published?.invalidated) throw refusal('Review invalidated; re-review required. 审查已失效，需重新审查。')
   if (input.head_sha !== pull.head.sha) throw changed(input.head_sha, pull.head.sha)
   const ambiguous = conversationReviews(host.store, origin, review.number).some(other => other.review?.repository !== review.repository)
   const confirm = reviewConfirmation(review.number, ambiguous ? review.repository : '')
@@ -34,14 +35,15 @@ export function publishReview(host: ExecutorToolsHost, ticket: Ticket, pull: Pul
   return { reported: true, notification: 'source', status: reply.status }
 }
 
-type MergeHost = Pick<ExecutorToolsHost, 'engine' | 'store' | 'github' | 'release'>
+type MergeHost = Pick<ExecutorToolsHost, 'engine' | 'store' | 'github'> & {
+  release?: Pick<NonNullable<ExecutorToolsHost['release']>, 'beforeMerge' | 'refresh'>
+}
 
 /** Require both input order and source time: a late backfill cannot undo a later withdrawal. */
 function confirmed(host: MergeHost, id: string, triggerId: string) {
   const ticket = host.store.tickets.get(id), review = ticket?.review, published = review?.published
-  const repository = review && githubRepositoryScope(host.github.deployment, review.repository)?.repository
+  const repository = ticket && reviewTarget(host.github, ticket, 'merge')
   if (!ticket || !review || !published || published.invalidated || !repository || !liveTicket(ticket) || ticket.mandate.strength !== 'explicit'
-    || !ticket.follows?.some(follow => !follow.own && !follow.closed)
     || ticketScopeOf(host.github, ticket)?.repository !== repository) throw refusal('No active independent review')
   const trigger = host.store.triggers.get(triggerId)
   const intent = trigger && parseReviewIntent(reviewReplyText(trigger, id) ?? '', review.number, review.repository)
@@ -50,7 +52,8 @@ function confirmed(host: MergeHost, id: string, triggerId: string) {
   if (error) throw refusal(`Invalid confirmation: ${error.message}`)
   const inputs = ticket.inputs.flatMap(item => item.kind === 'trigger' && item.human && !item.context ? [item.triggerId] : [])
   const index = inputs.indexOf(triggerId)
-  if (index < 0 || !followupOwners(trigger, host.store).includes(id) || host.store.settings().paused
+  if (!afterReviewConflict(ticket, trigger)
+    || index < 0 || !followupOwners(trigger, host.store).includes(id) || host.store.settings().paused
     || published.consumed === triggerId || published.merged) throw refusal('Need fresh, unconsumed merge confirmation for this active review')
   for (const [i, input] of inputs.entries()) {
     if (i === index) continue
@@ -112,7 +115,9 @@ export const reviewMergeTool = (host: MergeHost, id: string) => tool({
     }
     host.store.atomic(() => {
       const current = confirmed(host, id, trigger_id)
-      if (current.repository !== repository || current.receipt !== receipt) throw refusal('Review changed during preflight')
+      if (current.repository !== repository || current.number !== number || current.sha !== sha || current.receipt !== receipt) {
+        throw refusal('Review changed during preflight')
+      }
       host.engine.recordReview(id, { receipt, consumed: trigger_id })
     })
     let failure: unknown

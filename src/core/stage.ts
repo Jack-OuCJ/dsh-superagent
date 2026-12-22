@@ -12,7 +12,8 @@ export function ticketStage(ticket: Ticket): TicketStage {
   if (ticket.attention) return { stage: 'person', action: 'answer' }
   const assignment = latestAssignment(ticket)
   const report = assignment?.report?.state
-  if (report === 'ready') return { stage: 'person', action: 'review' }
+  if (ticket.acceptance?.status === 'decision') return { stage: 'person', action: 'answer' }
+  if (report === 'ready' && (!ticket.acceptance || ticket.acceptance.status === 'met')) return { stage: 'person', action: 'review' }
   // A human follow-up after a draft handoff, blocked or failed report returns the ticket to the executor.
   if (holdsAutomatic(report) && waitsForPerson(ticket)) return { stage: 'person', action: report }
   if (!assignment || assignment.state === 'pending') return { stage: 'working', action: 'queued' }

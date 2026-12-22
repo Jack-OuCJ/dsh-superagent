@@ -302,10 +302,13 @@ export interface Ticket {
    * `Tickets.unfinished`), and then its next `ready` or `dropped` report ends it.
    */
   follows?: Follow[]
+  /** Optional negotiated deliverables; subscriptions alone never constitute evidence. */
+  acceptance?: import('./acceptance.ts').Acceptance
+  checkpoint?: import('./acceptance.ts').Acceptance['checkpoint']
   /** An administrator-configured deployment runs through its adapter, never a model Session. */
   releaseId?: string
   /** Independent manual review, never the development owner. Pinned at acceptance. */
-  review?: { number: number; repository: string; published?: { sha: string; receipt: string; consumed?: string; invalidated?: true; merged?: string } }
+  review?: { number: number; repository: string; confirmationFloor?: number; conflictAt?: string; invalidated?: true; published?: { sha: string; receipt: string; consumed?: string; invalidated?: true; merged?: string } }
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[]
   createdAt: string
@@ -340,6 +343,11 @@ export interface Execution {
 }
 /** The git branch a ticket's work goes on: the recorded one, else `agent/<name>` as before branches were recorded. */
 export const executionBranch = (execution: Pick<Execution, 'name' | 'branch'>): string => execution.branch ?? `agent/${execution.name}`
+
+/** Shared floor for intake, queued delivery and resource reads. A matching target is not proof of consent. */
+export function reviewInputEligible(ticket: Ticket, trigger: Trigger | undefined, context: boolean): boolean {
+  return !context && !!trigger?.human && (trigger.meta.targetTicket === undefined || trigger.meta.targetTicket === ticket.id)
+}
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended

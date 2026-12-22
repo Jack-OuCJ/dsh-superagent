@@ -111,6 +111,52 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
   </Section>
 }
 
+function DeliveryAcceptance({ ticket }: { ticket: TicketPageView }) {
+  const { t } = usePanel()
+  const plan = ticket.acceptance
+  if (!plan) return null
+  const required = new Set(ticket.effectiveRequiredIds)
+  const status = plan.sealed || plan.status === 'decision' ? plan.status : 'pending'
+  return <Section title={t('acceptanceTitle')} icon="decision" badge={<Tag tone={status === 'met' ? 'success' : 'warning'}>
+    {t(`acceptance.${status}`)}</Tag>}>
+    <div className="dt-row-meta">
+      {!plan.sealed && <span>{t('acceptanceIncomplete')}</span>}
+      {plan.partial && <Tag tone="info">{t('acceptancePartial')}</Tag>}
+      <span>{t('acceptanceRevision', { revision: plan.revision })}</span>
+      {(plan.integrationRequired || plan.integration) && <span>{t('deliveryIntegration', { state: t(plan.integration
+        ? 'deliveryVerified' : 'deliveryUnverified') })}</span>}
+    </div>
+    <ul className="dt-list">{plan.items.map(item => {
+      const { pull, status, evidence } = item
+      return <li className="dt-row" key={item.id}>
+        <Dot state={status === 'met' ? 'done' : status === 'decision' ? 'warning' : 'idle'} />
+        <div className="dt-row-main">
+          <div className="dt-row-title dt-delivery-title">
+            <span>{item.repository}{pull && ` #${pull.number}`}</span>
+            <Tag tone="neutral">{t(required.has(item.id) || item.required !== false ? 'deliveryRequired' : 'deliveryOptional')}</Tag>
+            <Tag tone={status === 'met' ? 'success' : status === 'decision' ? 'warning' : 'neutral'}>{t(`acceptance.${status}`)}</Tag>
+            <span>{item.criterion}</span>
+          </div>
+          <div className="dt-row-meta">
+            <span>{item.id} · r{item.revision}</span>
+            {item.replaces && <span>{t('deliveryReplaces', { id: item.replaces })}</span>}
+            <span className="dt-mono">{pull?.sha ?? item.fingerprint}</span>
+            <span>{t(`endpoint.${item.endpoint}`, { environment: item.environment ?? '' })}</span>
+            {pull && <span>{t(pull.state === 'open' ? pull.draft ? 'deliveryDraft' : 'deliveryOpen' : `outcome.${pull.state}`)}</span>}
+            {status !== 'replaced' && <>
+              <span>{t(evidence.some(e => e.kind === 'verification') ? 'deliveryVerified' : 'deliveryUnverified')}</span>
+              <span>{t(evidence.some(e => e.kind === 'review') ? 'deliveryReviewed' : item.reviewRequired
+                ? 'deliveryUnreviewed' : 'deliveryNoReview')}</span>
+              {item.endpoint === 'deployed' && <span>{t(evidence.some(e => e.kind === 'deployment')
+                ? 'deliveryDeployed' : 'deliveryUndeployed')}</span>}
+            </>}
+          </div>
+        </div>
+      </li>
+    })}</ul>
+  </Section>
+}
+
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
@@ -160,6 +206,7 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    <DeliveryAcceptance ticket={data} />
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>
