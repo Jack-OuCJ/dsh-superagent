@@ -12,6 +12,7 @@ import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Execu
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
+import { workflowPrepare } from '../workflow-debug.ts'
 import { held, modelRecovered, recoveryState, reserveRecovery, retryLimit as TRANSIENT_TRIES, supervision, version } from '../watchdog/recovery.ts'
 import { KV } from '../kv.ts'
 import type { Store } from '../app/store.ts'
@@ -201,7 +202,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
     : workerAssignment(ticket, note.trim())
   const root = executionRoot(settings, stateDir)
   const directory = join(root, ticketDateSegment(ticket.createdAt), name)
-  return { name, directory, root, assignment, branch,
+  return { name, directory, root, assignment, branch, workflowDebug: settings.executor.workflowDebug,
     ...outcome.sessionTitle ? { sessionTitle: outcome.sessionTitle } : {},
     ...outcome.repository ? { repository: outcome.repository } : {} }
 }
@@ -418,8 +419,10 @@ export class DshExecutor implements Executor {
     const root = ticket.execution?.root || parent
     if (root !== parent) await mkdir(root, { recursive: true })
     await mkdir(parent, { recursive: true })
-    const command = this.host.store.settings().executor.prepare.trim()
+    const debug = ticket.execution?.workflowDebug
+    const { command } = workflowPrepare(this.host.store.settings().executor.prepare, debug)
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
+    if (debug !== undefined) env.DSH_WORKFLOW_DEBUG = debug ? '1' : '0'
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
     if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], root, signal, { ...env, ...this.host.workerEnvironment })

@@ -2,6 +2,7 @@
 import type { FieldSpec } from '../sources/kind.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { DEFAULT_WORKER_TOOLS } from '../worker-tools.ts'
+import { workflowDebugDefault } from '../workflow-debug.ts'
 import { KV } from '../kv.ts'
 import type { Store, SettingsVersion } from './store.ts'
 
@@ -10,7 +11,7 @@ type SourceSettings = SettingsVersion['settings']['sources'][string]
 export type SettingsChangeCode = 'ruleAdded' | 'ruleRenamed' | 'ruleInstruction' | 'ruleEnabled' | 'ruleDisabled' | 'ruleRemoved'
   | 'sourceEnabled' | 'sourceDisabled' | 'sourceField' | 'sourceRowsAdded' | 'sourceRowsRemoved' | 'sourceRowsChanged' | 'sourceAdmission'
   | 'mode' | 'timeout' | 'evalModel' | 'executorModel' | 'maxWorkers' | 'paused' | 'resumed' | 'executionDirectory' | 'prepareCommand'
-  | 'blockedCommands' | 'workerToolsAdded' | 'workerToolsRemoved'
+  | 'workflowDebug' | 'blockedCommands' | 'workerToolsAdded' | 'workerToolsRemoved'
 /** A single settings diff entry rendered by the panel using `change.<code>` and field labels from the Source listing. */
 export interface SettingsChange {
   code: SettingsChangeCode; items?: string[]; from?: string | number | boolean; to?: string | number | boolean; name?: string; source?: string
@@ -71,6 +72,8 @@ function settingsChanges(before: SettingsVersion['settings'], after: SettingsVer
   if (before.paused !== after.paused) changes.push({ code: after.paused ? 'paused' : 'resumed' })
   if (before.executor.directory !== after.executor.directory) changes.push({ code: 'executionDirectory', from: before.executor.directory, to: after.executor.directory })
   if (before.executor.prepare !== after.executor.prepare) changes.push({ code: 'prepareCommand' })
+  const from = workflowDebugDefault(before.executor), to = workflowDebugDefault(after.executor)
+  if (from !== to) changes.push({ code: 'workflowDebug', from, to })
   if (!same(before.executor.blockedCommands, after.executor.blockedCommands)) changes.push({ code: 'blockedCommands', from: before.executor.blockedCommands.join(' '), to: after.executor.blockedCommands.join(' ') })
   const oldTools = before.executor.workerTools ?? DEFAULT_WORKER_TOOLS, newTools = after.executor.workerTools ?? DEFAULT_WORKER_TOOLS
   const added = newTools.filter(name => !oldTools.includes(name)), removed = oldTools.filter(name => !newTools.includes(name))

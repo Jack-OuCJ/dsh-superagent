@@ -1,5 +1,6 @@
 /** Concurrency, retry, and validation tests for settings saves, pause toggling, and policy synchronization. */
 import { afterEach, expect, it, vi } from 'vitest'
+import { ExecutorConfigSchema } from '../src/policy.ts'
 import { UserError } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { Setup } from '../src/app/setup.ts'
@@ -14,6 +15,28 @@ function deferred<T>() {
   return { promise, resolve }
 }
 const model = { provider: 'worker-provider', model: 'worker-model' }
+
+it('inherits a legacy workflow debug prefix only until the panel chooses a default', async () => {
+  const prepare = 'DSH_WORKFLOW_DEBUG=1 ~/scripts/prepare-workspace.sh'
+  expect(ExecutorConfigSchema.parse({ prepare })).toMatchObject({ prepare, workflowDebug: true })
+  for (const prefix of ['env ', 'export ', 'COUNT=12 NOTE="keep this" ']) {
+    expect(ExecutorConfigSchema.parse({ prepare: prefix + prepare }).workflowDebug).toBe(true)
+  }
+  for (const text of ['', 'echo "DSH_WORKFLOW_DEBUG=1"', '# DSH_WORKFLOW_DEBUG=1', 'DSH_WORKFLOW_DEBUG=10 ./prepare']) {
+    expect(ExecutorConfigSchema.parse({ prepare: text }).workflowDebug).toBe(false)
+  }
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const save = (value: unknown, origin: 'panel' | 'tool') => settings.save('executor', value, store.blockRevision('executor'), origin)
+  const legacy = { ...store.settings().executor, prepare, workflowDebug: true }
+  await save(legacy, 'panel')
+  const off = { ...legacy, workflowDebug: false }
+  await expect(save(off, 'tool')).rejects.toThrow(new UserError('panelOnlyEnvironment'))
+  await save(off, 'panel')
+  const { workflowDebug: _omitted, ...oldDraft } = legacy
+  await save({ ...oldDraft, maxWorkers: 4 }, 'panel')
+  expect(settings.view().executor.value).toMatchObject({ workflowDebug: false, prepare, maxWorkers: 4 })
+})
 
 it('refuses a save of a block that another save changed during its model or account check, and saves nothing of it', async () => {
   h = await startRuntime()

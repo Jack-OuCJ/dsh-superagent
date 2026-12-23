@@ -1,8 +1,75 @@
+import { execFileSync } from 'node:child_process'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
+import { workflowPrepare } from '../src/workflow-debug.ts'
 import { feishu, startRuntime } from './fixtures/host.ts'
+
+it.each([
+  ['# workspace\nDSH_WORKFLOW_DEBUG=1 ', true, ''],
+  ['set -e\nDSH_WORKFLOW_DEBUG=1 ', true, ''],
+  ['export DSH_WORKFLOW_DEBUG=1&& ', true, ''],
+  ['NOTE=${NOTE:-use DSH_WORKFLOW_DEBUG=1 here} ', false, 'use DSH_WORKFLOW_DEBUG=1 here'],
+  ['env NOTE="$HOME" DSH_WORKFLOW_DEBUG=1 ', true, '/isolated'],
+  ['NOTE="$HOME/bin:$PATH" DSH_WORKFLOW_DEBUG=1 ', true, '/isolated/bin:/usr/bin:/bin'],
+  ['NOTE=${HOME}/bin DSH_WORKFLOW_DEBUG=1 ', true, '/isolated/bin'],
+] as const)('resolves legacy Debug assignments without changing shell data: %s', (prefix, enabled, note) => {
+  const prepare = prefix + `sh -c 'printf "%s:%s" "$DSH_WORKFLOW_DEBUG" "$NOTE"'`
+  expect(workflowPrepare(prepare).enabled).toBe(enabled)
+  const { command } = workflowPrepare(prepare, false)
+  const env = { DSH_WORKFLOW_DEBUG: '0', HOME: '/isolated', PATH: '/usr/bin:/bin' }
+  expect(execFileSync('sh', ['-c', command], { env, encoding: 'utf8' })).toBe(`0:${note}`)
+})
+
+it('applies the saved Debug default to new workspaces only, overriding the old shell prefix', async () => {
+  const h = await startRuntime()
+  try {
+    const { store } = h.runtime
+    const script = join(h.directory, 'prepare.sh')
+    writeFileSync(script, `set -eu
+      mkdir -p "$DSH_SUPERAGENT_DIR"
+      cd "$DSH_SUPERAGENT_DIR"
+      printf '%s' "$1" > argument
+      if [ "$DSH_WORKFLOW_DEBUG" = 1 ]; then
+        mkdir observability
+        printf '{"ticket":"%s"}' "$DSH_SUPERAGENT_TICKET" > observability/active-v2.json
+      fi`)
+    h.hooks.stdout = ([command, ...args], { cwd, env }) => {
+      if (command === 'sh') return execFileSync(command, args, { cwd, env, encoding: 'utf8' })
+    }
+    const save = async (workflowDebug: boolean, prefix = '') => {
+      const prepare = `${prefix}sh "${script}" 'DSH_WORKFLOW_DEBUG=1'`
+      const response = await h.api('PUT', 'settings/executor', { revision: store.blockRevision('executor'),
+        value: { ...store.settings().executor, workflowDebug, prepare } })
+      expect(response.status).toBe(200)
+      expect(store.settings().executor).toMatchObject({ workflowDebug, prepare })
+    }
+    // The prepare script can finish before the launch effect has started the Worker.
+    const launch = async (id: string) => {
+      const { ticket } = await h.acceptedTicket(feishu(id, 'new workspace'))
+      await vi.waitFor(() => expect(store.tickets.get(ticket.id)?.assignments.at(-1)?.state).toBe('running'))
+      return ticket
+    }
+    const legacy = 'DSH_WORKFLOW_DEBUG=1 '
+    await save(false, legacy)
+    const first = await launch('1')
+    const root = first.execution!.directory
+    expect(readFileSync(join(root, 'argument'), 'utf8')).toBe('DSH_WORKFLOW_DEBUG=1')
+    expect(existsSync(join(root, 'observability'))).toBe(false)
+    await save(true)
+    const second = await launch('2')
+    const dir = join(second.execution!.directory, 'observability')
+    const marker = join(dir, 'active-v2.json')
+    expect(JSON.parse(readFileSync(marker, 'utf8'))).toEqual({ ticket: second.id })
+    expect(readFileSync(join(dir, 'runtime.jsonl'), 'utf8')).toContain('ticket.started')
+    await save(false, 'env COUNT=12 NOTE="keep this" ' + legacy)
+    const third = await launch('3')
+    expect(existsSync(join(third.execution!.directory, 'observability'))).toBe(false)
+    expect(existsSync(marker)).toBe(true)
+    expect(existsSync(join(root, 'observability'))).toBe(false)
+  } finally { await h.stop() }
+})
 
 it('records only committed Worker lifecycle facts with matching Debug permission', async () => {
   const h = await startRuntime()
