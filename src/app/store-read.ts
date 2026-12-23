@@ -6,6 +6,10 @@ import type { Dropped, Receipt, TimelinePlace } from './store.ts'
 export function storeReads(db: DatabaseSync) {
   const values = <T>(sql: string, ...parameters: SQLInputValue[]): T[] => db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   return {
+  /** Only consult registered workspaces; avoid loading historical ticket bodies for the panel. */
+  retrospectiveTickets: () => db.prepare(`SELECT id, value ->> '$.execution.directory' AS directory FROM ticket
+    WHERE value ->> '$.ended.outcome' IN ('completed', 'merged') AND value -> '$.releaseId' IS NULL
+    AND value ->> '$.execution.directory' IS NOT NULL`).all() as { id: string; directory: string }[],
   /** Earliest implementation Ticket explicitly titled with the complete optimization id, including ended work. */
   optimizationTicket: (id: string): string | undefined => {
     const row = db.prepare(`SELECT id FROM ticket WHERE value -> '$.review' IS NULL AND value -> '$.releaseId' IS NULL

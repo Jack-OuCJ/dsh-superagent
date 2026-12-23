@@ -1,6 +1,7 @@
 /** Local files stay in the overview's memory. Switching inputs replaces the whole review. */
 import { useRef, useState } from 'react'
-import { Button, Modal } from './controls.tsx'
+import { usePoll } from './api.ts'
+import { Button, InfoTip, Modal } from './controls.tsx'
 import { zh, type DshSuperagentKey } from './locales.ts'
 import { demo, exampleKeys, examples, type Example } from './feedback-demo.ts'
 import { metrics, openReport, reportSafety, rules, signals, value, type Group, type Metric, type Period, type Report } from './feedback-report.ts'
@@ -163,6 +164,48 @@ function Results({ report, example }: { report: Report; example?: Example }) {
   </>
 }
 
+function Retrospective() {
+  const { t, call } = usePanel()
+  // Refresh on entry and tab return, not on every five-second overview poll.
+  const { data, error, reload } = usePoll(() => call('GET retrospective'), [call], 300_000)
+  const retry = (message: string) => <div className="dt-actions" role="status">
+    <Hint>{message}</Hint>
+    <Button variant="outline" size="sm" onClick={() => void reload()}>{t('retro.retry')}</Button>
+  </div>
+  if (error) return retry(t('retro.error'))
+  if (!data) return <Hint>{t('loading')}</Hint>
+  const { complete, partial, missing, failed, delivery, review } = data
+  const failure = failed > 0 && retry(t('retro.failed', { failed }))
+  if (!complete && !partial && !missing) return failure || <Hint>{t('retro.empty')}</Hint>
+  const reviewed = review.pass + review.fail
+  const unknown = t('feedback.unknown')
+  const duration = (ms: number | null) => ms === null ? unknown : `${ms / 1000} s`
+  const stat = (label: string, value: number | string) => <span className="dt-stat">
+    <span className="dt-stat-label">{label}</span> <span className="dt-stat-value">{value}</span>
+  </span>
+  return <>
+    <Hint>{t('retro.scope')}</Hint>
+    <div className="dt-stats">
+      {stat(t('retro.complete'), complete)}
+      {stat(t('retro.partial'), partial)}
+      {stat(t('feedback.missing'), missing)}
+    </div>
+    {failure}
+    {!complete ? <Hint>{t('retro.noSamples')}</Hint> : <>
+      <div className="dt-stats">
+        {stat(t('retro.deliveries'), delivery.count)}
+        {stat(t('feedback.M1'), duration(delivery.p50Ms))}
+        {stat(t('feedback.M2'), duration(delivery.p90Ms))}
+      </div>
+      <div className="dt-stats">
+        {stat(t('feedback.M6'), reviewed ? `${percent(review.pass / reviewed)} (${review.pass}/${reviewed})` : unknown)}
+        {stat(t('feedback.blockedReview'), review.blocked)}
+        {stat(t('feedback.absentReview'), complete - reviewed - review.blocked)}
+      </div>
+    </>}
+  </>
+}
+
 export function Feedback() {
   const { t } = usePanel()
   const input = useRef<HTMLInputElement>(null)
@@ -181,8 +224,10 @@ export function Feedback() {
     } catch { if (stamp === request.current) setFailed(true) }
   }
   return <section className="dt-feedback" aria-label={t('feedback.title')}>
+    <h2 className="dt-block-title">{t('feedback.title')}<InfoTip text={t('retro.details')} /></h2>
+    <Retrospective />
     <div className="dt-actions">
-      <h2 className="dt-block-title">{t('feedback.title')}</h2>
+      <strong>{t('retro.trial')}</strong>
       <input hidden ref={input} aria-label={t('feedback.open')} type="file" multiple accept=".json,application/json" onChange={event => {
         const files = Array.from(event.target.files ?? [])
         event.target.value = ''
@@ -192,7 +237,6 @@ export function Feedback() {
       <Button size="sm" variant="ghost" onClick={() => simulate('queries')}>{t('feedback.demo')}</Button>
     </div>
     {failed && <p role="alert" className="dt-error">{t('feedback.error')}</p>}
-    {!report && <Hint>{t('feedback.empty')}</Hint>}
     {report && <Modal className="dt-review-modal" open onClose={reset} closeLabel={t('close')}
       footer={<Button variant="outline" onClick={reset}>{t('close')}</Button>}
       title={`${t('feedback.title')} · ${t(report.gaps.includes('simulation') ? 'feedback.simulated' : 'feedback.local')}`}>

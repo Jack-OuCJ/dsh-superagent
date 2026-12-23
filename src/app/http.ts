@@ -26,6 +26,7 @@ import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
+import { retrospective } from './views/retrospective.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
@@ -218,6 +219,7 @@ function routes(ctx: Context, runtime: HttpHost): Routes {
       const { sessionId, expectedMasterId } = z.object({ sessionId: id, expectedMasterId: id }).strict().parse(await body(2048))
       return runtime.rebindMaster(sessionId, expectedMasterId)
     },
+    'GET retrospective': () => retrospective(store),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks, runtime.configured() ? runtime.deployment : undefined),

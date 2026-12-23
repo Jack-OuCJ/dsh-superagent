@@ -336,6 +336,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/releases.ts`, `release-ledger.ts` | Verified review replies, reconciliation against the merged commit, local grants and deployment execution receipts |
 | `src/app/workflow-finalization.ts` | Checks workspace ownership and Debug permission before closing a recording segment |
 | `src/app/workflow-events.ts`, `workflow-events-model.ts`, `workflow-events-tools.ts` | Ticket-scoped Debug events for model attempts, tools, jobs and worker lifecycles |
+| `src/app/workflow-finalization.ts` | Checks workspace registration and Debug authorization, and finalizes observation segments on committed reports or Ticket outcomes |
+| `src/app/views/retrospective.ts` | `GET retrospective`: reads authorized summaries of completed or merged Tickets and returns only counts and delivery percentiles |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
@@ -421,7 +423,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
 | `src/client/feedback-actions.tsx`, `feedback-review.tsx` | Case identity, explicit decisions, manual merge receipts and comparison of follow-up reports against the expected workflow. |
-| `src/client/feedback.tsx`, `feedback-report.ts`, `feedback-demo.ts` | Engineering review on the overview. Open one authorized, de-identified `pilot.py` JSON report and optionally matching `aggregate.py` replay files together (up to 101 files, 8 MiB total). The panel reads them in memory, shows the report's decision and separate candidate signals, and discards the selection on close or navigation. Replay examples replace the selection with synthetic data. |
+| `src/client/feedback.tsx`, `feedback-report.ts`, `feedback-demo.ts` | Engineering review on the overview automatically displays local Ticket metrics. For a separate trial, open one authorized, de-identified `pilot.py` JSON report and optionally matching `aggregate.py` replay files together (up to 101 files, 8 MiB total). The panel reads them in memory, shows the report's decision and separate candidate signals, and discards the selection on close or navigation. Replay examples replace the selection with synthetic data. |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
@@ -497,6 +499,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/review-intent.spec.ts`, `release-flow.spec.ts`, `release-ledger.spec.ts` | Independent grants, revocation, merge timing, launch handshake and restart recovery |
 | `tests/workflow-finalization.spec.ts` | Report tails, revocation and workspace ownership checks at finalization |
 | `tests/workflow-events.spec.ts`, `workflow-lifecycle.spec.ts` | Debug consent, dispatch and settlement, retry timing, subagents and committed reports |
+| `tests/workflow-finalization.spec.ts`, `retrospective.spec.ts` | Segment closure, recovery and authorized Ticket summaries. Set `WORKFLOW_HOME_FIXTURE` to a trusted Home Repo checkout to include the collector integration tests. |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |

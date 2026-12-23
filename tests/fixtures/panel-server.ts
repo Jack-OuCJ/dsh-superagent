@@ -100,6 +100,8 @@ export interface PanelServer {
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
   person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
+  retrospective: ApiResponse<'GET retrospective'>
+  retrospectiveError?: string
   feedback?: Record<string, ApiResponse<'GET feedback/:id'>>
   requests: { path: string; method: string; body?: unknown }[]
   /** Requests with undeclared query params or invalid body presence; asserted empty after each test. */
@@ -264,6 +266,8 @@ function initial(): PanelServer {
         name: 'Widgets Bot' } } },
     settings, revisions: { policy: 3, eval: 1, executor: 0 },
     cleanup: { settings: { enabled: false, cacheHours: 24, completedHours: 72, stoppedHours: 168, archiveHours: 168, intervalHours: 6 }, history: [] },
+    retrospective: { complete: 0, partial: 0, missing: 0, failed: 0, delivery: { count: 0, p50Ms: null, p90Ms: null },
+      review: { pass: 0, fail: 0, blocked: 0 } },
     manual: { items: [] },
     preview: { token: 'preview-1', rows: [] },
     archives: { items: [] }, archivePage: () => undefined,
@@ -309,6 +313,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
   'PUT main-session': { body: true, answer: () => refuse(404, 'No Session registry in the panel fixture') },
   'GET overview': { answer: overviewView },
+  'GET retrospective': { answer: () => server.retrospectiveError ? refuse(500, server.retrospectiveError) : server.retrospective },
   'GET feedback/:id': { answer: ({ params }) => server.feedback?.[params.id] ?? { events: [] } },
   'POST feedback/:id': { body: true, answer: ({ params, body }) => {
     const records = server.feedback ??= {}
