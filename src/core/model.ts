@@ -376,6 +376,8 @@ export function deliveriesMet(ticket: Ticket) {
  */
 export interface Execution {
   name: string; directory: string; root?: string; assignment: string; branch?: string; repository?: string
+  /** Default for first workspace preparation only. Existing grants remain local to the Ticket. */
+  workflowDebug?: boolean
   /** Initial Worker Session title supplied on acceptance; absent on older Tickets. */
   sessionTitle?: string
 }

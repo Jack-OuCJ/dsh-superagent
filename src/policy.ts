@@ -4,6 +4,7 @@
  */
 import { LIMITS } from './limits.ts'
 import { z } from 'zod'
+import { workflowDebugDefault } from './workflow-debug.ts'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
 import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffect, type SourceScope, type Strength, type Thread, type Ticket,
   type Trigger, type ActorRef, type GateResult } from './core/index.ts'
@@ -97,7 +98,8 @@ export const ExecutorConfigSchema = z.object({
   blockedCommands: z.array(CommandNameSchema).default([]),
   workerTools: z.array(z.string().refine(selectableWorkerTool, 'Reserved or invalid Worker tool'))
     .refine(names => new Set(names).size === names.length, 'Duplicate Worker tool').default(DEFAULT_WORKER_TOOLS),
-}).strict()
+  workflowDebug: z.boolean().optional(),
+}).strict().transform(value => ({ ...value, workflowDebug: workflowDebugDefault(value) }))
 export const SourceInstanceSchema = z.object({ enabled: z.boolean().default(true), config: z.record(z.string(), z.unknown()).default({}) }).strict()
 export const SettingsSchema = z.object({
   paused: z.boolean().default(false),

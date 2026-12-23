@@ -22,7 +22,7 @@ import { DEFAULT_WORKER_TOOLS } from '../worker-tools.ts'
 export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control filesystem paths, commands and work tool permissions. */
-const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands, executor.workerTools])
+const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.workflowDebug, executor.blockedCommands, executor.workerTools])
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -156,9 +156,9 @@ export class Settings {
     const rules = BLOCKS[kind as keyof typeof BLOCKS]
     if (kind === 'source' && !sources.kind(id)) throw new UserError('sourceNotInstalled', { source: id })
     const current = store.settings()
-    // A pre-upgrade panel or an old draft must not reset the permission list on an unrelated save.
+    // A pre-upgrade panel or an old draft must not reset permissions or the Debug default on an unrelated save.
     const parsed = rules.parse(block === 'executor' && value && typeof value === 'object' && !Array.isArray(value)
-      ? { workerTools: current.executor.workerTools, ...value } : value, sources, id)
+      ? { workerTools: current.executor.workerTools, workflowDebug: current.executor.workflowDebug, ...value } : value, sources, id)
     const candidate = rules.merge(current, parsed, id)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
