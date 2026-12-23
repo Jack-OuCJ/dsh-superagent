@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { latestAssignment, type Ticket, type TicketOutcome } from '../core/index.ts'
@@ -18,19 +18,36 @@ export interface Finalization extends WorkflowInfo {
 
 // Python itself can exit 2 before running the helper. Require its explicit receipt.
 const REJECTED = { code: 2, receipt: 'workflow:rejected' }
-const pendingKey = (fact: Finalization) => KV.workflow.pending(`${fact.ticket}:${fact.segment}:${fact.grant}`)
+export const pendingKey = (fact: Pick<Finalization, 'ticket' | 'segment' | 'grant'>) =>
+  KV.workflow.pending(`${fact.ticket}:${fact.segment}:${fact.grant}`)
+
+/** Only new work read on this Assignment starts another segment. */
+export function followupSegment(assignment: string, input: Ticket['inputs'][number]) {
+  if (input.kind === 'trigger' && !input.context && input.readAt && input.deliveredTo === assignment) {
+    return { segment: `${assignment}-${input.id}`, dispatchedAt: input.at, startedAt: input.readAt }
+  }
+}
+
 const failure = (id: string) => console.warn(`SuperAgent: workflow finalization pending for ${id}`)
 
 function readThrough(ticket: Ticket, assignment: string) {
   return 1 + ticket.inputs.findLastIndex(input => input.kind === 'trigger' && !!input.readAt && input.deliveredTo === assignment)
 }
 
+/** Workspace registration and projections are small, single-link snapshots, never streams. */
+export function readWorkflowFile(file: string) {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw new Error('Invalid workspace file')
+    const bytes = Buffer.allocUnsafe(stat.size)
+    if (readSync(fd, bytes) !== bytes.length || fstatSync(fd).ctimeMs !== stat.ctimeMs) throw new Error('Changed workspace file')
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } finally { closeSync(fd) }
+}
+
 function registration(directory: string, ticket: string) {
-  const read = (name: string) => {
-    const file = join(directory, name), stat = lstatSync(file)
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) throw new Error('Invalid workspace')
-    return readFileSync(file, 'utf8')
-  }
+  const read = (name: string) => readWorkflowFile(join(directory, name))
   const out = join(directory, 'observability')
   if (lstatSync(join(out, '.git'), { throwIfNoEntry: false }) || /^Ticket `([^`\n]+)`，分支 /m.exec(read('TICKET.md'))?.[1] !== ticket) return false
   return read('.repos.tsv').split(/\r?\n/).filter(Boolean).every(row => {
@@ -39,6 +56,14 @@ function registration(directory: string, ticket: string) {
     const path = resolve(directory, location), repo = existsSync(path) ? realpathSync(path) : path
     return repo !== out && !out.startsWith(repo + sep) && !repo.startsWith(out + sep)
   })
+}
+
+export function workflowPermission(directory: string, ticket: string, work = join(homedir(), 'Projects', 'home-repo', 'work')) {
+  const parent = dirname(directory)
+  if (parent !== work && (dirname(parent) !== work || !/^\d{8}$/.test(parent.slice(work.length + 1)))) return
+  if (realpathSync(directory) !== directory) return
+  const token = grant(join(directory, 'observability'), ticket)
+  if (token && registration(directory, ticket)) return token
 }
 
 /** Host-owned facts only. Never discover a program or a historical ticket under work/. */
@@ -81,10 +106,8 @@ export class WorkflowFinalizer {
       if (closed?.assignment === assignment.id) {
         // A followed PR can keep the same Assignment alive across several real inputs.
         for (const input of ticket.inputs.slice(closed.inputs)) {
-          if (input.kind === 'trigger' && !input.context && input.readAt && input.deliveredTo === assignment.id) {
-            return { ...base, segment: `${assignment.id}-${input.id}`, dispatchedAt: input.at, startedAt: input.readAt,
-              grant: token.id, afterClosure: true }
-          }
+          const next = followupSegment(assignment.id, input)
+          if (next) return { ...base, ...next, grant: token.id, afterClosure: true }
         }
         return
       }
@@ -97,11 +120,7 @@ export class WorkflowFinalizer {
   }
 
   private permission(directory: string, ticket: string) {
-    const parent = dirname(directory)
-    if (parent !== this.work && (dirname(parent) !== this.work || !/^\d{8}$/.test(parent.slice(this.work.length + 1)))) return
-    if (realpathSync(directory) !== directory) return
-    const token = grant(join(directory, 'observability'), ticket)
-    if (token && registration(directory, ticket)) return token
+    return workflowPermission(directory, ticket, this.work)
   }
 
   /** Called inside the same savepoint as the report/end. Both callbacks see the complete Ticket. */

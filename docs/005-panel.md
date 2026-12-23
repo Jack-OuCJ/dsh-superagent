@@ -25,7 +25,15 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 
 ### Engineering review
 
-From **Overview**, choose **Open sanitized report** and select one authorized `pilot.py` JSON output. To inspect background queries, include the corresponding `aggregate.py` replay files in the same selection (101 files and 8 MiB total at most). The dialog reads the files locally. Closing it discards the report without enabling collection or writing to a Ticket.
+Overview automatically summarizes the latest authorized observation per `completed` or `merged` Ticket. A `ready` report on an open Ticket does not count.
+
+Only complete observations contribute to the metrics. Delivery percentiles use recorded start-to-`ready` times. The first review pass rate counts only explicit passes and failures.
+
+The panel distinguishes missing data from read failures. Viewing the summary neither enables Debug nor starts a Worker.
+
+For a separate trial analysis, choose **Open sanitized report** and select one authorized `pilot.py` JSON output. To inspect background queries, include matching `aggregate.py` replay files.
+
+The dialog reads up to 101 files and 8 MiB total locally. Closing it discards the report without enabling collection or writing to a Ticket.
 
 Select a metric to inspect its signals, advice, history or definition. The report supplies the trial decision. The panel flags possible regressions and recurring extra queries separately. **Replay examples** opens synthetic data instead of reading a report. Simulations never offer actions.
 
