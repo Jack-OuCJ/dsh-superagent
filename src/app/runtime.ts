@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, holdsAutomatic, key, latestAssignment, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, UserError, holdsAutomatic, key, latestAssignment, reasonText, threadKey, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { mayContinueDispatch, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -34,7 +34,7 @@ import { WorkflowFinalizer } from './workflow-finalization.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
-import { Effects } from './effects.ts'
+import { Effects, Later } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import { dispatchToken } from './dispatch-token.ts'
@@ -45,7 +45,7 @@ import { pullEndNotices } from '../sources/github-pull.ts'
 import { parseReviewIntent, parseReviewRevocation } from '../sources/review-intent.ts'
 import { githubChannelRepository, githubThreadTarget } from '../sources/github-channel.ts'
 import { githubContextRepository } from '../sources/github-read.ts'
-import { githubRepositoryScope, recordedRepository } from '../sources/github-trigger.ts'
+import { githubRepositoryScope, githubThreadAddress, recordedRepository } from '../sources/github-trigger.ts'
 import { alertRecoveryBudget, startHeartbeat } from '../watchdog/heartbeat.ts'
 import { recoveryState } from '../watchdog/recovery.ts'
 import { reconcilePendingPull } from '../watchdog/pull.ts'
@@ -172,7 +172,8 @@ export class Runtime extends Service implements SourceHost {
         githubNames: () => setup.configured() ? setup.deployment : undefined }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const triggerThread = (trigger: Trigger) => trigger.threads[0] && store.threads.get(threadKey(trigger.threads[0]))
-      const githubOrigin = (trigger: Trigger) => trigger.source === 'github' || trigger.source === 'github-issue'
+      const githubOrigin = ({ source }: { source: string }) => source === 'github' || source === 'github-issue'
+      const githubPending = () => setup.configured() && setup.deployment.githubVerificationPending === true
       const githubReady = (trigger: Trigger) => !githubOrigin(trigger) || setup.configured()
         && !!githubContextRepository(trigger, setup.deployment, triggerThread(trigger))
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
@@ -226,6 +227,12 @@ export class Runtime extends Service implements SourceHost {
         reconcile: (ticket, signal) => reconcilePendingPull(this.toolHost, ticket, signal),
         recovery: (ticket, fields) => observed(ticket, 'worker.recovery', { ...fields }),
         release: ticket => this.releases.run(ticket),
+        deferred: ticket => {
+          if (!githubPending()) return false
+          const origin = store.triggers.get(ticket.origin.triggerId)
+          return !!ticket.execution?.repository || !!ticket.pendingPull || (!!origin && githubOrigin(origin))
+            || !!ticket.follows?.some(follow => !follow.closed && githubThreadAddress(follow.thread))
+        },
         target: ticket => {
           const origin = store.triggers.get(ticket.origin.triggerId)
           if (!origin || !githubOrigin(origin)) {
@@ -248,14 +255,24 @@ export class Runtime extends Service implements SourceHost {
             && !githubContextRepository(trigger, setup.deployment, store.threads.get(threadKey(ref)))) return undefined
           return sources.threadContext(trigger)
         }, githubThread: key => store.threads.get(key),
-        deliver: (id, text) => sessions.prompt(this.masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(this.masterId, id, text, 'steer'), candidateCard: candidate => {
+          if (githubPending() && githubOrigin(candidate.thread.ref)) throw new Later('Awaiting GitHub verification')
+          return candidateCard(links, candidate)
+        } })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused(),
-        targetAvailable: channel => channel.source !== 'github' || !setup.configured()
-          || !!githubChannelRepository(channel, setup.deployment, store.threads.get(channel.thread)) })
+        targetAvailable: channel => {
+          if (channel.source !== 'github' || !setup.configured()) return true
+          if (githubPending()) throw new Later('Awaiting GitHub verification')
+          return !!githubChannelRepository(channel, setup.deployment, store.threads.get(channel.thread))
+        } })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
-        outbox, acceptUnavailable: trigger => githubReady(trigger) ? undefined : { code: 'githubRepositoryUnavailable' },
+        outbox, acceptUnavailable: trigger => {
+          // Reject this attempt without recording an irreversible unavailable Decision.
+          if (githubPending() && githubOrigin(trigger)) throw new UserError('notAdmissible', { reason: 'Retry after GitHub verification' })
+          return githubReady(trigger) ? undefined : { code: 'githubRepositoryUnavailable' }
+        },
         reviewReply: (ticket, trigger) => {
           const parent = sources.repliesTo(trigger), review = ticket.review
           return !!parent && ticket.origin.triggerIds.includes(parent)
@@ -303,7 +320,7 @@ export class Runtime extends Service implements SourceHost {
           executor.resume()
           this.resumePending = false
         }
-        engine.evaluateDue()
+        engine.evaluateDue(githubPending() ? githubOrigin : undefined)
         evals.set(evalsHealth(store))
         executor.supervise(this.paused())
       }

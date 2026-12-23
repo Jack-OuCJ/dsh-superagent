@@ -172,7 +172,11 @@ An Input counts as read after the Session takes it into a step and subsequently 
 
 Threads followed only for context still deliver messages, but do not give the Ticket ownership of human follow-ups or resume ended Tickets. Those messages can be assessed independently.
 
-Sources poll subscribed Threads while a live Ticket subscribes, and for two weeks after the later of the last Trigger and the subscribing Tickets' end. Afterwards, messages arrive only through ordinary intake: GitHub notifications or Feishu live events.
+Sources normally poll subscribed Threads while a live Ticket subscribes, and for two weeks after the later of the last Trigger and the subscribing Tickets' end. Afterwards, messages arrive only through ordinary intake: GitHub notifications or Feishu live events.
+
+After verifying a merge or close, the GitHub Source finishes the round and stops polling that PR. It keeps the Subscription.
+
+A new notification prompts another read. If the PR has reopened and its Thread still qualifies, the Source resumes polling it.
 
 ## Failure and recovery
 
@@ -224,7 +228,9 @@ Each kind of work reports an error among the overview's system problems only aft
 Relays to the main Session keep their order, and so do notices; a failed one holds back the later ones of its kind.
 ### Source failure
 
-The GitHub Source polls each repository independently. After three consecutive failed polls by default, it reports the repository's error. A successful poll in that repository resets its failure count.
+The GitHub Source reads each page of account notifications once per round. Each repository keeps its own read position and failure count.
+
+After three consecutive failed polls by default, the Source reports the repository's error. A successful poll in that repository resets its failure count.
 
 The Source records a failed Issue, PR or Thread read on its Thread and retries the read on the next poll.
 

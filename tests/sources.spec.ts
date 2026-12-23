@@ -485,8 +485,9 @@ describe('github source', () => {
     const reads = github(h, { 'pulls/42': pr, 'issues/42': { ...issue(42), pull_request: { url: 'x' } }, 'issues/42/comments': [] })
     await pollGithubThreads(h)
     expect(h.store.threads.get(foreignKey)?.meta.pollError).toBeUndefined()
-    expect(reads.filter(path => path === 'pulls/42')).toHaveLength(1)
-    expect(h.store.get(KV.github.cursor(42))).toBeDefined()
+    // The local PR was just confirmed merged, and the foreign PR is outside this scope.
+    expect(reads).toEqual([])
+    expect(h.store.get(KV.github.cursor(42))).toBeUndefined()
     h.store.close()
   })
   it.each([{ repository: 'acme/old-widgets' }, { repository: null, repositoryCandidates: ['acme/old-widgets', 'acme/widgets'] }])(
@@ -722,7 +723,7 @@ describe('github source', () => {
     // Without a Thread to keep it, the Source's health names it.
     expect(h.health.github).toMatchObject({ state: 'ready', detail: '2 notifications; next poll ≥ 60s; deleted on GitHub: #14, #15' })
     // GitHub also answers 404 for a private repository the agent lost access to: that is a failure read again.
-    github(h, { notifications: [notification(16)] })
+    github(h, { notifications: [{ ...notification(16), updated_at: new Date().toISOString() }] })
     await expect(pollRound(h)).rejects.toThrow('#16: Error: gh: Not Found (HTTP 404)')
     expect(h.store.get('github-retry')).toEqual({ 16: expect.objectContaining({ pr: false }) })
     h.store.close()
@@ -747,16 +748,16 @@ describe('github source', () => {
     vi.spyOn(h.commands, 'run').mockImplementation(async (_program, args) => {
       calls.push(args)
       const path = args[1]!.replace(/^repos\/acme\/widgets\//, '').split('?')[0]!
-      if (path === 'notifications' && args.includes('--include')) {
-        return 'HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=2>; rel="next"\r\nX-Poll-Interval: 120\r\n\r\n[]'
+      if (path === 'notifications' && args[1]!.endsWith('&page=2')) return `HTTP/2 200 OK\r\n\r\n${JSON.stringify([notification(13)])}`
+      if (path === 'notifications') {
+        return `HTTP/2.0 200 OK\r\nLink: <https://api.github.com/notifications?page=2>; rel="next"\r\nX-Poll-Interval: 120\r\n\r\n${JSON.stringify([notification(12)])}`
       }
-      if (path === 'notifications') return JSON.stringify([[notification(12)], [notification(13)]])
       if (/^issues\/\d+$/.test(path)) return JSON.stringify(issue(Number(path.split('/')[1]), { created_at: '2026-08-01T00:00:00Z' }))
       return JSON.stringify(args.includes('--slurp') ? [[]] : [])
     })
     expect(await pollRound(h)).toBe(120)
-    const notifications = calls.filter(args => args[1]!.includes('/notifications'))
-    expect(notifications.map(args => args.includes('--paginate'))).toEqual([false, true])
+    const endpoint = `notifications?all=true&per_page=50&since=${encodeURIComponent('2026-09-08T00:00:00.000Z')}`
+    expect(calls.slice(0, 2)).toEqual([['api', endpoint, '--include'], ['api', `${endpoint}&page=2`, '--include']])
     const paths = calls.map(args => args[1]!.split('?')[0])
     expect(paths).toEqual(expect.arrayContaining(['repos/acme/widgets/issues/12', 'repos/acme/widgets/issues/13']))
     expect(h.health.github).toMatchObject({ state: 'ready', detail: '2 notifications; next poll ≥ 120s' })

@@ -396,7 +396,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/registry.ts` | `SourceRegistry` |
 | `src/sources/host.ts` | `SourceHost`, `SourceContext`, `Health`, `health` and the fixed health texts |
 | `src/sources/poll.ts` | What GitHub and Feishu polling share: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
-| `src/sources/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: a poll round of notifications, the pull requests of open Tickets with their CI, and subscribed Threads |
+| `src/sources/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: `pollAccount` shares notification pages across repositories each round. Each repository tracks its own cursor and polls eligible subscribed Threads and the PRs of open Tickets, including CI |
 | `src/sources/review-intent.ts` | Whole-reply consent parsing and proof of requester, report and conversation |
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
 | `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
@@ -449,6 +449,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
+| `tests/github-terminal.spec.ts` | Final PR discussion and CI tracking, verified closure, retained Subscriptions and notified follow-ups or reopens |
+| `tests/local-rate-limit.spec.ts` | Local dispatch and Worker reports during GitHub rate limits at startup and while polling, with account and repository checks enforced |
 | `tests/local.spec.ts` | The local Source in a running Runtime: dispatches through the management API, their admission, the saved default Policy part, the refused ignore, and messages into the main Session once |
 | `tests/dispatcher.spec.ts` | Super Agent Dispatcher Sessions in a running Runtime: a dispatch's question, answer and result in its own Session, two Dispatchers kept apart, replies located by thread or ticket and never guessed, the reply address across a restart and once a Session is gone, and the unchanged dispatch endpoint |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |

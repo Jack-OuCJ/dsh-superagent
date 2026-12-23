@@ -4,7 +4,7 @@ import { AcceptanceUpdateSchema } from '../acceptance-schema.ts'
 import { checksFullPlan, prepareAcceptance } from '../acceptance.ts'
 import { UserError, followupOwners, key, liveTicket, threadKey, visibleAcceptance, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { checkedImText, IM_WORDS, sameName } from '../../infra/text.ts'
-import { chooseExecutionRepository, claimPull, readPull, threadInScope, ticketScopeOf, type Pull } from '../../sources/github-pull.ts'
+import { chooseExecutionRepository, claimPull, readPull, settleClosedPull, threadInScope, ticketScopeOf, type Pull } from '../../sources/github-pull.ts'
 import { githubThreadAddress, SOURCE } from '../../sources/github-trigger.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { legacyCorrection, pendingConfirmation, registerPendingPull } from '../../watchdog/pull.ts'
@@ -165,7 +165,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         ...ticket.review ? { review: ReviewSchema.optional().describe('Publish an independent review with state=ready and pr_number. Keep the full report and JSON in summary.') } : {},
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
-        pr_number: z.number().int().positive().nullish().describe(ticket.review ? 'The assigned review_pr_number.' : `Source PR or PR by ${host.github.deployment.github.login} on DSH_SUPERAGENT_BRANCH in acceptance.item.repository or the execution repository.`),
+        pr_number: z.number().int().positive().nullish().describe(host.github.deployment.githubVerificationPending
+          ? 'Unavailable until GitHub setup verifies the account and repository.'
+          : ticket.review ? 'The assigned review_pr_number.' : `Source PR or PR by ${host.github.deployment.github.login} on DSH_SUPERAGENT_BRANCH in acceptance.item.repository or the execution repository.`),
         repository: z.string().trim().min(1).optional().describe('Outside GitHub, report a different configured owner/name before or with pr_number to set DSH_SUPERAGENT_GITHUB_REPOSITORY. Fixed for reviews and bound PRs.'),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
       }).strict(),
@@ -221,6 +223,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
+          // Closing a followed PR may end the assignment, so commit the report first.
+          if (prepared) {
+            for (const read of prepared.reads) settleClosedPull(read.github, read.pull)
+          } else if (github && pull) settleClosedPull(github, pull)
           host.reported?.(updated, !!args.acceptance?.change)
           if (receipt) {
             host.github.notify(receipt)

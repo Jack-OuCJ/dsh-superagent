@@ -1,7 +1,9 @@
 /** Probes repository and account CLIs, configures the worker execution environment and command shims, and tracks setup readiness. */
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
-import { SETUP_FIELDS, executable, resolveAdditionalRepositories, resolveDeployment, resolveFeishuBot, verifyGithubAliases, workerProbe, type Deployment, type Machine } from '../deployment.ts'
+import { GithubAccountsSchema, SETUP_FIELDS, executable, githubRateLimited, resolveAdditionalRepositories, resolveDeployment, resolveFeishuBot,
+  verifyGithubAliases, workerProbe, type Deployment, type Machine, type Probe } from '../deployment.ts'
 import { commandEnvironment, verifyEnvironment, workerBin, workerEnvironment, writeEnvironment } from '../infra/environment.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
@@ -89,6 +91,29 @@ export class Setup {
     const { context, machine, lifetime } = this.host
     return workerProbe(context.subprocess, machine.stateDir, machine.stateDir, lifetime)
   }
+  /** Only startup can run locally without GitHub. Saving account changes still requires a successful probe. */
+  private async resolveGithub(config: unknown, probe: Probe): Promise<Deployment> {
+    const { machine } = this.host
+    let configured: Deployment
+    try { configured = await resolveDeployment(machine, config, probe, undefined, true) }
+    catch (error) {
+      if (!(error instanceof SetupError) || (error.code !== 'agentCliSignedOut' && error.code !== 'repositoryUnreadable')) throw error
+      const detail = error.values.output
+      if (!detail || !githubRateLimited(detail)) throw error
+      const { repository, additionalRepositories } = GithubAccountsSchema.parse(config)
+      const names = new Set([repository, ...additionalRepositories.map(item => item.repository)])
+      return { ...machine, repository: '', primaryUnavailable: true, repositories: [], githubVerificationPending: true,
+        github: { cli: join(workerBin(machine.stateDir), 'gh'), login: '', noreply: '' },
+        unavailableRepositories: [...names].map(repository => ({ repository, detail })) }
+    }
+    const verified = await verifyGithubAliases(configured, this.host.githubNames?.() ?? [], probe)
+    const deployment = this.host.githubNamespaces?.(verified) ?? verified
+    if (deployment.primaryUnavailable && !deployment.repositories?.length) throw new SetupError('repositoryUnreadable', {
+      repository: deployment.repository, account: deployment.github.login,
+      output: deployment.unavailableRepositories?.map(({ repository, detail }) => `${repository}: ${detail}`).join('\n') ?? '',
+    })
+    return deployment
+  }
   private async resolve(settings: Settings): Promise<Deployment> {
     const { context, machine, lifetime } = this.host
     const probe = this.probe()
@@ -97,13 +122,7 @@ export class Setup {
       try { executable(name, process.env.PATH ?? '', workerBin(machine.stateDir)) }
       catch { context.logger.warn(`dsh-superagent: ${name} is not visible on the host PATH for ordinary Sessions. Check the native CLI installation.`) }
     }
-    const configured = await resolveDeployment(machine, settings.sources.github?.config, probe, undefined, true)
-    const verified = await verifyGithubAliases(configured, this.host.githubNames?.() ?? [], probe)
-    const deployment = this.host.githubNamespaces?.(verified) ?? verified
-    if (deployment.primaryUnavailable && !deployment.repositories?.length) throw new SetupError('repositoryUnreadable', {
-      repository: deployment.repository, account: deployment.github.login,
-      output: deployment.unavailableRepositories?.map(({ repository, detail }) => `${repository}: ${detail}`).join('\n') ?? '',
-    })
+    const deployment = await this.resolveGithub(settings.sources.github?.config, probe)
     const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
       if (!(error instanceof SetupError)) throw error
       this.feishuProblem = error.problem

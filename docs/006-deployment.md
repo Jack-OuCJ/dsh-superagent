@@ -270,20 +270,24 @@ curl --fail-with-body -sS -X PUT -H 'x-orchestrator-request: 1' \
 
 Setup uses the DeepSeek Harness subprocess service, as worker shells do. It removes environment variables whose names contain KEY, PASSWORD, SECRET or TOKEN.
 
-Setup checks the shared GitHub CLI identity and push access to each configured repository. Polling and work require a valid identity and at least one repository that passes. If you configure only the primary repository, it must pass.
+Setup checks the shared GitHub CLI identity and push access to each configured repository. GitHub polling and work require a verified account and at least one repository that passes.
+
+If GitHub rate limits startup checks and no repository passes, local Tickets can still run when neither preparation nor execution needs GitHub.
+
+In this mode the Worker's `gh` shim and github.com git credential helper both fail. Invalid credentials or missing push access alone do not allow this mode.
 
 If an additional repository's name now identifies a different GitHub repository ID, setup marks it unavailable. Existing Tickets do not attach to the replacement repository.
 
-GitHub health lists repositories that failed setup. Repositories that passed keep polling and retry API failures on their next poll.
+GitHub health lists repositories that failed setup. Repositories that passed retry failed polls automatically, including after a rate limit. Local Tickets that do not need GitHub can continue during these retries.
 
-A repository skipped at startup is not polled. Restore access or connectivity, then choose **Check again** on the GitHub Source card to restart and recheck.
+A repository skipped at startup is not polled. Once the rate limit clears or access is restored, choose **Check again** on the GitHub Source card to restart and repeat setup.
 
 Setup writes the worker environment and checks that git uses only the agent credentials for github.com. A Feishu setup failure disables only the Feishu Source.
 
 Only Workers and their managed subagents get the following defaults on top of the normal DSH child environment. Workspace preparation uses the same defaults and receives the Ticket variables separately. Source listeners and replies use the configured clients directly. Neither startup nor shutdown rewrites the Host environment.
 
-- **Command shims** in `<stateDir>/worker-bin`, first on `PATH`: `gh` runs the agent's CLI; `lark-cli` runs the bot's CLI or fails if the bot is unavailable; blocked commands fail. A shim removes its own directory from `PATH` before it runs its target.
-- **git configuration** in `<stateDir>/worker-gitconfig`: replaces the operator's global and system git configuration. It selects the agent CLI as the github.com credential helper, rewrites GitHub SSH addresses to HTTPS and defines Git LFS filters. Personal git settings such as an HTTP proxy do not apply. No commit identity is set here, git never prompts for credentials, and `GH_TOKEN` and `GITHUB_TOKEN` are removed.
+- **Command shims** in `<stateDir>/worker-bin`, first on `PATH`: `gh` runs the agent's CLI only after GitHub verification; `lark-cli` runs the bot's CLI or fails if the bot is unavailable; blocked commands fail. A shim removes its own directory from `PATH` before it runs its target.
+- **git configuration** in `<stateDir>/worker-gitconfig`: replaces the operator's global and system git configuration. It selects the agent CLI as the github.com credential helper only after GitHub verification. It rewrites GitHub SSH addresses to HTTPS and defines Git LFS filters. Personal git settings such as an HTTP proxy do not apply. No commit identity is set here, git never prompts for credentials, and `GH_TOKEN` and `GITHUB_TOKEN` are removed.
 
 A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write stops setup. A Ticket directory inside a git repository whose own configuration adds credentials fails the Ticket.
 

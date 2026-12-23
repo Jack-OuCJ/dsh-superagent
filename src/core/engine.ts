@@ -81,17 +81,20 @@ export class Engine {
    * Requeues overdue Evals up to `REQUEUES` times before recording `unavailable` (undelivered Evals never expire), starts the
    * Evals of Threads whose queued Triggers wait, and resumes ended tickets a person's message reached while processing was
    * paused. While processing is paused, nothing expires: each Eval in progress notes when the pause began, and its deadline
-   * moves forward by the pause's length once processing resumes. Each Eval and each ticket update takes one transaction.
+   * moves forward by the pause's length once processing resumes. `hold` applies that pause only to selected Threads' Evals.
+   * Each Eval and each ticket update takes one transaction.
    */
-  evaluateDue(): void {
+  evaluateDue(hold?: (thread: ThreadRef) => boolean): void {
     const policy = this.options.policy()
-    for (const thread of this.repo.threads.active()) if (thread.evaluating) this.repo.atomic(() => { this.evals.due(thread, policy) })
+    for (const thread of this.repo.threads.active()) if (thread.evaluating) this.repo.atomic(() => {
+      this.evals.due(thread, hold?.(thread.ref) ? { ...policy, paused: true } : policy)
+    })
     if (policy.paused) return
     for (const ticket of this.repo.tickets.active()) {
       if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
     }
     for (const thread of this.repo.threads.active()) {
-      if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
+      if (thread.pending.length && !thread.evaluating && !hold?.(thread.ref)) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
     }
   }
 

@@ -204,5 +204,5 @@ export async function prepareAcceptance(host: ExecutorToolsHost, ticket: Ticket,
     host.engine.recordAcceptance(ticket.id, next)
     return next
   }
-  return { commit, delivery, binding }
+  return { commit, delivery, binding, reads }
 }
