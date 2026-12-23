@@ -14,6 +14,7 @@ import { openKnownSession, SessionNavigationError } from '../navigation.ts'
 import { App } from './app.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
 import { installDelegationActivity, installDelegationPanel } from './delegation-panel.tsx'
+import { DispatcherPanel } from './dispatcher-panel.tsx'
 import { en, zh } from './locales.ts'
 import type { T } from './text.ts'
 
@@ -58,4 +59,8 @@ export function apply(ctx: ClientContext): void {
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
   ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${ENTRY}#${ENTRY}`, locale: NS },
     (props: PluginConfigViewProps & { t: T }) => <PluginConfig t={props.t} view={props.view} form={props.form} />))
+  // The RC header utility slot is newer than the build-time client declarations.
+  const name = 'conversation.session.header.utilities' as Parameters<typeof ctx.slots.entries>[0]
+  ctx.slots.inject(name, () => ctx.slots.register({ name, id: 'dsh-superagent-tickets', order: -11, locale: NS } as never,
+    ((props: Parameters<typeof DispatcherPanel>[0]) => <DispatcherPanel {...props} ctx={ctx} />) as never))
 }

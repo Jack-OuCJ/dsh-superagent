@@ -1,11 +1,15 @@
 /** Read-only Store queries for views, tools, and Source polling. */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import type { Decision, Thread, Trigger } from '../core/index.ts'
+import type { Decision, Thread, Ticket, Trigger } from '../core/index.ts'
 import type { Dropped, Receipt, TimelinePlace } from './store.ts'
 
 export function storeReads(db: DatabaseSync) {
   const values = <T>(sql: string, ...parameters: SQLInputValue[]): T[] => db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   return {
+  /** One row per Ticket, including ended Tickets whose original Thread no longer has subscribers. */
+  originatingTickets: (threads: string[]): Ticket[] => !threads.length ? [] : values<Ticket>(`SELECT value FROM ticket
+    WHERE value ->> '$.origin.triggerId' IN (SELECT id FROM trigger_thread WHERE thread IN (SELECT value FROM json_each(?)))`,
+    JSON.stringify(threads)),
   /** Only consult registered workspaces; avoid loading historical ticket bodies for the panel. */
   retrospectiveTickets: () => db.prepare(`SELECT id, value ->> '$.execution.directory' AS directory FROM ticket
     WHERE value ->> '$.ended.outcome' IN ('completed', 'merged') AND value -> '$.releaseId' IS NULL
