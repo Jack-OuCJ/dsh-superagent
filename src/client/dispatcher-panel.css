@@ -1,0 +1,63 @@
+.dt-dispatch-button, .dt-dispatch-panel { --dt-dispatch-warning: color-mix(in srgb, var(--dsw-alias-state-warn-label) 84%, var(--dsw-alias-label-primary)); }
+.dt-dispatch-button,
+.dt-dispatch-toolbar button {
+  -webkit-app-region: no-drag;
+  border: 0;
+  border-radius: 7px;
+  padding: 5px 8px;
+  color: var(--dsw-alias-label-secondary);
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.dt-dispatch-button:hover,
+.dt-dispatch-button[aria-expanded=true],
+.dt-dispatch-toolbar button:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  color: var(--dsw-alias-label-primary);
+}
+.dt-dispatch-button span { color: var(--dt-dispatch-warning); font-weight: 550; }
+.dt-dispatch-panel {
+  position: absolute;
+  z-index: 5;
+  inset-block: 0;
+  inset-inline-end: 0;
+  width: min(350px, 44%);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  border-inline-start: 1px solid var(--dsw-alias-border-l2);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.dt-dispatch-panel[data-pinned=false] {
+  inset: 8px 12px auto auto;
+  width: min(360px, calc(100% - 24px));
+  max-height: max(104px, calc(100% - 155px));
+  max-height: max(104px, calc(100% - anchor-size(--dt-composer height, 130px) - 24px));
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 14px;
+  box-shadow: 0 8px 32px #0002;
+}
+[data-conversation-content]:has(> .dt-dispatch-panel[data-pinned=false]) [data-composer-seat] {
+  anchor-name: --dt-composer;
+}
+[data-conversation-content]:has(> .dt-dispatch-panel[data-pinned=true]) [data-conversation-scroll] {
+  margin-inline-end: min(350px, 44%);
+}
+.dt-dispatch-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 10px 10px 10px 16px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+.dt-dispatch-toolbar strong { margin-inline-end: auto; font-size: 15px; }
+.dt-dispatch-body { overflow: auto; overscroll-behavior: contain; }
+.dt-dispatch-body > p { margin: 16px; color: var(--dsw-alias-label-secondary); }

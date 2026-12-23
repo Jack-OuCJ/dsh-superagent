@@ -334,6 +334,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/cleanup.tsx` | Cleanup settings, previews, confirmations, audit history and the archived Worker reader |
 | `src/app/releases.ts`, `release-ledger.ts` | Verified review replies, reconciliation against the merged commit, local grants and deployment execution receipts |
 | `src/app/workflow-events.ts`, `workflow-events-model.ts`, `workflow-events-tools.ts` | Ticket-scoped Debug events for model attempts, tools, jobs and worker lifecycles |
+| `src/app/workflow-finalization.ts` | Finalizes authorized Ticket Debug records after a committed worker report |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
@@ -375,6 +376,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
 | `src/app/views/tickets.ts` | The Ticket lists by stage, a Ticket's page, the Mandate basis facts and the Executor's load |
+| `src/app/views/dispatcher.ts` | Dispatcher-scoped Ticket counts, stages and read-only Worker checklists across turns |
 | `src/app/views/threads.ts` | The Thread lists, a Thread's timeline, the search and the Decision list |
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
@@ -413,6 +415,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/dispatcher.ts` | The Super Agent Dispatcher plugin, exported as `./dispatcher` and mounted by the `dsh-superagent-dispatcher` agent preset: the dispatch, reply and list tools, which take the calling Session from the call, and the Dispatcher's instructions |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/delegation-panel.tsx` | Connects the native Worker Session panel to the delegation catalog and keeps direct child history |
+| `src/client/dispatcher-panel.tsx`, `dispatcher-panel.css` | Dispatcher header control, polling, floating and pinned layouts, and Worker navigation |
+| `src/client/dispatcher-rows.tsx`, `dispatcher-rows.css` | Ticket groups, action reasons, outcomes and expandable Worker steps |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
@@ -453,6 +457,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/local-rate-limit.spec.ts` | Local dispatch and Worker reports during GitHub rate limits at startup and while polling, with account and repository checks enforced |
 | `tests/local.spec.ts` | The local Source in a running Runtime: dispatches through the management API, their admission, the saved default Policy part, the refused ignore, and messages into the main Session once |
 | `tests/dispatcher.spec.ts` | Super Agent Dispatcher Sessions in a running Runtime: a dispatch's question, answer and result in its own Session, two Dispatchers kept apart, replies located by thread or ticket and never guessed, the reply address across a restart and once a Session is gone, and the unchanged dispatch endpoint |
+| `tests/dispatcher-progress.spec.ts`, `dispatcher-rows.spec.tsx` | Read-only Dispatcher history and access, cold and live Worker progress, and grouped checklist interactions |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/github-multi-runtime.spec.ts`, `tests/github-multi-routing.spec.ts`, `tests/github-multi-pull.spec.ts`, `tests/github-watch-repos.spec.ts` | Isolated GitHub repositories: polling, admission, Worker environment, repository context, replies, PR ownership and CI |
@@ -494,6 +499,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/pr-review.spec.ts` | Manual independent review, consent, pinned squash, PR ownership and terminal delivery to Dispatcher and Feishu |
 | `tests/review-intent.spec.ts`, `release-flow.spec.ts`, `release-ledger.spec.ts` | Independent grants, revocation, merge timing, launch handshake and restart recovery |
 | `tests/workflow-events.spec.ts`, `workflow-lifecycle.spec.ts` | Debug consent, dispatch and settlement, retry timing, subagents and committed reports |
+| `tests/workflow-finalization.spec.ts` | Report-tail collection, recovery and workspace ownership at Debug finalization |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |

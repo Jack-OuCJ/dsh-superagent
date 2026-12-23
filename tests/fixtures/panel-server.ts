@@ -307,6 +307,7 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
+  'GET dispatchers/:id/progress': { query: ['detail'], answer: () => refuse(404, 'No Dispatcher in the management panel fixture') },
   'PUT main-session': { body: true, answer: () => refuse(404, 'No Session registry in the panel fixture') },
   'GET overview': { answer: overviewView },
   'GET feedback/:id': { answer: ({ params }) => server.feedback?.[params.id] ?? { events: [] } },

@@ -13,9 +13,10 @@ import { SetupError, type SetupProblem } from '../setup.ts'
 import { MasterRebindError, type MasterRebindResult } from './master-command.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
-import type { DshExecutor } from '../executor/dsh.ts'
+import { ticketOfSession, type DshExecutor } from '../executor/dsh.ts'
 import type { Health, SourceContext } from '../sources/host.ts'
-import { DispatchSchema, LOCAL, LOCAL_KIND, dispatchLocal } from '../sources/local.ts'
+import { DispatchSchema, LOCAL, LOCAL_KIND, OWNER, dispatchLocal } from '../sources/local.ts'
+import { DispatcherProgress, type SessionQuery } from './views/dispatcher.ts'
 import { bearerMatches } from './dispatch-token.ts'
 import { feedback, recordFeedback } from './feedback.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -67,10 +68,10 @@ export interface HttpHost {
   models(): Promise<ApiResponse<'GET models'>>
 }
 /**
- * Represents a client-facing 400, 404 or 409 error raised during management route parsing or lookup.
+ * Represents a client-facing 400, 403, 404, 409 or 410 error raised during management route parsing or lookup.
  * Route handlers throw it when request bodies are malformed, target records are missing or the local Source is off, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 404 | 409, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 403 | 404 | 409 | 410, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -143,8 +144,10 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
 }
 export type PromptsView = ReturnType<typeof promptsView>
 
+/** DSH 0.3 supplies this identity to HTTP handlers, outside the Remote invocation context. */
+interface Peer { principal: { kind: string }; signal: AbortSignal }
 interface Input<K extends keyof Api> {
-  params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
+  peer?: Peer; params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
 }
 type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
@@ -184,10 +187,41 @@ async function dispatch(runtime: HttpHost, body: (maxBytes?: number) => Promise<
 
 function routes(ctx: Context, runtime: HttpHost): Routes {
   const { store } = runtime
+  const progress = new DispatcherProgress({
+    // The 0.2 build-time declarations predate the 0.3 SessionObservation.data read surface.
+    query: () => ctx.get('sessionQuery') as unknown as SessionQuery,
+    persistence: () => ctx.sessionPersistence,
+    cold: id => {
+      const live = ctx.get('sessions')
+      return !!live && !live.get(id)
+    },
+    originatingTickets: threads => store.read.originatingTickets(threads),
+  })
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
     'GET state': () => stateView(runtime),
+    'GET dispatchers/:id/progress': async ({ peer, params, query }) => {
+      const { detail } = z.object({ detail: z.enum(['0', '1']) }).parse(query)
+      const authorized = () => runtime.sources.policyPart(LOCAL)?.allowed.some(actor => actor.id === OWNER)
+      if (peer?.principal?.kind !== 'owner' || !authorized()) throw new RouteError(403, 'Local owner required')
+      const { id } = params
+      if (id === runtime.masterId) throw new RouteError(410, 'Not a Dispatcher')
+      if (!/^[a-z0-9_-]{1,256}$/i.test(id) || ticketOfSession(id) !== undefined) {
+        throw new RouteError(404, 'Dispatcher unavailable')
+      }
+      const source = localSource(runtime)
+      const result = await progress.read(source, id, detail === '1', peer.signal)
+      if (!authorized() || !source.config(LOCAL)) throw new RouteError(403, 'Local owner required')
+      if (id === runtime.masterId) throw new RouteError(410, 'Not a Dispatcher')
+      if (!result || peer.signal.aborted) throw new RouteError(404, 'Dispatcher unavailable')
+      if (result.tickets) {
+        // Archived history remains readable, but the workspace cannot open it without a restore.
+        const archived = new Set<string>(ctx.workspaceRegistry.archivedSessionIds)
+        for (const row of result.tickets) if (row.sessionId && archived.has(row.sessionId)) delete row.sessionId
+      }
+      return result
+    },
     'GET feedback/:id': ({ params }) => feedback(store, params.id),
     'POST feedback/:id': async ({ params, body }) => recordFeedback(store, params.id, await body(), () => localSource(runtime, true)),
     'GET cleanup': () => runtime.cleanup.status(),
@@ -300,7 +334,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(ctx, runtime)
   // DSH admits the panel's routes with a signed-in Peer; the dispatch route also admits anonymous requests, which must carry the token.
-  const handler = async (req: IncomingMessage, res: ServerResponse, peer?: unknown) => {
+  const handler = async (req: IncomingMessage, res: ServerResponse, peer?: Peer) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
     if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
@@ -312,7 +346,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
       if (!route) throw new RouteError(404, 'Unknown operation')
       const query = Object.fromEntries(url.searchParams)
-      json(res, route.status, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
+      json(res, route.status, await route.run({ peer, params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
     } catch (error) { json(res, ...failure(error)) }
   }
   // DSH 0.2.3 admits a route by its `auth`; the 0.2.1 typings this package builds against predate the field, and older hosts ignore it.

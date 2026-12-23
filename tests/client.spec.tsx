@@ -17,6 +17,15 @@ const t = ((key: keyof typeof zh) => zh[key] ?? key) as never
 function fixture(listed: string[]) {
   const entries: Entry[] = []
   const dictionaries: Record<string, unknown> = {}
+  const workspace = { archivedSessionIds: [] as string[] }
+  const workspaces = { list: {
+    listeners: new Set<() => void>(),
+    getSnapshot: () => workspace,
+    subscribe(listener: () => void) {
+      this.listeners.add(listener)
+      return () => this.listeners.delete(listener)
+    },
+  } }
   const ctx = {
     inject: vi.fn(),
     slots: { inject: (_name: string, register: () => void) => register(), entries: () => [], subscribe: () => () => {},
@@ -26,7 +35,8 @@ function fixture(listed: string[]) {
     sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: Object.fromEntries(listed.map(id => [id, {}])) }) }, refresh: vi.fn(async () => {}) },
     uiWorkspace: { openSession: vi.fn() },
     // Omit config form service so Deployment renders read-only.
-    get: () => undefined,
+    get: (name: string) => name === 'workspaces' ? workspaces : undefined,
+    workspaces,
   }
   apply(ctx as never)
   const entry = (name: string) => entries.find(item => item.options.name === name)!
@@ -55,12 +65,146 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 it('registers a localized main panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
   const { entries, dictionaries, main, nav } = fixture([])
-  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config'])
+  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config', 'conversation.session.header.utilities'])
+  expect(entries[3]!.options).toMatchObject({ id: 'dsh-superagent-tickets', order: -11, locale: 'dshSuperagent' })
   expect(entries[2]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
   expect(nav.options.label?.()).toBe('Superagent')
+})
+
+function header(fetchProgress: (url: string, init: RequestInit) => Promise<Response>) {
+  vi.useFakeTimers()
+  const fetch = vi.fn(fetchProgress)
+  vi.stubGlobal('fetch', fetch)
+  const { entries, ctx } = fixture(['worker-one'])
+  const Header = entries.find(entry => entry.options.name === 'conversation.session.header.utilities')!.component
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  const select = async (id: string, agentPreset = 'dsh-superagent-dispatcher', children: string[] = []) => {
+    const byId = { [id]: { projectionValues: { agentPreset, subagentCatalog: children } }, 'worker-one': {} }
+    const useSessions = (read: (state: object) => unknown) => read({ phase: 'ready', byId })
+    await act(async () => root.render(<div data-slot="main.conversation">
+      <Header sessionId={id} useSessions={useSessions} t={t} />
+      <div data-conversation-content="" data-conversation-session={id}><textarea defaultValue="草稿" /></div>
+    </div>))
+  }
+  const click = async (text: string) => {
+    const target = [...container.querySelectorAll('button')].find(b => b.textContent?.includes(text) || b.getAttribute('aria-label')?.includes(text))
+    expect(target, text).toBeDefined()
+    await act(async () => { target!.click() })
+  }
+  return { select, container, fetch, click, opened: ctx.uiWorkspace.openSession, workspaces: ctx.workspaces.list,
+    tick: () => act(async () => { await vi.advanceTimersByTimeAsync(5000) }),
+    dispose() { act(() => root.unmount()); container.remove(); vi.useRealTimers() } }
+}
+
+it('A1/A4: shows live counts only on Dispatcher, independently of subagents and steps', async () => {
+  const view = header(async () => Response.json({ open: 3, person: 1, total: 11 }))
+  try {
+    await view.select('standard', 'standard', ['child'])
+    expect(view.container.querySelector('button')).toBeNull()
+    expect(view.fetch).not.toHaveBeenCalled()
+    await view.select('a')
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 3 · 待你处理 1')
+    expect(view.fetch).toHaveBeenCalledWith('/orchestrator/api/dispatchers/a/progress?detail=0', expect.objectContaining({ method: 'GET' }))
+    view.fetch.mockResolvedValueOnce(Response.json({ open: 0, person: 0, total: 11 }))
+    await view.tick()
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 ✓')
+    await view.select('b', 'dsh-superagent-dispatcher', ['child'])
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 3 · 待你处理 1')
+  } finally { view.dispose() }
+})
+
+it('A1: hides an adopted main Session even when its preset remains Dispatcher', async () => {
+  const view = header(async () => Response.json({ open: 0, person: 0, total: 0, tickets: [] }))
+  try {
+    await view.select('original-dispatcher')
+    await view.click('工单 0')
+    view.fetch.mockImplementation(async () => Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ error: 'Not a Dispatcher' }, { status: 410 }))
+    await view.tick()
+    expect(view.container.querySelector('button, aside')).toBeNull()
+    await view.tick()
+    expect(view.container.querySelector('button, aside')).toBeNull()
+    view.fetch.mockResolvedValueOnce(Response.json({ open: 1, person: 0, total: 1 }))
+    await view.tick()
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 1')
+  } finally { view.dispose() }
+})
+
+it('A3: clears the panel on session change and ignores late details; errors are not empty results', async () => {
+  const late = Promise.withResolvers<Response>()
+  const view = header(async url => url.includes('/a/') ? late.promise : Response.json({ open: 0, person: 0, total: 0, tickets: [] }))
+  try {
+    await view.select('a')
+    await view.click('工单 …')
+    expect(view.container.querySelector('aside')?.textContent).toContain('加载中')
+    await view.select('b')
+    expect(view.container.querySelector('aside')).toBeNull()
+    await view.click('工单 0')
+    await act(async () => late.resolve(Response.json({ open: 1, person: 0, total: 1, tickets: [{ id: 'old', title: '旧工单', stage: 'idle' }] })))
+    expect(view.container.textContent).toContain('本会话暂无工单')
+    expect(view.container.textContent).not.toContain('旧工单')
+    view.fetch.mockResolvedValueOnce(Response.json({}, { status: 503 }))
+    await view.tick()
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 !')
+    expect(view.container.querySelector('aside')?.textContent).toContain('工单读取失败')
+    await view.tick()
+    expect(view.container.textContent).toContain('本会话暂无工单')
+  } finally { view.dispose() }
+})
+
+it('A6: rechecks archiving before opening a Worker between progress updates', async () => {
+  const view = header(async () => Response.json({ open: 1, total: 1, person: 0, tickets: [
+    { id: 'one', title: '搜索', sessionId: 'worker-one', stage: 'working', updatedAt: '2026-01-03' },
+  ] }))
+  try {
+    await view.select('a')
+    await view.click('工单 1')
+    view.workspaces.getSnapshot().archivedSessionIds = ['worker-one']
+    await view.click('↗')
+    expect(view.opened).not.toHaveBeenCalled()
+    expect(view.container.textContent).toContain('搜索')
+    expect(view.container.textContent).not.toContain('↗')
+  } finally { view.dispose() }
+})
+
+it('A5/A6/B6: pins beside the same draft, keeps expanded steps live, and only opens a listed Worker explicitly', async () => {
+  let content = '原步骤'
+  const view = header(async url => Response.json({ open: 3, total: 3, person: 0,
+    ...url.endsWith('detail=1') && { tickets: [
+      { id: 'one', title: '搜索', sessionId: 'worker-one', stage: 'working', updatedAt: '2026-01-03',
+        progress: { previous: false, todos: [{ content, status: 'pending' }] } },
+      { id: 'two', title: '未启动', stage: 'working', action: 'queued', updatedAt: '2026-01-02' },
+      { id: 'three', title: '不可访问', sessionId: 'missing', stage: 'idle', updatedAt: '2026-01-01' },
+    ] } }))
+  try {
+    await view.select('a')
+    const draft = view.container.querySelector('textarea')!
+    await view.click('工单 3')
+    await view.click('搜索')
+    await view.click('固定')
+    draft.value += '继续编辑'
+    expect(view.container.querySelector('ol')?.textContent).toContain('原步骤')
+    content = '最新步骤'
+    await view.tick()
+    expect(view.container.querySelector('ol')?.textContent).toContain('最新步骤')
+    await view.click('取消固定')
+    expect(view.container.querySelector('ol')?.textContent).toContain('最新步骤')
+    expect(view.opened).not.toHaveBeenCalled()
+    expect(view.container.querySelectorAll('article button[aria-label]')).toHaveLength(1)
+    await view.click('↗')
+    expect(view.opened).toHaveBeenCalledExactlyOnceWith('worker-one')
+    await view.click('关闭')
+    expect(view.container.querySelector('aside')).toBeNull()
+    expect(view.container.querySelector('textarea')?.value).toBe('草稿继续编辑')
+    await view.click('工单 3')
+    expect(view.container.querySelector('ol')?.textContent).toContain('最新步骤')
+    expect(view.fetch.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+  } finally { view.dispose() }
 })
 
 it('opens a listed Session through the workspace from the main panel', async () => {

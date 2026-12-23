@@ -107,7 +107,7 @@ export async function dispatchLocal(ctx: Pick<SourceContext, 'receive' | 'thread
   return trigger.id
 }
 /** The Threads Dispatcher Session `session` dispatched, oldest first: those it recorded whose first Trigger names it as the reply address. */
-function ownThreads(ctx: Pick<SourceContext, 'state' | 'triggers'>, session: string): string[] {
+export function ownThreads(ctx: Pick<SourceContext, 'state' | 'triggers'>, session: string): string[] {
   return (ctx.state.get(DISPATCHER_THREADS(session)) ?? []).filter(thread => {
     const origin = ctx.triggers.get(key(LOCAL, thread))
     return origin?.channel?.thread === `${LOCAL}:${thread}` && dispatcherOf(origin) === session

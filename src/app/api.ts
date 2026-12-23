@@ -1,4 +1,5 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
+import type { TicketOutcome, TicketStage } from '../core/index.ts'
 import type { CleanupSettings, Row } from './cleanup.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
@@ -31,8 +32,17 @@ export interface ModelCatalog {
   readonly failures: readonly (CatalogItem & { readonly message: string })[]
 }
 
+export type DispatcherTicket = TicketStage & {
+  id: string; title: string; updatedAt: string; reason?: string; outcome?: TicketOutcome; sessionId?: string
+  progress?: 'unavailable' | { previous: boolean; todos: { content: string; status: 'pending' | 'in_progress' | 'completed' }[] }
+}
+
 export interface Api {
   'GET state': { response: StateView }
+  'GET dispatchers/:id/progress': {
+    query: { detail: '0' | '1' }
+    response: { open: number; person: number; total: number; tickets?: DispatcherTicket[] }
+  }
   'GET cleanup': { response: { settings: CleanupSettings; history: Row[] } }
   'GET cleanup/manual': { response: { items: { ticket: string; title: string; day: string; directory: string }[] } }
   'POST cleanup/manual/preview': { body: { tickets: string[] }; response: { token: string; rows: Row[] } }

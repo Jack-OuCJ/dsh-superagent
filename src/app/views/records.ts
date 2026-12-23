@@ -125,13 +125,17 @@ export function triggerView(view: Snapshot, trigger: Trigger, threadDecisions?: 
 }
 export type TriggerView = ReturnType<typeof triggerView>
 /** Single-line summary of why a ticket in the `person` stage is waiting on human action (omitted once answered and back with the Executor). */
-function ticketNote(ticket: Ticket, stage: TicketStage): { text: string; error: boolean } | undefined {
+export function ticketNote(ticket: Ticket, stage: TicketStage): { text: string; error: boolean } | undefined {
   if (stage.stage !== 'person') return undefined
   if (stage.action === 'answer' && ticket.attention) return { text: preview(ticket.attention.question), error: false }
   if (stage.action === 'delivery' && ticket.delivery) return { text: preview(ticket.delivery.error), error: true }
   const summary = latestReport(ticket)?.summary
   if ((stage.action !== 'blocked' && stage.action !== 'failed') || !summary) return undefined
   return { text: preview(summary.split('\n')[0]!), error: stage.action === 'failed' }
+}
+/** Every started Assignment of a Ticket runs in its one shared Worker Session. */
+export function ticketSessionId(ticket: Ticket) {
+  return ticket.assignments.some(item => item.startedAt) ? workerSessionId(ticket.id) : ''
 }
 export function ticketSummary(ticket: Ticket) {
   const stage = ticketStage(ticket)
@@ -141,9 +145,7 @@ export function ticketSummary(ticket: Ticket) {
     actions: { retry: canRetry(ticket), stop: liveTicket(ticket) }, strength: ticket.mandate.strength, ended: ticket.ended,
     attention: ticket.attention && { ...ticket.attention, question: markdown(ticket.attention.question) },
       assignments: ticket.assignments.length, inputs: ticket.inputs.length, undelivered: ticket.undelivered.length,
-    // Every started Assignment of a Ticket runs in its one shared worker Session.
-    deliveryError: attribute(ticket.delivery?.error), sessionId: ticket.assignments.some(item => item.startedAt)
-      ? workerSessionId(ticket.id) : '',
+    deliveryError: attribute(ticket.delivery?.error), sessionId: ticketSessionId(ticket),
     directory: attribute(ticket.execution?.directory), summary: latestReport(ticket)?.summary ?? '', createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt }
 }
