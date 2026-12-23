@@ -30,6 +30,7 @@ import { KV } from '../kv.ts'
 import { delegationWorkerId } from '../delegation-id.ts'
 import { Releases } from './releases.ts'
 import { installWorkflowEvents } from './workflow-events.ts'
+import { WorkflowFinalizer } from './workflow-finalization.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
@@ -184,20 +185,19 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime, shellEnv, get workerEnvironment() { return setup.workerEnvironment },
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
-      const info = (ticket?: Ticket) => {
-        const segment = ticket && latestAssignment(ticket)
-        if (!ticket?.execution || !segment || ticket.releaseId) return
-        return { ticket: ticket.id, segment: segment.id, directory: ticket.execution.directory,
-          dispatchedAt: segment.createdAt, ...segment.startedAt && { startedAt: segment.startedAt } }
-      }
+      const finalizer = new WorkflowFinalizer(store, this.lifetime)
+      const info = (ticket?: Ticket) => finalizer.info(ticket)
       const workflow = installWorkflowEvents(ctx, session => {
         const id = ticketOfSession(delegationWorkerId(session) ?? session)
         return id ? info(store.tickets.get(id)) : undefined
-      })
+      }, target => finalizer.authorized(target))
       this.disposers.push(() => workflow.dispose())
       const observed = (ticket: Ticket | undefined, kind: string, fields: Record<string, string | number | boolean> = {}) => {
         const target = info(ticket)
-        if (target) store.afterCommit(() => workflow.record(target, kind, fields))
+        if (ticket && target?.grant && (kind === 'ticket.ready' || kind === 'ticket.ended')) {
+          finalizer.terminal(workflow, ticket, target, kind === 'ticket.ready')
+        } else if (target) store.afterCommit(() => workflow.record(target, kind, fields))
+        else if (ticket && kind === 'ticket.ready') finalizer.excludeDelivered(ticket)
       }
       const pausedWorkers = new Set<string>()
       this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {

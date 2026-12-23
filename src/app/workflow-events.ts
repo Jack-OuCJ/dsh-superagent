@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -9,6 +10,9 @@ export interface WorkflowInfo {
   ticket: string
   segment: string
   directory: string
+  /** Pinned when the host schedules a committed event, including a report tail. */
+  grant?: string
+  afterClosure?: boolean
   dispatchedAt?: string
   startedAt?: string
   type?: string
@@ -26,14 +30,23 @@ const publicFields = new Set([
   'ordinal', 'plannedMs',
 ])
 
-function grant(dir: string, ticket: string) {
+export function grant(dir: string, ticket: string) {
   try {
     if (!lstatSync(dir).isDirectory()) return
     const path = join(dir, 'active-v2.json')
-    const stat = lstatSync(path)
-    if (!stat.isFile() || stat.size > 4096 || stat.nlink !== 1) return
-    if (JSON.parse(readFileSync(path, 'utf8')).ticket === ticket) return { id: `${stat.ino}:${stat.ctimeMs}`, at: Math.floor(stat.ctimeMs) }
-  } catch { /* Absent, unreadable or malformed grants are inactive. */ }
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const stat = fstatSync(fd, { bigint: true })
+      if (!stat.isFile() || stat.size > 4096 || stat.nlink !== 1n) return
+      if (JSON.parse(readFileSync(fd, 'utf8')).ticket === ticket) {
+        return { id: `${stat.dev}:${stat.ino}:${stat.ctimeNs}`, at: Number(stat.ctimeMs) }
+      }
+    } finally { closeSync(fd) }
+  } catch (error) {
+    // Missing or invalid permission is definitive. An I/O outage must not
+    // acknowledge a pending finalization as revoked.
+    if (!(error instanceof SyntaxError) && !['ENOENT', 'ENOTDIR', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+  }
 }
 
 interface SessionState { tools: WorkflowTools; model: WorkflowModel }
@@ -47,12 +60,17 @@ interface Capture {
 }
 
 /** The only path to disk. No history reads, directories or queues in Normal. */
-export function installWorkflowEvents(ctx: Context, lookup: (session: string) => WorkflowInfo | undefined) {
+export function installWorkflowEvents(ctx: Context, lookup: (session: string) => WorkflowInfo | undefined,
+  validTail?: (info: WorkflowInfo) => boolean) {
   const clock = randomUUID()
   const captures = new Map<string, Capture>()
   const opened = new Set<string>()
   const streams = new Map<string, WorkflowModel>()
   const children = new Map<string, { root: string; runId: string }>()
+  // Link a committed report to its own execution, even when other calls overlap.
+  const report = new AsyncLocalStorage<{ session: string; callId: string; tools: WorkflowTools }>()
+  const tails = new Map<string, { info: WorkflowInfo; remaining: Set<string>; done: () => void }>()
+  const tailKey = (session: string, callId: string) => JSON.stringify([session, callId])
   let disposed = false
   const now = () => ({ at: new Date().toISOString(), monoMs: performance.now(), clock, timeSource: 'received' })
 
@@ -61,8 +79,9 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
     const dir = join(info.directory, 'observability')
     const key = `${info.ticket}:${info.segment}`
     const previous = captures.get(key)
-    const token = grant(dir, info.ticket)
-    if (!token) {
+    let token
+    try { token = grant(dir, info.ticket) } catch { /* Fail closed for live writes. */ }
+    if (!token || (info.grant && info.grant !== token.id)) {
       if (previous) previous.gap ??= { reason: 'inactive', fromAt: new Date().toISOString() }
       return
     }
@@ -78,7 +97,7 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
     const { ticket, segment } = info
     const runId = randomUUID()
     const start = now()
-    const row = (kind: string, data: object, source = 'superagent') => JSON.stringify({ v: 2, source, ticket, segment, kind, id: randomUUID(), offsetMs: null, ...data }) + '\n'
+    const row = (kind: string, data: object, source = 'superagent') => JSON.stringify({ v: 2, source, ticket, segment, grant: capture.grant, kind, id: randomUUID(), offsetMs: null, ...data }) + '\n'
     try {
       const path = join(info.directory, 'observability', 'runtime.jsonl')
       const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
@@ -96,7 +115,7 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
         if (!opened.has(ticket) && stat.size && capture.gap?.reason !== 'write_failed') capture.gap = { reason: 'restart' }
         const { dispatchedAt, startedAt, type, level, path: route, workflowVersion } = info
         const lifecycle = (kind: string, at: string) => row(kind, {
-          id: `${ticket}:${segment}:${kind}`, timeSource: 'event', at, type, level, path: route, workflowVersion,
+          id: `${ticket}:${segment}:${capture.grant}:${kind}`, timeSource: 'event', at, type, level, path: route, workflowVersion,
           clock: Date.parse(at) >= performance.timeOrigin ? clock : undefined,
         })
         let prefix = capture.gap ? row('gap', { ...start, ...capture.gap }) : ''
@@ -109,6 +128,14 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
         capture.started ??= startedAt
         capture.gap = undefined
       } finally { closeSync(fd) }
+      if ((kind === 'tool.end' || kind === 'tool.result') && 'session' in fields && 'callId' in fields) {
+        const key = tailKey(String(fields.session), String(fields.callId))
+        const tail = tails.get(key)
+        if (tail?.info === info && tail.remaining.delete(kind) && !tail.remaining.size) {
+          tails.delete(key)
+          tail.done()
+        }
+      }
     } catch {
       if (capture.gap?.reason !== 'write_failed') console.warn('SuperAgent: workflow observation write failed; coverage is incomplete')
       capture.gap = { reason: 'write_failed', fromAt: capture.gap?.fromAt ?? start.at }
@@ -123,16 +150,16 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
     // A ready report may end the ticket synchronously inside tools/execute. Keep the dispatch through tool/result.
     if (kind === 'ticket.ended') capture.ended = true
   }
-  function observe<T>(session: string | undefined, receive: (state: SessionState, emit: (kind: string, data: object) => void) => T) {
+  function observe<T>(session: string | undefined, receive: (state: SessionState, emit: (kind: string, data: object) => void) => T, pinned?: WorkflowInfo) {
     try {
-      if (!session || disposed) return
+      if (!session || disposed || (pinned && validTail && !validTail(pinned))) return
       const child = children.get(session)
-      const info = lookup(child?.root ?? session)
+      const info = pinned ?? lookup(child?.root ?? session)
       if (!info) return
       const capture = active(info)
       if (!capture) return
       let state = capture.sessions.get(session)
-      if (!state) capture.sessions.set(session, state = { tools: new WorkflowTools(), model: new WorkflowModel() })
+      if (!state) capture.sessions.set(session, state = { tools: new WorkflowTools(info.afterClosure), model: new WorkflowModel() })
       return receive(state, (kind, data) => write(info, capture, 'dsh', kind, { session, main: !child, role: child ? 'child' : 'main', ...data }))
     } catch { console.warn('SuperAgent: workflow signal unavailable') }
   }
@@ -175,6 +202,8 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
       const modelEvent = ['step/start', 'step/end', 'assistant/message', 'assistant/attempt', 'llm/retry', 'llm/retry-started', 'turn/end'].includes(event.type)
       if (!modelEvent && !['tool/call', 'tool/result', 'job/registered', 'job/settled', 'user/message'].includes(event.type)) return
       if (event.type === 'step/end' || event.type.startsWith('assistant/')) streams.delete(session.id)
+      const key = event.type === 'tool/result' ? tailKey(session.id, event.data.message.toolCallId) : ''
+      const tail = tails.get(key)
       observe(session.id, ({ model, tools }, emit) => {
         const commit = (kind: string, data: object) => emit(kind, {
           id: `${session.id}:${event.seq}:${kind}`, at: new Date(event.time).toISOString(), ...data,
@@ -186,7 +215,7 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
           const capture = info && captures.get(`${info.ticket}:${info.segment}`)
           if (capture?.ended) capture.sessions.delete(session.id)
         }
-      })
+      }, tail?.info)
     }),
     ctx.on('tools/result', (exec, result) => {
       if (['bash', 'pwsh', 'job_output'].includes(exec.name)) observe(exec.agent?.id, ({ tools }, emit) => tools.result(exec, result, emit))
@@ -199,15 +228,27 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
       if (!call) return next()
       const ended = () => observe(session, ({ tools }, emit) => {
         if (tools === start.tools) emit('tool.end', call)
-      })
-      try { return next().finally(ended) } catch (error) { ended(); throw error }
+      }, session ? tails.get(tailKey(session, call.callId))?.info : undefined)
+      const execute = () => {
+        try { return next().finally(ended) } catch (error) { ended(); throw error }
+      }
+      return session && call.tool === 'orchestrator_report' ? report.run({ session, callId: call.callId, tools: start.tools }, execute) : execute()
     }),
   ]
   return {
     record,
+    retainReport(info: WorkflowInfo, done: () => void) {
+      const current = report.getStore()
+      const capture = captures.get(`${info.ticket}:${info.segment}`)
+      if (!current || capture?.sessions.get(current.session)?.tools !== current.tools) return
+      const key = tailKey(current.session, current.callId)
+      tails.set(key, { info, remaining: new Set(['tool.end', 'tool.result']), done })
+      return () => tails.delete(key)
+    },
     dispose() {
       if (disposed) return
       disposed = true
+      tails.clear()
       captures.clear()
       streams.clear()
       children.clear()
