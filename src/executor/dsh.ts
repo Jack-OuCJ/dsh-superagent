@@ -135,6 +135,8 @@ export interface ExecutorHost {
   readonly lifetime: AbortSignal
   /** Revalidate a ticket's origin before execution; an added repository also needs a matching checkout, if prepared. */
   target?(ticket: Ticket): GithubRepositoryNames | undefined
+  /** A temporary setup hold, not a failed launch or a reason to spend the recovery budget. */
+  deferred?(ticket: Ticket): boolean
   release?(ticket: Ticket): Promise<void>
   alert?(ticket: Ticket, question: string): void
   permitted?(ticket: Ticket): boolean
@@ -465,6 +467,7 @@ export class DshExecutor implements Executor {
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending' || waitsForPerson(ticket)) return
     // A failed launch has no Session to receive the human reply until we launch it.
     if (assignment.questionHandoff && !ticket.inputs.some(input => humanFollowup(input) && ticket.undelivered.includes(input.id))) return
+    if (this.host.deferred?.(ticket)) throw new Later('Awaiting execution target verification')
     this.slots.reserve(ticketId, 'launch')
     try { await this.launch(ticket, assignment) }
     catch (error) {
@@ -492,6 +495,7 @@ export class DshExecutor implements Executor {
     const first = this.host.store.tickets.get(ticketId)
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target || !first.undelivered.length) return
+    if (this.host.deferred?.(first)) throw new Later('Awaiting execution target verification')
     try { this.executionTarget(first) }
     catch (error) { this.failed(first.id, String(error)); return }
     let woken = false
@@ -781,7 +785,8 @@ export class DshExecutor implements Executor {
       if (status !== 'idle' || cancelled.delete(agent) || this.host.closing()) return
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
-      if (ticket && assignment && liveTicket(ticket)) void this.background(this.workerIdle(ticket, assignment, agent))
+      // A reload cancellation must not turn a deferred interruption into a settled 'waiting' report.
+      if (ticket && assignment && liveTicket(ticket) && !this.host.deferred?.(ticket)) void this.background(this.workerIdle(ticket, assignment, agent))
     }))
     // A person's message typed into a worker's Session, which the ticket does not record.
     this.disposers.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
@@ -896,6 +901,8 @@ export class DshExecutor implements Executor {
         // Input that was handed over but not yet taken.
         this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
         this.stopWork(ticket.id, 'dsh-superagent restarted', true)
+        // Leave the persisted interruption for the next verified restart, including any uncertain PR write.
+        if (this.host.deferred?.(ticket)) continue
         if (ticket.pendingPull && !held(ticket)) this.verifyWrite(ticket, running)
         else this.interrupted(ticket, running)
       }
@@ -977,7 +984,7 @@ export class DshExecutor implements Executor {
     return (report?.state === 'ready' && !since) || !!assignment?.questionHandoff || waitsForPerson(ticket)
   }
   private permitted(ticket: Ticket): boolean {
-    return !ticket.review?.invalidated && this.host.permitted?.(ticket) !== false
+    return !this.host.deferred?.(ticket) && !ticket.review?.invalidated && this.host.permitted?.(ticket) !== false
   }
   private authorized(agent: Agent, assignmentId: string): boolean {
     if (this.host.closing() || this.host.context.agents.get(agent.id) !== agent) return false

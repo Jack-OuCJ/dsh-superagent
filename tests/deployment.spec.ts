@@ -82,6 +82,33 @@ describe('shared-host setup', () => {
     expect(existsSync(personal)).toBe(false)
   })
 
+  it.each([
+    ['user', 'gh: API rate limit exceeded for user ID 7 (HTTP 403)', 'agentCliSignedOut'],
+    ['repos/acme/widgets', 'gh: Too Many Requests (HTTP 429)', 'repositoryUnreadable'],
+  ])('keeps gh and Git credentials disabled after a throttled api %s until setup succeeds', async (endpoint, detail, code) => {
+    const cli = join(dir, 'bin', 'gh'), called = join(dir, 'called')
+    program(cli, `if [ "$2" = '${endpoint}' ]; then echo '${detail}' >&2; exit 1; fi\necho '{"login":"Agent-Bot","id":7}'`)
+    const runtime = host(), setup = new Setup(runtime)
+    expect(await setup.run(settings())).toBe(true)
+    expect(setup.deployment.unavailableRepositories).toEqual([{ repository: 'acme/widgets', detail }])
+    await expect(setup.checkAccounts('source:github', settings())).rejects.toMatchObject({ code })
+    // Even after the CLI recovers, neither it nor a personal gh on PATH can supply unverified credentials.
+    for (const file of [cli, join(native(), 'gh')]) program(file, `: > '${called}'; echo username=alice; echo password=example`)
+    await setup.blockCommands(['personal-gh'])
+    const env = setup.workerEnvironment
+    await expect(exec('gh', ['api', 'user'], { env })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('GitHub is unavailable') })
+    const fill = exec('git', ['credential', 'fill'], { cwd: state(), env })
+    fill.child.stdin?.end('protocol=https\nhost=github.com\n\n')
+    await expect(fill).rejects.toMatchObject({ stdout: '', stderr: expect.stringContaining('GitHub is unavailable') })
+    expect(existsSync(called)).toBe(false)
+    setup.check()
+    await vi.waitFor(() => expect(runtime.restart).toHaveBeenCalledOnce())
+    gh(cli, 'Agent-Bot')
+    const recovered = new Setup(host())
+    expect(await recovered.run(settings())).toBe(true)
+    expect(JSON.parse((await exec('gh', ['api', 'user'], { env: recovered.workerEnvironment })).stdout)).toMatchObject({ login: 'Agent-Bot' })
+  })
+
   it('serializes overlapping settings writes and does not overwrite the next deployment after stop', async () => {
     const stopped = new AbortController()
     const setup = new Setup({ ...host(), lifetime: stopped.signal })

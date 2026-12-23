@@ -7,9 +7,16 @@ import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { commandEnvironment, requireLocalSubprocess, runAsWorker, sameDirectory, workerBin } from './infra/environment.ts'
+import { CliError } from './infra/commands.ts'
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+/** Startup probes only carry stderr; live Commands may also have an HTTP status. A 403 alone never means throttling. */
+export function githubRateLimited(error: unknown): boolean {
+  const text = reason(error)
+  const status = (error instanceof CliError ? error.code : undefined) ?? Number(/\bHTTP (\d{3})\b/i.exec(text)?.[1] ?? 0)
+  return status === 429 || (status === 403 || !status) && /\b(?:API rate limit exceeded|secondary rate limit)\b/i.test(text)
+}
 const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
@@ -57,11 +64,14 @@ export interface Deployment extends Machine {
   repository: string
   /** Configured or historical names that GitHub resolved to this canonical repository. */
   repositoryAliases?: readonly string[]
-  /** In multi-repository mode another configured repository can continue if the primary loses access. */
+  /** No default GitHub scope. Only independently verified additional repositories may continue. */
   primaryUnavailable?: true
+  /** Startup was throttled before any repository could be verified. Retain work until setup is rechecked. */
+  githubVerificationPending?: true
   /** Independently verified additional repositories. The primary repository remains outside this list. */
   repositories?: readonly { repository: string; repositoryAliases?: readonly string[]; keyRepository?: string; repositoryId?: number }[]
   unavailableRepositories?: readonly { repository: string; detail: string }[]
+  /** During a throttled startup login and noreply are empty and cli targets the rejecting Worker shim. */
   github: { cli: string; login: string; noreply: string }
   feishu?: FeishuBot
 }
@@ -116,7 +126,8 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   let primary: Awaited<ReturnType<typeof checkGithubRepository>>
   try { primary = await checkGithubRepository(cli, agent.login, remote, probe) }
   catch (error) {
-    if (!partial || !accounts.additionalRepositories.length || !(error instanceof SetupError)) throw error
+    // Throttling affects the account: don't fan out to the remaining repositories on this startup.
+    if (!partial || !accounts.additionalRepositories.length || !(error instanceof SetupError) || githubRateLimited(error.values.output)) throw error
     const repository = error.problem.values.repository ?? remote
     const available = await resolveAdditionalRepositories({ ...machine, github: identity, repository, primaryUnavailable: true,
       repositoryAliases: repository.toLowerCase() !== remote.toLowerCase() ? [remote] : undefined }, accounts, probe)

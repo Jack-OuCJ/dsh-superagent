@@ -6,7 +6,7 @@ import { basename, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { key, type Trigger } from '../src/core/index.ts'
-import { githubKind, githubRepositoryContexts, pollRound, watchGithub } from '../src/sources/github.ts'
+import { githubKind, githubRepositoryContexts, pollAccount, watchGithub } from '../src/sources/github.ts'
 import { observePull } from '../src/sources/github-pull.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
@@ -43,10 +43,11 @@ function fakeGithub() {
   const repositoryIds = new Map<string, number>([[PRIMARY, 101], [SECONDARY, 102]])
   const renamedTo = new Map<string, string>()
   const branchPulls = vi.fn<(repo: string) => string | Promise<string>>(repo => JSON.stringify([[details.get(`${repo}/pulls/42`)]]))
-  const notifications = vi.fn<(repo: string) => string | Promise<string>>(repo => embedded(notify.get(repo) ?? []))
+  const notifications = vi.fn<() => string | Promise<string>>(() => embedded([...notify.values()].flat()))
   const run = vi.fn((args: readonly string[]) => {
     const [command, endpoint, ...flags] = args
     if (command === 'api' && endpoint === 'user') return JSON.stringify({ login: 'agent-bot', id: 7 })
+    if (command === 'api' && endpoint?.startsWith('notifications?')) return notifications()
     const match = endpoint?.match(/^repos\/([^/?]+\/[^/?]+)(?:\/([^?]*))?(?:\?.*)?$/)
     const repo = match?.[1], path = match?.[2] ?? ''
     if (command !== 'api' || !repo) throw new Error(`Unexpected gh command: ${args.join(' ')}`)
@@ -57,7 +58,6 @@ function fakeGithub() {
     }
     if (available.has(repo)) {
       if (!path) return JSON.stringify({ default_branch: 'main', permissions: { push: true } })
-      if (path === 'notifications') return notifications(repo)
       if (path === 'pulls' && flags.includes('--paginate') && flags.includes('--slurp')) return branchPulls(repo)
       if (path === 'issues' && flags.includes('--include')) return embedded(stream.get(repo) ?? [])
       if (/^(issues|pulls)\/\d+$/.test(path)) {
@@ -109,7 +109,7 @@ async function start(gh: ReturnType<typeof fakeGithub>, config: Record<string, u
 async function poll(h: Host, repositories: readonly string[] = REPOSITORIES) {
   const contexts = githubRepositoryContexts(h.runtime.context(githubKind))
   expect(contexts.map(ctx => ctx.commands.repository).sort()).toEqual([...repositories].sort())
-  const result = await Promise.allSettled(contexts.map(ctx => pollRound(ctx)))
+  const result = await Promise.allSettled((await pollAccount(contexts)).values())
   await h.runtime.idle()
   for (const round of result) if (round.status === 'rejected') throw round.reason
 }
@@ -194,6 +194,65 @@ describe('GitHub multi-repository Runtime', () => {
     await report(h, sessionId, 83, 'progress')
     return { gh, h, sessionId, pr, failures: () => triggers(h).filter(t => t.meta.ci && t.text.startsWith('CI failed')) }
   }
+
+  it('shares one account request across repositories and does not poll an idle merged PR', async () => {
+    const gh = fakeGithub(), h = await start(gh)
+    const [trigger] = await secondaryRequests(h, gh, [42])
+    const worker = await accept(h, trigger!, 'docs')
+    await report(h, worker.session, 42, 'ready')
+    gh.notify.clear()
+    advance()
+    const path = `${SECONDARY}/pulls/42`
+    gh.details.set(path, { ...gh.details.get(path)!, state: 'closed', closed_at: now(), merged: true })
+    gh.details.set(`${SECONDARY}/issues/42`, { ...gh.details.get(path)!, pull_request: { url: path } })
+    await poll(h)
+    expect(worker.ticket().ended?.outcome).toBe('merged')
+    advance()
+    gh.run.mockClear()
+    await poll(h)
+    expect(gh.run.mock.calls.map(([args]) => args[1]?.split('?')[0])).toEqual(['notifications'])
+    advance()
+    gh.comments.set(`${SECONDARY}/issues/42/comments`, [{ id: 88, created_at: now(), body: 'Please check the docs.', user: { login: 'alice' } }])
+    gh.notify.set(SECONDARY, [notification(SECONDARY, 42), notification(SECONDARY, 42)])
+    await poll(h)
+    await poll(h)
+    const comments = triggers(h).filter(item => item.meta.commentId === 88)
+    expect(comments).toHaveLength(1)
+    expect(h.runtime.store.triggers.disposition(comments[0]!.id)?.fanout).toEqual([worker.id])
+    expect(worker.ticket().ended).toBeUndefined()
+  })
+
+  it('settles a closure verified in a Worker report without polling the PR again', async () => {
+    const { h, gh, pr, sessionId } = await ownedPull()
+    advance()
+    const ended = now()
+    gh.details.set(`${PRIMARY}/pulls/83`, { ...pr, state: 'closed', merged: true, merged_at: ended })
+    await report(h, sessionId, 83, 'progress')
+    gh.run.mockClear()
+    advance()
+    await poll(h)
+    expect(h.runtime.store.tickets.list()[0]?.ended).toMatchObject({ outcome: 'merged', at: ended })
+    expect(gh.run.mock.calls.map(([args]) => args[1]?.split('?')[0])).toEqual(['notifications'])
+  })
+
+  it('settles a verified delivery on plan refresh and continues polling only its live peer', async () => {
+    const { h, gh, id, register, bind, submit } = await deliveryFixture()
+    register()
+    await bind(PRIMARY)
+    await bind(SECONDARY)
+    advance()
+    const path = `${PRIMARY}/pulls/42`
+    gh.details.set(path, { ...gh.details.get(path)!, state: 'closed', merged: true, merged_at: now() })
+    await submit({ seal: true })
+    expect(h.runtime.store.tickets.get(id)?.follows).toMatchObject([
+      { thread: THREADS[PRIMARY], closed: { outcome: 'merged' } }, { thread: THREADS[SECONDARY] },
+    ])
+    gh.run.mockClear()
+    await poll(h)
+    const paths = gh.run.mock.calls.map(([args]) => args[1]!)
+    expect(paths.some(path => path.startsWith(`repos/${PRIMARY}/`))).toBe(false)
+    expect(paths).toContain(`repos/${SECONDARY}/pulls/42`)
+  })
 
   it('delivers an initially failing owned PR to its existing ticket once per failure episode without GitHub writes', async () => {
     const { gh, h, sessionId, failures } = await ownedPull()
@@ -948,6 +1007,10 @@ describe('GitHub multi-repository Runtime', () => {
     gh.details.set(`${SECONDARY}/pulls/52`, pull(SECONDARY, 52, 'mallory'))
     gh.notify.get(SECONDARY)!.push(notification(SECONDARY, 52))
     await poll(h)
+    expect(gh.notifications).toHaveBeenCalledOnce()
+    for (const repo of REPOSITORIES) {
+      expect(gh.run.mock.calls.filter(([args]) => args[1] === `repos/${repo}/pulls/42`)).toHaveLength(1)
+    }
     const all = triggers(h)
     expect(all).toHaveLength(3)
     const admitted = all.filter(item => item.actor.id === 'alice')
@@ -1059,31 +1122,49 @@ describe('GitHub multi-repository Runtime', () => {
     expect(gh.unexpected).toEqual([])
   })
 
-  it('keeps an observed Issue stream running in both repositories when one notification read fails', async () => {
+  it('replays a failed second account page from the oldest cursor without replaying a fresher repository', async () => {
+    const gh = fakeGithub(), h = await start(gh)
+    const oldest = '2026-09-08T00:00:00.000Z', newer = '2026-09-08T02:00:00.000Z'
+    h.runtime.store.set(KV.github.since, newer)
+    h.runtime.store.set(KV.githubRepository(SECONDARY).since, oldest)
+    const items = REPOSITORIES.map(repo => ({ ...notification(repo, 42), updated_at: '2026-09-08T01:00:00Z' }))
+    const first = embedded(items).replace('X-Poll', 'Link: <https://api.github.com/notifications?page=2>; rel="next"\r\nX-Poll')
+    gh.notifications.mockReturnValueOnce(first).mockRejectedValueOnce(new CliError('HTTP 503', 503))
+    await expect(poll(h)).rejects.toThrow('503')
+    expect(h.runtime.store.get(KV.github.since)).toBe(newer)
+    expect(h.runtime.store.get(KV.githubRepository(SECONDARY).since)).toBe(oldest)
+    expect(triggers(h)).toEqual([])
+    gh.details.set(`${SECONDARY}/pulls/42`, pull(SECONDARY, 42))
+    gh.details.set(`${PRIMARY}/pulls/43`, pull(PRIMARY, 43))
+    gh.notifications.mockReturnValueOnce(first).mockReturnValueOnce(embedded([items[1], notification(PRIMARY, 43)]))
+    gh.run.mockClear()
+    await poll(h)
+    const endpoint = `notifications?all=true&per_page=50&since=${encodeURIComponent(oldest)}`
+    expect(gh.run.mock.calls.slice(0, 2).map(([args]) => args[1])).toEqual([endpoint, `${endpoint}&page=2`])
+    expect(gh.notifications).toHaveBeenCalledTimes(4)
+    expect(gh.run.mock.calls.filter(([args]) => args[1] === `repos/${SECONDARY}/pulls/42`)).toHaveLength(1)
+    expect(gh.unexpected).toEqual([])
+    expect(triggers(h).map(t => `${t.meta.repository}#${t.meta.number}`).sort()).toEqual([`${SECONDARY}#42`, `${PRIMARY}#43`])
+  })
+
+  it('keeps an observed Issue stream running in both repositories when the shared notification read fails', async () => {
     const gh = fakeGithub(), h = await start(gh, { observeIssues: true, failuresBeforeError: 1 })
-    const primary = Promise.withResolvers<string>()
-    gh.notifications.mockImplementation(repo => repo === PRIMARY ? primary.promise : embedded([]))
+    gh.notifications.mockRejectedValue(new CliError('HTTP 503 from the notification API', 503))
     for (const repo of REPOSITORIES) gh.stream.set(repo, [issue(repo, 77)])
     const controller = new AbortController()
     const watching = watchGithub(h.runtime.context(githubKind), controller.signal)
     try {
-      // The secondary must finish a real round and deliver its observed Issue while the primary CLI is still blocked.
-      await Promise.resolve() // Let watchGithub pass the already-ready Runtime and capture both round timestamps.
-      await vi.waitFor(() => expect(onRepo(triggers(h), SECONDARY), h.runtime.health.github?.detail).toHaveLength(1))
-      await h.runtime.idle()
-      expect(onRepo(triggers(h), PRIMARY)).toEqual([])
-      expect(h.candidates()).toEqual([onRepo(triggers(h), SECONDARY)[0]!.id])
-      primary.reject(new CliError('HTTP 503 from the primary notification API', 503))
+      await Promise.resolve() // Capture stream start before waitFor advances the fake clock.
       await vi.waitFor(() => expect(h.runtime.health.github).toMatchObject({ state: 'error', detail: expect.stringContaining('HTTP 503') }))
+      await vi.waitFor(() => expect(triggers(h)).toHaveLength(2))
       await h.runtime.idle()
       const accepted = triggers(h)
       expect(accepted).toHaveLength(2)
       expect(h.candidates().sort()).toEqual(accepted.map(item => item.id).sort())
-      expect(h.runtime.health.github?.detail).toContain(`${SECONDARY}: 0 notifications`)
+      expect(gh.notifications).toHaveBeenCalledOnce()
       expect(gh.unexpected).toEqual([])
     } finally {
       controller.abort()
-      primary.resolve(embedded([]))
       await watching
     }
   })
@@ -1136,7 +1217,7 @@ describe('GitHub multi-repository Runtime', () => {
       expect(await report(h, worker.session, 42, 'progress')).toMatchObject({ reported: true })
       expect(worker.ticket().follows).toEqual([{ thread: THREADS[SECONDARY], own: false }])
       expect(gh.posts.map(item => item.target)).toEqual([`${SECONDARY}/issues/42/comments`])
-      expect(gh.notifications).not.toHaveBeenCalledWith(PRIMARY)
+      expect(gh.notifications).toHaveBeenCalledOnce()
       expect(gh.run).not.toHaveBeenCalledWith(['api', `repos/${PRIMARY}/pulls/42`])
       expect(gh.unexpected).toEqual([])
     } finally {
@@ -1278,7 +1359,7 @@ describe('GitHub multi-repository Runtime', () => {
     expect(gh.run).toHaveBeenCalledWith(['api', `repos/${previous}`, '--jq', expect.any(String)])
     advance()
     await poll(h, [PRIMARY, canonical])
-    expect(gh.run).toHaveBeenCalledWith(['api', `repos/${canonical}/notifications?all=true&per_page=50&since=${encodeURIComponent(before)}`, '--include'])
+    expect(gh.run).toHaveBeenCalledWith(['api', `notifications?all=true&per_page=50&since=${encodeURIComponent(before)}`, '--include'])
     expect(gh.run).toHaveBeenCalledWith(['api', expect.stringContaining(`repos/${canonical}/issues/42/comments?per_page=100&since=${encodeURIComponent(beforeThread)}`),
       '--paginate', '--slurp'])
     expect(triggers(h)).toHaveLength(2) // Same PR and same comment with changed URLs, not new events.

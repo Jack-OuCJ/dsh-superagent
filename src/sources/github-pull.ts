@@ -175,6 +175,15 @@ const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge
 /** A PR observation is independent of a Ticket's outcome or the time its Worker last reported. */
 const Observation = z.object({ repository: z.string(), number: z.number(), state: z.enum(['open', 'merged', 'closed']),
   head_sha: z.string().min(1), verified_at: z.iso.datetime() })
+
+/** Only a verified observation of this PR can retire its background subscription reads. */
+export function terminalPull(ctx: SourceContext, thread: Thread, number: number): boolean {
+  if (thread.meta.isPr === false) return false
+  const prior = Observation.safeParse(thread.meta.verifiedPull).data
+  return !!prior && prior.number === number && prior.state !== 'open'
+    && sameScope(githubRepositoryScope(ctx.deployment, prior.repository), scopeOf(ctx))
+}
+
 function observation(ctx: SourceContext, pr: Pull, scope: GithubScope) {
   if (!githubLocation(pr.html_url) || !pullInScope(ctx, pr, scope) || !pr.head.sha
     || !['open', 'closed'].includes(pr.state)) return
@@ -328,9 +337,9 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
   if (!pullInScope(ctx, pr, scope)) return ended
   const ref = githubThread(pr.number, scope), thread = threadKey(ref)
   ctx.threads.patch(thread, { repository: scope.repository, ...observedHead(ctx, pr, scope) })
-  ctx.tickets.observeDelivery?.(pullFact(ctx, pr))
-  if (ended) closePull(ctx, pr, scope)
+  if (ended) settleClosedPull(ctx, pr)
   else {
+    ctx.tickets.observeDelivery?.(pullFact(ctx, pr))
     const candidates = agentPull(pr, ctx.deployment, scope) ? ctx.tickets.open().filter(ticket =>
       !ticket.review && ownsBranch(ctx, ticket, pr.head.ref) && sameScope(ticketScopeOf(ctx, ticket), scope)) : []
     const ticket = candidates.length === 1 ? candidates[0]! : undefined
@@ -339,16 +348,20 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
     const other = ticket?.follows?.some(item => !item.closed && item.thread !== thread && githubThreadAddress(item.thread))
     // One polled PR cannot prove a unique match for a pending creation; leave it to the scoped lookup or numbered report.
     if (ticket && !ticket.pendingPull && (reopened || !other)) claimPull(ctx, ticket.id, pr, false, 'poll')
+    ctx.threads.describe(thread, { facts: { autoMerge: pr.auto_merge != null ? AUTO_MERGE_ON : null } })
   }
-  ctx.threads.describe(thread, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
   return ended
 }
 /**
  * Reports a merged or closed PR once to the open tickets that follow it, whose end the core decides.
  * Their subscription to the PR stays so a later human comment there resumes the ticket.
  */
-function closePull(ctx: SourceContext, pr: Pull, scope: GithubScope): void {
-  const ref = githubThread(pr.number, scope), thread = threadKey(ref)
+export function settleClosedPull(ctx: SourceContext, pr: Pull): void {
+  if (pr.state !== 'closed' && !pr.merged) return
+  const fact = pullFact(ctx, pr)
+  ctx.tickets.observeDelivery?.(fact)
+  ctx.threads.describe(fact.thread, { facts: { autoMerge: null } })
+  const scope = scopeOf(ctx), ref = githubThread(pr.number, scope), thread = fact.thread
   const following = ctx.tickets.open().filter(ticket => ticket.follows?.some(follow => follow.thread === thread && !follow.closed))
   if (!following.length) return
   const at = pr.merged_at ?? pr.closed_at ?? new Date().toISOString()

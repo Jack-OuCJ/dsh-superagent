@@ -28,21 +28,88 @@ function host(deployment: Deployment, config: GithubConfig, controller = new Abo
   return { ctx, receive, state, reports }
 }
 
-it('continues subsequent polls independently and applies a repository interval even when its stream fails', async () => {
+it.each([0, 84])('uses one request per idle tick across nine repositories with %i terminal PRs', async count => {
+  const names = Array.from({ length: 9 }, (_, i) => `acme/repo${i}`)
+  const repositories = names.slice(1).map(repository => ({ repository }))
+  const controller = new AbortController()
+  const { ctx, reports } = host(testDeployment({ repository: names[0]!, repositories }),
+    githubKind.schema.parse({ repository: names[0], additionalRepositories: repositories }), controller)
+  const at = new Date().toISOString()
+  const threads = Array.from({ length: count }, (_, i) => {
+    const repository = names[i % names.length]!, number = Math.floor(i / names.length) + 1
+    const id = repository === names[0] ? String(number) : `${repository}:${number}`
+    const verifiedPull = { repository, number, head_sha: 'abc', state: i % 2 ? 'closed' : 'merged', verified_at: at }
+    return { key: `github:${id}`, ref: { source: 'github', id }, createdAt: at, subscriptions: ['ticket'], pending: [], correlated: [],
+      meta: { repository, isPr: true, number, title: 'Fix', verifiedPull } }
+  })
+  ctx.threads.subscribed = () => threads
+  ctx.threads.get = key => threads.find(thread => thread.key === key)
+  const run = vi.spyOn(Commands.prototype, 'run').mockImplementation(async (_, [, endpoint]) => {
+    const path = endpoint!.split('?')[0]!
+    if (path.endsWith('notifications')) return included()
+    if (/\/pulls\/\d+$/.test(path)) return JSON.stringify({ state: 'closed', user: { login: 'alice' }, head: { sha: 'abc', ref: 'fix' },
+      html_url: path.replace('repos/', 'https://github.com/').replace('/pulls/', '/pull/') })
+    return '[[]]'
+  })
+  vi.useFakeTimers()
+  const watching = watchGithub(ctx, controller.signal)
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(reports.filter(report => report.state === 'ready')).toHaveLength(9)
+    const paths = run.mock.calls.map(([, args]) => args[1]!.split('?')[0]!)
+    const inbox = paths.filter(path => path.endsWith('notifications')).length
+    expect({ inbox, perPull: paths.length - inbox }).toEqual({ inbox: 1, perPull: 0 })
+    expect(paths).toEqual(['notifications'])
+  } finally { controller.abort(); await watching; run.mockRestore(); vi.useRealTimers() }
+})
+
+it('reports a rate-limited deployment without launching any watcher or exposing an unverified account', async () => {
+  const deployment = testDeployment({ repository: '', primaryUnavailable: true, repositories: [],
+    unavailableRepositories: [{ repository: primary, detail: 'API rate limit exceeded' }], github: { cli: '/bin/false', login: '', noreply: '' } })
+  const controller = new AbortController()
+  const { ctx, reports } = host(deployment, githubKind.schema.parse({}), controller)
+  const run = vi.spyOn(Commands.prototype, 'run')
+  const watching = watchGithub(ctx, controller.signal)
+  try {
+    await Promise.resolve()
+    expect(reports.at(-1)).toMatchObject({ state: 'error', detail: expect.stringContaining('rate limit') })
+    expect(githubKind.facts?.(deployment)).toEqual({})
+    expect(run).not.toHaveBeenCalled()
+  } finally { controller.abort(); await watching; run.mockRestore() }
+})
+
+it('ends a throttled round before further repository requests without advancing any cursor', async () => {
+  const deployment = testDeployment({ repositories: [{ repository: extra }] })
+  const { ctx, state } = host(deployment, githubKind.schema.parse({ observeIssues: true }))
+  const before = '2026-09-09T00:00:00.000Z'
+  ctx.state.set(KV.github.since, before)
+  const run = vi.spyOn(Commands.prototype, 'run').mockRejectedValue(new CliError('HTTP 429', 429))
+  try {
+    await expect(pollRound(ctx)).rejects.toThrow('429')
+    expect(run).toHaveBeenCalledOnce()
+    expect(state.get(KV.github.since)).toBe(before)
+  } finally { run.mockRestore() }
+})
+
+it('continues subsequent polls independently and applies the shared account interval even when its stream fails', async () => {
   const config = githubKind.schema.parse({ failuresBeforeError: 1, observeIssues: true,
     additionalRepositories: [{ repository: extra }, { repository: unavailable }, { repository: raw }] })
   const deployment = testDeployment({ repository: primary, repositories: [{ repository: extra }],
     unavailableRepositories: [{ repository: unavailable, detail: 'push access denied' }] })
   const controller = new AbortController(), slow = Promise.withResolvers<string>()
   const { ctx, state, reports } = host(deployment, config, controller)
-  let extras = 0, primaries = 0
+  let extras = 0, primaries = 0, inboxes = 0
   const run = vi.spyOn(Commands.prototype, 'run').mockImplementation(async (program, args) => {
     expect(program).toBe(deployment.github.cli)
     const path = args[1]?.split('?')[0]
-    if (path === `repos/${primary}/notifications`) { primaries++; return slow.promise }
-    if (path === `repos/${extra}/notifications`) { extras++; return included(90) }
+    if (path === 'notifications') {
+      inboxes++
+      const item = { repository: { full_name: primary }, subject: { url: `https://api.github.com/repos/${primary}/issues/1` } }
+      return included(90).replace('[]', JSON.stringify([item]))
+    }
+    if (path === `repos/${primary}/issues/1`) { primaries++; return slow.promise }
     if (path !== `repos/${extra}/issues`) throw new Error(`Unexpected path: ${path}`)
-    if (extras === 1) throw new CliError('first stream was unavailable', 503)
+    if (++extras === 1) throw new CliError('first stream was unavailable', 503)
     return included()
   })
   vi.useFakeTimers()
@@ -60,6 +127,7 @@ it('continues subsequent polls independently and applies a repository interval e
     expect(status.detail).toContain(`${primary}: starting`)
     expect(status.detail).toContain(`${extra}: 0 notifications; next poll ≥ 90s`)
     expect(status.detail).toContain(`${unavailable}: push access denied`)
+    expect(inboxes).toBe(2)
     expect(run).toHaveBeenCalledTimes(5)
     expect(state.get(KV.github.since)).toBe(started)
     const scoped = KV.githubRepository(extra.toLowerCase())
@@ -98,7 +166,7 @@ it('keeps a renamed repository’s cursor and CI revisions while querying its cu
     const prefix = `repos/${renamed}`
     const path = endpoint?.split('?')[0]
     switch (path) {
-      case `${prefix}/notifications`: return included()
+      case 'notifications': return included()
       case prefix: return JSON.stringify({ default_branch: branch })
       case `${prefix}/commits/${branch}`: return JSON.stringify({ sha })
       case `${prefix}/pulls/7`: return JSON.stringify({ state: 'open', html_url: prUrl, user: { login: 'alice' }, head: { sha, ref: 'fix' } })
@@ -112,7 +180,7 @@ it('keeps a renamed repository’s cursor and CI revisions while querying its cu
     expect(renamedContext.repositoryScope).toMatchObject({ repository: renamed, keyRepository: extra })
     await pollRound(renamedContext)
     expect(run).toHaveBeenCalledWith(deployment.github.cli, ['api',
-      `repos/${renamed}/notifications?all=true&per_page=50&since=${encodeURIComponent(before)}`, '--include'])
+      `notifications?all=true&per_page=50&since=${encodeURIComponent(before)}`, '--include'])
     expect(receive.mock.calls.map(([event]) => event)).toEqual([
       expect.objectContaining({ threads: [{ source: 'github', id: `${oldNamespace}:ci:${branch}` }],
         url: `https://github.com/${renamed}/commit/${sha}`, meta: expect.objectContaining({ repository: renamed, revision: 6 }),
