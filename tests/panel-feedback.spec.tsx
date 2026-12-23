@@ -3,7 +3,7 @@ import { webcrypto } from 'node:crypto'
 import { act } from 'react'
 import { beforeEach, expect, it } from 'vitest'
 import type { Period } from '../src/client/feedback-report.ts'
-import { all, click, field, find, mount, settle, text, type, usePanel } from './fixtures/panel.tsx'
+import { all, click, field, find, mount, remount, settle, text, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -28,9 +28,68 @@ async function load(value: unknown) {
   await settle()
 }
 
+it('shows local completed Tickets on open and reopens with fresh counts independent of trial reports', async () => {
+  server.retrospective = { complete: 5, partial: 2, missing: 3, failed: 1, delivery: { count: 4, p50Ms: 45000, p90Ms: 125500 },
+    review: { pass: 2, fail: 1, blocked: 1 } }
+  await mount()
+  for (const label of ['本机已授权', '最近一次收尾', '完整观测 5', '部分观测 2', '缺测 3', '读取失败 1', '交付样本 4',
+    '交付 P50 45 s', '交付 P90 125.5 s', '首审通过率 66.67% (2/3)', '首审阻塞 1', '首审缺证 1']) expect(text()).toContain(label)
+  await click('模拟回放')
+  await click('关闭')
+  await load(cohort())
+  await click('关闭')
+  expect(text()).toContain('首审通过率 66.67% (2/3)')
+  expect(server.requests.filter(r => r.path === 'retrospective')).toEqual([{ path: 'retrospective', method: 'GET' }])
+  server.retrospective.complete++
+  await remount()
+  expect(text()).toContain('完整观测 6')
+})
+
+it('distinguishes no authorized Tickets, unreadable summaries and incomplete evidence from measured zeros', async () => {
+  await mount()
+  expect(text()).toContain('本机暂无可用的已完成工单复盘数据')
+  server.retrospective.failed = 2
+  await remount()
+  expect(text()).toContain('读取失败 2')
+  expect(text()).not.toMatch(/本机暂无|交付 P50|首审通过率/)
+  server.retrospective.partial = 1
+  server.retrospective.missing = 4
+  await remount()
+  for (const label of ['暂无完整观测', '部分观测 1', '缺测 4', '读取失败 2']) expect(text()).toContain(label)
+  server.retrospective.complete = 1
+  server.retrospective.review.blocked = 1
+  await remount()
+  for (const label of ['交付 P50 未知', '交付 P90 未知', '首审通过率 未知', '首审阻塞 1']) expect(text()).toContain(label)
+  server.retrospective.delivery = { count: 1, p50Ms: 0, p90Ms: 0 }
+  server.retrospective.review = { pass: 0, fail: 1, blocked: 0 }
+  await remount()
+  expect(text()).toContain('交付 P50 0 s')
+  expect(text()).toContain('首审通过率 0% (0/1)')
+})
+
+it('clears stale metrics on a failed refresh without exposing host errors or disabling manual replay', async () => {
+  server.retrospective.complete = 2
+  await mount()
+  expect(text()).toContain('完整观测 2')
+  server.retrospectiveError = 'private-path'
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  await settle()
+  expect(text()).toContain('无法读取工单复盘数据')
+  expect(text()).not.toMatch(/private-path|完整观测 2|本机暂无/)
+  expect(all('.dt-feedback [role="alert"]')).toHaveLength(0)
+  server.retrospectiveError = undefined
+  server.retrospective.failed = 1
+  await click('重新读取')
+  expect(text()).toContain('完整观测 2')
+  expect(text()).toContain('读取失败 1 单，请检查本机文件和读取权限')
+  await click('模拟回放')
+  expect(text()).toContain('模拟数据 · 仅供回放')
+})
+
 it('opens a local deployment audit without collecting or sending it, and clears stale results on invalid input', async () => {
   await mount()
-  expect(text()).toContain('未载入报告')
+  expect(text()).toContain('试点回放（可选）')
+  expect(text()).not.toContain('未载入报告')
   const requests = server.requests.length
   const cases = ['on-time', 'late', 'late', 'unknown'].map((M9, i) => ({ merge: `merge-${i}`, target: 'demo',
     M8: i === 2 ? 'no-ticket' : 'tracked', M9, delaySec: [30, 31, null, 1][i] }))

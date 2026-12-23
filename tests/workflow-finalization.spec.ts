@@ -86,10 +86,17 @@ integration('B01/B06: pre-enabled, no notes: ready is enough even with the PR op
   expect(first).toMatchObject({ readyAt, tools: [{ status: 'success', committedMs: expect.any(Number) }] })
   expect(first.issues).not.toContain('tool_pair')
   expect(first.issues).not.toContain('missing_tail')
+  const summary = async () => (await h.api('GET', 'retrospective')).body
+  expect(await summary()).toMatchObject({ complete: 0, partial: 0, failed: 0 })
   await report('ready')
   h.runtime.engine.threadClosed(pull, 'merged', new Date().toISOString())
   expect(current().ended?.outcome).toBe('merged')
   expect(replay().segments).toEqual([first])
+  const log = read('runtime.jsonl')
+  const merged = await summary()
+  expect(merged).toMatchObject({ complete: 0, partial: 1, failed: 0, delivery: { count: 0, p50Ms: null, p90Ms: null } })
+  expect(await summary()).toEqual(merged)
+  expect(read('runtime.jsonl')).toBe(log)
 })
 
 it('B02: rejected, rolled back and resumable reports keep collecting', async () => {
@@ -144,6 +151,29 @@ integration('B04: manual finish and host race; a real reopen preserves the first
   expect(history.sample.readyAt).toBe(first.readyAt)
   expect(history.segments).toMatchObject([{ readyAt: first.readyAt, firstReview: 'fail' }, { readyAt: next.readyAt }])
   expect(read('retrospective.md')).toContain(first.readyAt)
+})
+
+integration('summarizes the latest authorized segment once, only after the reopened Ticket finishes', async () => {
+  const { h, report, obs, metrics, current } = await fixture()
+  const summary = async () => (await h.api('GET', 'retrospective')).body
+  obs('start', 'feature', '--partial')
+  await report('ready')
+  await metrics()
+  await h.runtime.idle()
+  h.runtime.receive(feishu('2', 'follow-up', { mentions: [], root_id: 'om_1' }))
+  await h.runtime.idle()
+  expect(current().ended).toBeUndefined()
+  expect(await summary()).toMatchObject({ complete: 0, partial: 0, failed: 0 })
+  await report('progress')
+  obs('resume')
+  obs('level', 'L2', 'module')
+  obs('check', 'review', 'fail', 'R1')
+  obs('check', 'review', 'pass', 'R2')
+  await report('ready')
+  const latest = await metrics(current().assignments[1]!.id)
+  expect(latest).toMatchObject({ partial: false, firstReview: 'fail', deliveryMs: expect.any(Number) })
+  expect(await summary()).toEqual({ complete: 1, partial: 0, missing: 0, failed: 0,
+    delivery: { count: 1, p50Ms: latest.deliveryMs, p90Ms: latest.deliveryMs }, review: { pass: 0, fail: 1, blocked: 0 } })
 })
 
 integration('B05: a restart during the pending tail recovers only the committed observation', async () => {

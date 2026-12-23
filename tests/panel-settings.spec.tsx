@@ -131,11 +131,35 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await enter(workerModel as HTMLInputElement, 'worker-model')
   await enter(effort as HTMLInputElement, 'high')
   await click(zh.save)
-  expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work', workerTools: expect.arrayContaining(['read', 'bash']),
+  expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work', workflowDebug: false, workerTools: expect.arrayContaining(['read', 'bash']),
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
       model: 'worker-model', reasoningEffort: 'high' } })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
     'settings/executor'])
+})
+
+it('saves and reopens workflow Debug Mode independently of a legacy prepare command', async () => {
+  const prepare = 'DSH_WORKFLOW_DEBUG=1 ~/scripts/prepare-workspace.sh'
+  Object.assign(server.settings.executor, { prepare, workflowDebug: true })
+  const open = async () => {
+    await remount()
+    await click(zh['tab.execution'])
+    await click(find(zh['tab.settings'], '.dt-status-head button'))
+    expect(field<HTMLTextAreaElement>(zh.prepareCommand).value).toBe(prepare)
+    return find(zh.workflowDebug, '[role="switch"]')
+  }
+  let toggle = await open()
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  await click(toggle)
+  await click(zh.discard)
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  for (const enabled of [false, true]) {
+    await click(toggle)
+    await click(zh.save)
+    expect(server.settings.executor).toMatchObject({ prepare, workflowDebug: enabled })
+    toggle = await open()
+    expect(toggle.getAttribute('aria-checked')).toBe(String(enabled))
+  }
 })
 
 it('loads configuration history on demand with localized changes, Source field labels and notified Tickets', async () => {

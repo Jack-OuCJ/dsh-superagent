@@ -38,7 +38,7 @@ export function grant(dir: string, ticket: string) {
     try {
       const stat = fstatSync(fd, { bigint: true })
       if (!stat.isFile() || stat.size > 4096 || stat.nlink !== 1n) return
-      if (JSON.parse(readFileSync(fd, 'utf8')).ticket === ticket) {
+      if (JSON.parse(readFileSync(fd, 'utf8'))?.ticket === ticket) {
         return { id: `${stat.dev}:${stat.ino}:${stat.ctimeNs}`, at: Number(stat.ctimeMs) }
       }
     } finally { closeSync(fd) }

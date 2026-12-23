@@ -10,6 +10,10 @@ export function storeReads(db: DatabaseSync) {
   originatingTickets: (threads: string[]): Ticket[] => !threads.length ? [] : values<Ticket>(`SELECT value FROM ticket
     WHERE value ->> '$.origin.triggerId' IN (SELECT id FROM trigger_thread WHERE thread IN (SELECT value FROM json_each(?)))`,
     JSON.stringify(threads)),
+  /** Only consult registered workspaces; avoid loading historical ticket bodies for the panel. */
+  retrospectiveTickets: () => db.prepare(`SELECT id, value ->> '$.execution.directory' AS directory FROM ticket
+    WHERE value ->> '$.ended.outcome' IN ('completed', 'merged') AND value -> '$.releaseId' IS NULL
+    AND value ->> '$.execution.directory' IS NOT NULL`).all() as { id: string; directory: string }[],
   /** Earliest implementation Ticket explicitly titled with the complete optimization id, including ended work. */
   optimizationTicket: (id: string): string | undefined => {
     const row = db.prepare(`SELECT id FROM ticket WHERE value -> '$.review' IS NULL AND value -> '$.releaseId' IS NULL

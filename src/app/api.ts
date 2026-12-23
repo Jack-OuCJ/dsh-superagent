@@ -54,6 +54,11 @@ export interface Api {
   'POST cleanup/run': { body: { token: string }; response: { rows: Row[] } }
   'PUT main-session': { body: { sessionId: string; expectedMasterId: string }; response: MasterRebindResult }
   'GET overview': { response: OverviewView }
+  'GET retrospective': { response: {
+    complete: number; partial: number; missing: number; failed: number
+    delivery: { count: number; p50Ms: number | null; p90Ms: number | null }
+    review: { pass: number; fail: number; blocked: number }
+  } }
   'GET feedback/:id': { response: FeedbackHistory }
   'POST feedback/:id': { body: FeedbackAction; response: FeedbackHistory }
   'GET search': { query: { q: string }; response: SearchView }

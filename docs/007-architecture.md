@@ -307,6 +307,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
 | `src/delegation-id.ts` | Maps Worker and delegation Session IDs |
+| `src/workflow-debug.ts` | Reads the legacy Debug prefix and applies the default captured at Ticket acceptance without editing the saved prepare command |
 | `src/worker-tools.ts` | `DEFAULT_WORKER_TOOLS` and `selectableWorkerTool`: the default allowlist and the rules for which tool names the panel can offer and Settings can accept |
 | `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
@@ -333,8 +334,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cleanup-history.ts` | Reads archived Worker conversations without starting an Agent or recreating a workspace |
 | `src/client/cleanup.tsx` | Cleanup settings, previews, confirmations, audit history and the archived Worker reader |
 | `src/app/releases.ts`, `release-ledger.ts` | Verified review replies, reconciliation against the merged commit, local grants and deployment execution receipts |
+| `src/app/workflow-finalization.ts` | Checks workspace ownership and Debug permission before closing a recording segment |
 | `src/app/workflow-events.ts`, `workflow-events-model.ts`, `workflow-events-tools.ts` | Ticket-scoped Debug events for model attempts, tools, jobs and worker lifecycles |
-| `src/app/workflow-finalization.ts` | Finalizes authorized Ticket Debug records after a committed worker report |
+| `src/app/workflow-finalization.ts` | Checks workspace registration and Debug authorization, and finalizes observation segments on committed reports or Ticket outcomes |
+| `src/app/views/retrospective.ts` | `GET retrospective`: reads authorized summaries of completed or merged Tickets and returns only counts and delivery percentiles |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
@@ -423,7 +426,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
 | `src/client/overview.tsx` | The overview |
 | `src/client/feedback-actions.tsx`, `feedback-review.tsx` | Case identity, explicit decisions, manual merge receipts and comparison of follow-up reports against the expected workflow. |
-| `src/client/feedback.tsx`, `feedback-report.ts`, `feedback-demo.ts` | Engineering review on the overview. Open one authorized, de-identified `pilot.py` JSON report and optionally matching `aggregate.py` replay files together (up to 101 files, 8 MiB total). The panel reads them in memory, shows the report's decision and separate candidate signals, and discards the selection on close or navigation. Replay examples replace the selection with synthetic data. |
+| `src/client/feedback.tsx`, `feedback-report.ts`, `feedback-demo.ts` | Engineering review on the overview automatically displays local Ticket metrics. For a separate trial, open one authorized, de-identified `pilot.py` JSON report and optionally matching `aggregate.py` replay files together (up to 101 files, 8 MiB total). The panel reads them in memory, shows the report's decision and separate candidate signals, and discards the selection on close or navigation. Replay examples replace the selection with synthetic data. |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
@@ -498,8 +501,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/pr-review.spec.ts` | Manual independent review, consent, pinned squash, PR ownership and terminal delivery to Dispatcher and Feishu |
 | `tests/review-intent.spec.ts`, `release-flow.spec.ts`, `release-ledger.spec.ts` | Independent grants, revocation, merge timing, launch handshake and restart recovery |
+| `tests/workflow-finalization.spec.ts` | Report tails, revocation and workspace ownership checks at finalization |
 | `tests/workflow-events.spec.ts`, `workflow-lifecycle.spec.ts` | Debug consent, dispatch and settlement, retry timing, subagents and committed reports |
-| `tests/workflow-finalization.spec.ts` | Report-tail collection, recovery and workspace ownership at Debug finalization |
+| `tests/workflow-finalization.spec.ts`, `retrospective.spec.ts` | Segment closure, recovery and authorized Ticket summaries. Set `WORKFLOW_HOME_FIXTURE` to a trusted Home Repo checkout to include the collector integration tests. |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |

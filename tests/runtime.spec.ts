@@ -1370,7 +1370,7 @@ it('keeps a queued ticket\'s recorded execution root when settings change, and f
   const runs = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> }).filter(spec => spec.argv[0] === 'sh')
   const firstRoot = join(directory, 'work-a')
   const secondRoot = join(directory, 'work-b')
-  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: firstRoot, prepare: 'echo ok' } })
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: firstRoot, workflowDebug: true, prepare: 'echo ok' } })
   const trigger = feishu('11', '@bot 排队测试')
   await receive(trigger)
   await runtime.settings.pause(true, 'panel')
@@ -1381,11 +1381,11 @@ it('keeps a queued ticket\'s recorded execution root when settings change, and f
   expect(queued.execution!.directory).toBe(join(firstRoot, ticketDateSegment(queued.createdAt), queued.execution!.name))
   expect(runs()).toHaveLength(0)
   // Changing executor.directory while the ticket is queued does not move its prepare cwd or workspace directory.
-  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: secondRoot, prepare: 'echo ok' } })
+  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, directory: secondRoot, workflowDebug: false, prepare: 'echo ok' } })
   await runtime.settings.pause(false, 'panel')
   await runtime.idle()
   expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'echo ok'], cwd: firstRoot,
-    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: queued.execution!.directory }) })])
+    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: queued.execution!.directory, DSH_WORKFLOW_DEBUG: '1' }) })])
   expect(existsSync(dirname(queued.execution!.directory))).toBe(true)
   // A legacy flat ticket without execution.root runs prepare in dirname(directory) without rewriting its path.
   const legacyDir = join(directory, 'legacy-root', 'old-ticket-1234567890ab')
