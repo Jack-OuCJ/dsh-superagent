@@ -1,0 +1,448 @@
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import { feishu, startRuntime } from './fixtures/host.ts'
+
+// The companion collector is not a package dependency. Opt into the cross-repo suite
+// with an explicit trusted checkout, never a helper found in the accepted Workspace.
+const source = process.env.WORKFLOW_HOME_FIXTURE
+const integration = it.runIf(source)
+
+async function fixture() {
+  const h = await startRuntime()
+  onTestFinished(async () => { vi.unstubAllEnvs(); await h.stop() })
+  const base = realpathSync(h.directory)
+  vi.stubEnv('HOME', base)
+  const home = join(base, 'Projects/home-repo')
+  const settings = h.runtime.store.settings()
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, directory: join(home, 'work') } })
+  await h.restart()
+  const skill = '.agents/skills/engineering-observability/scripts'
+  const scripts = join(home, skill)
+  if (source) {
+    cpSync(join(source, skill), scripts, { recursive: true })
+    const workflow = '.agents/skills/engineering-workflow/SKILL.md'
+    cpSync(join(source, workflow), join(home, workflow))
+  }
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', 'private request'))
+  const cwd = ticket.execution!.directory, dir = join(cwd, 'observability')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(cwd, 'TICKET.md'), `Ticket \`${ticket.id}\`，分支 \`fix/test\`\n`)
+  writeFileSync(join(cwd, '.repos.tsv'), '')
+  const gate = join(dir, 'active-v2.json')
+  writeFileSync(gate, JSON.stringify({ ticket: ticket.id }))
+  const agent = { id: sessionId }
+  let seq = 0
+  function emit(type: string, data: object) {
+    h.ctx.emit('session/event', agent as never, { type, time: Date.now(), seq: ++seq, data } as never)
+  }
+  async function report(state: string, tail = true) {
+    const call = { turn: 1, step: seq + 1, name: 'orchestrator_report', callId: `call-${seq}` }
+    emit('tool/call', call)
+    await h.ctx.waterfall('tools/execute', { agent, ...call, arguments: {} } as never,
+      (() => h.runTool(sessionId, call.name, { state, summary: 'private summary' })) as never)
+    if (tail) emit('tool/result', { ...call, message: { toolCallId: call.callId } })
+  }
+  const read = (file: string) => readFileSync(join(dir, file), 'utf8')
+  const current = () => h.runtime.store.tickets.get(ticket.id)!
+  const replay = () => JSON.parse(execFileSync('python3', ['-EBs', join(scripts, 'aggregate.py')], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH } }))
+  const metrics = async (segment = ticket.assignments[0]!.id) => {
+    await vi.waitFor(() => {
+      expect(existsSync(join(dir, 'retrospective.md'))).toBe(true)
+      expect(JSON.parse(read('metrics.json')).segment).toBe(segment)
+    }, { timeout: 3500 })
+    return JSON.parse(read('metrics.json'))
+  }
+  const obs = (...args: string[]) => execFileSync('python3', ['-EBs', join(scripts, 'observe.py'), ...args],
+    { cwd, encoding: 'utf8', env: { PATH: process.env.PATH } })
+  return { h, ticket, current, sessionId, emit, report, cwd, dir, gate, read, replay, metrics, obs }
+}
+
+it('stops collection after the committed report tail, not after a further worker step', async () => {
+  const { report, emit, read } = await fixture()
+  await report('ready')
+  const log = read('runtime.jsonl')
+  expect(log).not.toContain('private')
+  expect(log).toContain('tool.result')
+  emit('tool/call', { name: 'read', step: 2, turn: 1, callId: 'after' })
+  expect(read('runtime.jsonl') === log).toBe(true)
+})
+
+const pull = { source: 'github', id: '7' }
+
+integration('B01/B06: pre-enabled, no notes: ready is enough even with the PR open', async () => {
+  const { h, ticket, current, read, report, replay, metrics } = await fixture()
+  h.runtime.engine.bindThread(ticket.id, pull, true)
+  await report('ready')
+  expect(current().ended).toBeUndefined()
+  const readyAt = current().assignments[0]!.report!.at
+  const result = await metrics()
+  expect(result).toMatchObject({ status: 'completed', readyAt, partial: true, issues: expect.arrayContaining(['missing_manual']),
+    stage_seconds: null, checks: null, workflow: null })
+  expect(read('retrospective.md')).toContain(readyAt)
+  expect(read('retrospective.md')).not.toContain('private')
+  const first = replay().segments[0]
+  expect(first).toMatchObject({ readyAt, tools: [{ status: 'success', committedMs: expect.any(Number) }] })
+  expect(first.issues).not.toContain('tool_pair')
+  expect(first.issues).not.toContain('missing_tail')
+  await report('ready')
+  h.runtime.engine.threadClosed(pull, 'merged', new Date().toISOString())
+  expect(current().ended?.outcome).toBe('merged')
+  expect(replay().segments).toEqual([first])
+})
+
+it('B02: rejected, rolled back and resumable reports keep collecting', async () => {
+  const { h, ticket, sessionId, current, report, read, dir } = await fixture()
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'no', human_action: 'no' })).rejects.toThrow()
+  expect(() => h.runtime.store.atomic(() => {
+    h.runtime.engine.report(ticket.id, { state: 'ready', summary: 'rolled back' })
+    throw new Error('rollback')
+  })).toThrow('rollback')
+  for (const state of ['waiting', 'handoff'] as const) h.runtime.engine.report(ticket.id, { state, summary: 'wait' })
+  for (const state of ['blocked', 'failed', 'progress']) await report(state)
+  expect(current().ended).toBeUndefined()
+  expect(read('runtime.jsonl')).not.toMatch(/ticket\.(ready|ended)/)
+  expect(read('runtime.jsonl')).toContain('call-4')
+  expect(existsSync(join(dir, 'metrics.json'))).toBe(false)
+})
+
+integration.each(['stopped', 'dropped', 'merged', 'closed', 'completed'] as const)('B03: keeps the actual %s outcome', async outcome => {
+  const { h, ticket, current, report, replay, metrics } = await fixture()
+  if (outcome === 'stopped') h.runtime.engine.stopTicket(ticket.id, 'private reason')
+  else if (outcome === 'closed' || outcome === 'merged') {
+    h.runtime.engine.bindThread(ticket.id, pull, true)
+    h.runtime.engine.threadClosed(pull, outcome, new Date().toISOString())
+  } else await report(outcome === 'completed' ? 'ready' : 'dropped')
+  const ended = current().ended!
+  expect(ended.outcome).toBe(outcome)
+  const result = await metrics()
+  expect(result).toMatchObject({ status: ['completed', 'merged'].includes(outcome) ? 'completed' : 'stopped',
+    readyAt: outcome === 'completed' ? current().assignments[0]!.report!.at : null, endedAt: ended.at, outcome })
+  if (outcome !== 'completed') expect(result.deliveryMs).toBeNull()
+  expect(replay().segments).toHaveLength(1)
+})
+
+integration('B04: manual finish and host race; a real reopen preserves the first review and delivery', async () => {
+  const { h, current, report, obs, metrics, replay, read } = await fixture()
+  obs('start', 'feature', '--partial')
+  obs('check', 'review', 'fail', 'R1')
+  await report('ready')
+  obs('finish', 'completed')
+  const first = await metrics()
+  expect(first).toMatchObject({ status: 'completed', firstReview: 'fail', partial: true })
+  await h.runtime.idle()
+  const message = feishu('2', 'follow-up', { mentions: [], root_id: 'om_1' })
+  h.runtime.receive(message)
+  await h.runtime.idle()
+  expect(current().assignments).toHaveLength(2)
+  h.runtime.receive(message)
+  await report('ready')
+  const next = await metrics(current().assignments[1]!.id)
+  expect(next.readyAt).not.toEqual(first.readyAt)
+  const history = replay()
+  expect(history.sample.readyAt).toBe(first.readyAt)
+  expect(history.segments).toMatchObject([{ readyAt: first.readyAt, firstReview: 'fail' }, { readyAt: next.readyAt }])
+  expect(read('retrospective.md')).toContain(first.readyAt)
+})
+
+integration('B05: a restart during the pending tail recovers only the committed observation', async () => {
+  const { h, current, report, metrics, replay } = await fixture()
+  await report('ready', false)
+  const at = current().assignments[0]!.report!.at
+  await h.restart()
+  expect(await metrics()).toMatchObject({ readyAt: at, issues: expect.arrayContaining(['missing_tail']) })
+  expect(current().assignments).toHaveLength(1)
+  expect(h.relays(h.runtime.masterId)).toEqual([])
+  expect(replay().segments).toHaveLength(1)
+})
+
+integration('B05: failed summary leaves capture off; reload repairs just the projection', async () => {
+  const { h, current, report, dir, metrics, read, emit, replay } = await fixture()
+  const summary = join(dir, 'retrospective.md')
+  mkdirSync(summary)
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  await report('ready')
+  const at = current().assignments[0]!.report!.at
+  await vi.waitFor(() => expect(warning).toHaveBeenCalledWith(expect.stringContaining(current().id)))
+  expect(warning.mock.calls.flat().join()).not.toContain('private')
+  const log = read('runtime.jsonl')
+  emit('tool/call', { name: 'read', step: 2, turn: 1, callId: 'late' })
+  expect(read('runtime.jsonl')).toBe(log)
+  expect(realpathSync(summary)).toBe(join(dir, 'retrospective.md'))
+  rmdirSync(summary)
+  await h.restart()
+  expect(await metrics()).toMatchObject({ readyAt: at, status: 'completed' })
+  expect(read('runtime.jsonl')).toBe(log)
+  expect(replay().segments).toHaveLength(1)
+})
+
+integration('B06/B08: a missing result times out without extending the delivery interval', async () => {
+  const { report, current, metrics, replay } = await fixture()
+  await report('ready', false)
+  const { startedAt, report: accepted } = current().assignments[0]!
+  const elapsed = Date.parse(accepted!.at) - Date.parse(startedAt!)
+  expect(await metrics()).toMatchObject({ deliveryMs: elapsed, issues: expect.arrayContaining(['missing_tail']) })
+  expect(replay().sample.deliveryMs).toBe(elapsed)
+})
+
+it.each(['normal', 'revoked', 'mismatch', 'invalid', 'overlap', 'link'])('B07: rejects %s without writes', async mode => {
+  const { h, cwd, dir, gate, report, current } = await fixture()
+  if (mode === 'normal' || mode === 'revoked' || mode === 'link') {
+    expect(realpathSync(gate)).toBe(join(dir, 'active-v2.json'))
+    unlinkSync(gate)
+    if (mode === 'normal') {
+      expect(realpathSync(dir)).toBe(join(cwd, 'observability'))
+      rmdirSync(dir)
+    } else if (mode === 'link') {
+      const fake = join(cwd, 'grant')
+      writeFileSync(fake, JSON.stringify({ ticket: current().id }))
+      symlinkSync(fake, gate)
+    }
+  } else if (mode === 'mismatch') writeFileSync(gate, JSON.stringify({ ticket: 'wrong' }))
+  else if (mode === 'invalid') writeFileSync(join(cwd, 'TICKET.md'), 'Ticket `other`，分支 test')
+  else writeFileSync(join(cwd, '.repos.tsv'), 'repo\tPR\tobservability\tmain\tbase\n')
+  await report('ready')
+  await h.restart()
+  expect(current().ended?.outcome).toBe('completed')
+  expect(existsSync(join(dir, 'runtime.jsonl'))).toBe(false)
+  expect(existsSync(join(dir, 'metrics.json'))).toBe(false)
+  if (mode === 'normal') expect(existsSync(dir)).toBe(false)
+})
+
+integration('B04: delivery of new work on an open PR splits the live assignment only once', async () => {
+  const { h, current, sessionId, report, replay, metrics, read } = await fixture()
+  h.runtime.engine.bindThread(current().id, pull, true)
+  await report('ready')
+  const first = await metrics()
+  const more = feishu('2', 'follow-up', { mentions: [], root_id: 'om_1' })
+  h.runtime.receive(more)
+  await h.runtime.idle()
+  h.step(sessionId)
+  await report('ready')
+  const readyAt = current().assignments[0]!.report!.at
+  await vi.waitFor(() => expect(JSON.parse(read('metrics.json')).readyAt).toBe(readyAt))
+  expect(replay().segments).toMatchObject([{ readyAt: first.readyAt }, { readyAt }])
+})
+
+integration('B07: revocation during the bounded wait survives restart and reopening', async () => {
+  const { h, current, report, dir, obs, read } = await fixture()
+  await report('ready', false)
+  obs('normal')
+  const log = read('runtime.jsonl')
+  await h.restart()
+  h.runtime.receive(feishu('2', 'more', { mentions: [], root_id: 'om_1' }))
+  await h.runtime.idle()
+  expect(current().assignments).toHaveLength(2)
+  await report('ready')
+  expect(read('runtime.jsonl')).toBe(log)
+  expect(existsSync(join(dir, 'metrics.json'))).toBe(false)
+})
+
+integration('B08: long silence remains in delivery; only explicit pauses count as waiting', async () => {
+  const { h, ticket, sessionId, report, metrics, replay } = await fixture()
+  const start = Date.parse(ticket.assignments[0]!.startedAt!)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(start + 3_600_000)
+    await report('blocked')
+    vi.setSystemTime(start + 3_660_000)
+    h.ctx.emit('agent/status', { agent: h.agents.get(sessionId), status: 'running' } as never)
+    vi.setSystemTime(start + 7_200_000)
+    await report('ready', false)
+    vi.setSystemTime(start + 8_000_000)
+  } finally { vi.useRealTimers() }
+  expect(await metrics()).toMatchObject({ deliveryMs: 7_200_000 })
+  expect(replay().sample).toMatchObject({ deliveryMs: 7_200_000, pauseMs: 60_000 })
+})
+
+integration('B04: a queued input read after delivery starts work, a late old result cannot close it', async () => {
+  const { h, ticket, sessionId, report, emit, replay, read, current } = await fixture()
+  h.runtime.engine.bindThread(ticket.id, pull, true)
+  h.runtime.receive(feishu('2', 'new task', { root_id: 'om_1', mentions: [] }))
+  await h.runtime.idle()
+  await report('ready', false)
+  const first = current().assignments[0]!.report!.at
+  h.step(sessionId)
+  await report('progress')
+  emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'call-0' } })
+  await report('ready')
+  const second = current().assignments[0]!.report!.at
+  await vi.waitFor(() => expect(read('retrospective.md')).toContain(second))
+  expect(replay().segments).toMatchObject([{ readyAt: first }, { readyAt: second }])
+})
+
+integration('B07: never execute a workspace interpreter via a PATH alias or visit another workspace', async () => {
+  const { h, cwd, report, metrics } = await fixture()
+  const alias = join(h.directory, 'bin')
+  symlinkSync(cwd, alias, 'dir')
+  writeFileSync(join(cwd, 'python3'), '#!/bin/sh\ntouch executed\n', { mode: 0o755 })
+  vi.stubEnv('PATH', `${alias}:${process.env.PATH}`)
+  const historical = join(cwd, '../historical/observability')
+  mkdirSync(historical, { recursive: true })
+  writeFileSync(join(historical, 'active-v2.json'), JSON.stringify({ ticket: 'historical' }))
+  writeFileSync(join(historical, 'runtime.jsonl'), 'historical')
+  await report('ready')
+  expect(await metrics()).toMatchObject({ status: 'completed' })
+  await h.restart()
+  expect(existsSync(join(cwd, 'executed'))).toBe(false)
+  expect(existsSync(join(historical, 'metrics.json'))).toBe(false)
+  expect(readFileSync(join(historical, 'runtime.jsonl'), 'utf8')).toBe('historical')
+})
+
+it('B07: recheck workspace ownership before writing a pending result', async () => {
+  const { report, emit, read, cwd } = await fixture()
+  await report('ready', false)
+  const log = read('runtime.jsonl')
+  writeFileSync(join(cwd, '.repos.tsv'), 'repo\tPR\tobservability\tmain\tbase\n')
+  emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'call-0' } })
+  expect(read('runtime.jsonl') === log).toBe(true)
+})
+
+integration('B04: a new grant on the same assignment cannot overwrite its earlier result', async () => {
+  const { h, ticket, report, obs, metrics, replay, current, read, gate, sessionId } = await fixture()
+  h.runtime.engine.bindThread(ticket.id, pull, true)
+  await report('ready')
+  const first = await metrics()
+  obs('normal')
+  writeFileSync(gate, JSON.stringify({ ticket: ticket.id }))
+  await report('ready') // A second notification alone is not new work.
+  expect(replay().segments).toHaveLength(1)
+  h.runtime.receive(feishu('2', 'new work', { root_id: 'om_1', mentions: [] }))
+  await h.runtime.idle()
+  h.step(sessionId)
+  await report('ready')
+  const second = current().assignments[0]!.report!.at
+  await vi.waitFor(() => expect(read('retrospective.md')).toContain(second))
+  expect(replay().segments).toMatchObject([{ readyAt: first.readyAt }, { readyAt: second }])
+})
+
+integration('B01: retains both halves when the report result arrives before dispatch unwinds', async () => {
+  const { h, sessionId, emit, metrics, replay } = await fixture()
+  const call = { name: 'orchestrator_report', turn: 1, step: 1, callId: 'early' }
+  emit('tool/call', call)
+  await h.ctx.waterfall('tools/execute', { agent: { id: sessionId }, ...call } as never, (async () => {
+    const result = await h.runTool(sessionId, call.name, { state: 'ready', summary: 'ready' })
+    emit('tool/result', { ...call, message: { toolCallId: call.callId } })
+    return result
+  }) as never)
+  await metrics()
+  expect(replay().timeline.map((row: { kind: string }) => row.kind)).toEqual(expect.arrayContaining(['tool.end', 'tool.result']))
+})
+
+integration('B03: an already satisfied plan completes on thread closure without a ready report', async () => {
+  const { h, ticket, current, metrics, replay } = await fixture()
+  const sha = 'a'.repeat(40)
+  h.runtime.engine.bindThread(ticket.id, pull, true)
+  h.runtime.engine.recordAcceptance(ticket.id, { revision: 1, status: 'met', partial: false, sealed: true,
+    changes: [], integrationRequired: false, items: [{ id: 'one', criterion: 'reviewable', repository: 'acme/widgets',
+      endpoint: 'reviewable', revision: 1, status: 'met', pull: { repository: 'acme/widgets', number: 7, sha,
+        draft: false, state: 'open', thread: 'github:7' },
+      evidence: [{ kind: 'verification', receipt: 'checked', version: sha, id: 'one', revision: 1 }] }] })
+  h.runtime.engine.threadClosed(pull, 'merged', new Date().toISOString())
+  expect(current().ended?.outcome).toBe('completed')
+  expect(await metrics()).toMatchObject({ outcome: 'completed', status: 'completed', readyAt: null, deliveryMs: null })
+  expect(replay().sample.readyAt).toBeNull()
+})
+
+integration('B04/B08: permission renewal after two deliveries retains the new input clock', async () => {
+  const { h, ticket, current, sessionId, gate, obs, report, metrics, read, replay } = await fixture()
+  h.runtime.engine.bindThread(ticket.id, pull, true)
+  await report('ready')
+  const first = await metrics()
+  for (const id of ['2', '3']) {
+    if (id === '3') {
+      obs('normal')
+      writeFileSync(gate, JSON.stringify({ ticket: ticket.id }))
+    }
+    h.runtime.receive(feishu(id, 'new work', { root_id: 'om_1', mentions: [] }))
+    await h.runtime.idle()
+    h.step(sessionId)
+    await vi.waitFor(() => expect(current().inputs.at(-1)).toMatchObject({ kind: 'trigger', readAt: expect.any(String) }))
+    const input = current().inputs.at(-1)!
+    await report('ready')
+    const readyAt = current().assignments[0]!.report!.at
+    await vi.waitFor(() => expect(read('retrospective.md')).toContain(readyAt))
+    expect(JSON.parse(read('metrics.json'))).toMatchObject({ readyAt, startedAt: input.kind === 'trigger' && input.readAt })
+  }
+  expect(replay().sample.readyAt).toBe(first.readyAt)
+})
+
+integration('B04: an expired report result must not enter a later observation', async () => {
+  const { h, ticket, sessionId, report, metrics, emit, read } = await fixture()
+  h.runtime.engine.bindThread(ticket.id, pull, true)
+  await report('ready', false)
+  expect((await metrics()).issues).toContain('missing_tail')
+  h.runtime.receive(feishu('2', 'new work', { root_id: 'om_1', mentions: [] }))
+  await h.runtime.idle()
+  h.step(sessionId)
+  await report('progress')
+  const before = read('runtime.jsonl')
+  emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'call-0' } })
+  expect(read('runtime.jsonl') === before).toBe(true)
+})
+
+it.runIf(source && process.getuid?.() !== 0)('B05: a temporarily unreadable grant does not discard recovery', async () => {
+  const { h, report, dir, metrics, current } = await fixture()
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  await report('ready', false)
+  chmodSync(dir, 0)
+  try {
+    await vi.waitFor(() => expect(warning).toHaveBeenCalledWith(expect.stringContaining(current().id)), { timeout: 2000 })
+  } finally { chmodSync(dir, 0o700) }
+  await h.restart()
+  expect(await metrics()).toMatchObject({ readyAt: current().assignments[0]!.report!.at })
+})
+
+integration('B07: a delivery in Normal cannot supply the next authorized start time', async () => {
+  const { h, ticket, sessionId, obs, report, gate, metrics, current, read, replay } = await fixture()
+  h.runtime.engine.bindThread(ticket.id, pull, true)
+  await report('ready')
+  const first = await metrics()
+  obs('normal')
+  for (const id of ['2', '3']) {
+    if (id === '3') writeFileSync(gate, JSON.stringify({ ticket: ticket.id }))
+    h.runtime.receive(feishu(id, 'new work', { root_id: 'om_1', mentions: [] }))
+    await h.runtime.idle()
+    h.step(sessionId)
+    await vi.waitFor(() => expect(current().inputs.at(-1)).toMatchObject({ readAt: expect.any(String) }))
+    await report('ready')
+  }
+  const input = current().inputs.at(-1)!
+  const readyAt = current().assignments[0]!.report!.at
+  await vi.waitFor(() => expect(read('retrospective.md')).toContain(readyAt))
+  expect(replay().segments).toMatchObject([{ readyAt: first.readyAt }, { readyAt, startedAt: input.kind === 'trigger' && input.readAt }])
+})
+
+it.runIf(source && process.getuid?.() !== 0)('B05: Python failing to open the entry point is not a rejected request', async () => {
+  const { h, report, metrics, current } = await fixture()
+  const file = join(realpathSync(h.directory), 'Projects/home-repo/.agents/skills/engineering-observability/scripts/finalize.py')
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  chmodSync(file, 0)
+  try {
+    await report('ready')
+    await vi.waitFor(() => expect(warning).toHaveBeenCalledWith(expect.stringContaining(current().id)))
+  } finally { chmodSync(file, 0o600) }
+  await h.restart()
+  expect(await metrics()).toMatchObject({ readyAt: current().assignments[0]!.report!.at })
+})
+
+integration('B07: a new input can itself authorize Debug for ongoing work', async () => {
+  const { h, ticket, sessionId, obs, report, metrics, current, read, replay } = await fixture()
+  h.runtime.engine.bindThread(ticket.id, pull, true)
+  await report('ready')
+  const first = await metrics()
+  obs('normal')
+  h.runtime.receive(feishu('2', 'work with permission', { root_id: 'om_1', mentions: [] }))
+  await h.runtime.idle()
+  h.step(sessionId)
+  await vi.waitFor(() => expect(current().inputs.at(-1)).toMatchObject({ readAt: expect.any(String) }))
+  const input = current().inputs.at(-1)!
+  obs('resume', '--gap')
+  await report('progress')
+  await report('ready')
+  const readyAt = current().assignments[0]!.report!.at
+  await vi.waitFor(() => expect(read('retrospective.md')).toContain(readyAt))
+  expect(replay().segments).toMatchObject([{ readyAt: first.readyAt },
+    { readyAt, startedAt: input.kind === 'trigger' && input.readAt, partial: true }])
+})

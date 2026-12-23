@@ -27,6 +27,7 @@ type Emit = (kind: string, facts: object) => void
 
 /** Session events are commits; the execution waterfall wraps only the admitted dispatch. */
 export class WorkflowTools {
+  constructor(private readonly afterClosure = false) {}
   private readonly calls = new Map<string, Call>()
   private readonly dispatched = new Set<string>()
 
@@ -63,6 +64,9 @@ export class WorkflowTools {
       const { turn, step, message, error } = event.data
       const { toolCallId: callId, isError } = message
       const call = this.calls.get(callId)
+      // Session ids survive reopening. A result with no call in this capture can
+      // belong to an expired report from an earlier segment or grant.
+      if (!call && this.afterClosure) return
       const rejected = error?.code === 'ABORTED_BEFORE_DISPATCH' || (call && isError && !this.dispatched.has(callId))
       const failed = isError || call?.exitCode || call?.termination
       emit('tool.result', { ...call, callId, turn, step, rejected, status: failed ? 'failed' : 'success' })

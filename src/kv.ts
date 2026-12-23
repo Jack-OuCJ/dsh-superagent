@@ -32,6 +32,9 @@ function githubKeys(repository?: string) {
 }
 
 export const KV = {
+  /** Only registered, unfinished observations participate in recovery. */
+  workflow: { pending: family<import('./app/workflow-finalization.ts').Finalization>('workflow:pending:'),
+    closed: family<{ assignment: string; inputs: number }>('workflow:closed:') },
   watchdog: family<import('./watchdog/recovery.ts').RecoveryState>('watchdog:'),
   /** Prevent a launch after a worktree removal starts, including across a crash. */
   cleanup: { removed: family<string>('cleanup:removed:'), trees: family<string[], [string, string]>('cleanup:trees:'),
