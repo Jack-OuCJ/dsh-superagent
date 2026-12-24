@@ -23,7 +23,7 @@ export function workerPermissions(agent: Agent, live: () => boolean, local: read
     // CUA's local program entry dispatches its private capability under the same guard.
     || name === 'cua' && selected.has('cua_run_code')
   const unguard = tools.guard(execution => {
-    if (!live()) return 'Ticket ended; new work needs a new authorized ticket'
+    if (!live()) return 'Ticket ended. Stop this turn without further tool calls or retries. New work needs a new authorized ticket.'
     if (execution && !permits(execution.name)) return 'Tool not allowed for this Worker'
     return undefined
   })
