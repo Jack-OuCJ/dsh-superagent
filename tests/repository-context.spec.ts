@@ -84,6 +84,22 @@ it('refuses a registered worktree with its own credential helper before delegati
   await expect(delegatedRepository(ctx, execution(), project, signal, environment)).rejects.toThrow('sets credential.helper')
 })
 
+it('rejects unknown or missing repository names with only current ticket choices, never paths', async () => {
+  let invoke!: (args: { repository?: string; skill?: string }) => Promise<unknown>
+  registerRepositoryContext(ctx, (_name, _description, schema, execute) => {
+    invoke = args => execute(schema.parse(args), signal)
+  }, {} as Agent, execution, environment)
+  await writeFile(registry, row + localRow())
+  await expect(invoke({ repository: local })).rejects.toThrow(/^Choose a registered repository by exact name for this ticket: \["one","two"\]$/)
+  await writeFile(registry, row)
+  await expect(invoke({ skill: 'lint' })).rejects.toThrow(/^Choose a registered repository by exact name for this ticket: \["one"\]$/)
+  await writeFile(registry, localRow().replace(/^two/, 'x'.repeat(513)))
+  await expect(invoke({ repository: 'one' })).rejects.toThrow(/^Call repository_context with \{\} to list registered names for this ticket\.$/)
+  await writeFile(registry, '')
+  await expect(invoke({ repository: 'one' })).rejects.toThrow(/^No repositories registered for this ticket\. Confirm an authorized attachment before retrying\.$/)
+  expect(await invoke({})).toEqual({ repositories: [] })
+})
+
 it('reports existing instruction names and rejects rules pointing outside the project', async () => {
   const path = join(project, 'AGENTS.md')
   await writeFile(path, 'one')

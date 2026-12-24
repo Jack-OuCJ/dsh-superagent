@@ -41,7 +41,12 @@ export function registerRepositoryContext(ctx: Context, register: RegisterTool, 
       const attached = await repositories(ctx, execution(), signal, environment)
       if (!args.repository && !args.skill) return { repositories: attached }
       const repo = attached.find(item => item.name === args.repository)
-      if (!repo) throw new Error('Choose a registered repository by name from repository_context')
+      if (!repo) {
+        if (!attached.length) throw new Error('No repositories registered for this ticket. Confirm an authorized attachment before retrying.')
+        const names = JSON.stringify(attached.map(item => item.name))
+        if (names.length > 512) throw new Error('Call repository_context with {} to list registered names for this ticket.')
+        throw new Error(`Choose a registered repository by exact name for this ticket: ${names}`)
+      }
       const lookup = { scope: agent, cwd: repo.cwd, signal }
       const catalog = await ctx.skills.snapshot(lookup)
       if (!catalog.complete) throw new Error(`Incomplete skill catalog for ${repo.name}; check skill root access and retry`)
