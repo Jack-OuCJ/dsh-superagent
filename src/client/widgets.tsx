@@ -42,7 +42,7 @@ export function KeyValues({ rows }: { rows: [string, ReactNode][] }) {
     style={{ display: 'contents' }}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
 }
 
-function Inlines({ parts }: { parts: Inline[] }) {
+export function Inlines({ parts }: { parts: Inline[] }) {
   return <>{parts.map((part, index) => part.kind === 'bold' ? <strong key={index}>{part.text}</strong>
     : part.kind === 'code' ? <code key={index} className="dt-code">{part.text}</code>
     : part.kind === 'link' ? <a key={index} className="dt-inline-link" href={part.url} title={part.url} {...external}>{part.text}</a>

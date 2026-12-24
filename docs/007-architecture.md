@@ -419,7 +419,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/delegation-panel.tsx` | Connects the native Worker Session panel to the delegation catalog and keeps direct child history |
 | `src/client/dispatcher-panel.tsx`, `dispatcher-panel.css` | Dispatcher header control, polling, floating and pinned layouts, and Worker navigation |
-| `src/client/dispatcher-rows.tsx`, `dispatcher-rows.css` | Ticket groups, action reasons, outcomes and expandable Worker steps |
+| `src/client/dispatcher-rows.tsx`, `dispatcher-rows.css`, `dispatcher-reason.tsx`, `dispatcher-icons.tsx` | Ticket groups, independently expandable Markdown reasons and Worker steps, and on-demand history |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
@@ -460,7 +460,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/local-rate-limit.spec.ts` | Local dispatch and Worker reports during GitHub rate limits at startup and while polling, with account and repository checks enforced |
 | `tests/local.spec.ts` | The local Source in a running Runtime: dispatches through the management API, their admission, the saved default Policy part, the refused ignore, and messages into the main Session once |
 | `tests/dispatcher.spec.ts` | Super Agent Dispatcher Sessions in a running Runtime: a dispatch's question, answer and result in its own Session, two Dispatchers kept apart, replies located by thread or ticket and never guessed, the reply address across a restart and once a Session is gone, and the unchanged dispatch endpoint |
-| `tests/dispatcher-progress.spec.ts`, `dispatcher-rows.spec.tsx` | Read-only Dispatcher history and access, cold and live Worker progress, and grouped checklist interactions |
+| `tests/dispatcher-progress.spec.ts`, `dispatcher-rows.spec.tsx`, `dispatcher-reason.spec.tsx` | Read-only Dispatcher history and access, cold and live Worker progress, safe reason previews and grouped checklist interactions |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/github-multi-runtime.spec.ts`, `tests/github-multi-routing.spec.ts`, `tests/github-multi-pull.spec.ts`, `tests/github-watch-repos.spec.ts` | Isolated GitHub repositories: polling, admission, Worker environment, repository context, replies, PR ownership and CI |

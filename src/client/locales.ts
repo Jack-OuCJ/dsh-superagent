@@ -555,6 +555,7 @@ const TEXT = {
   'dispatchTodo.completed': ['已完成', 'Completed'],
   dispatchBlocked: ['阻塞', 'Blocked'],
   dispatchFailure: ['失败', 'Failed'],
+  dispatchSteps: ['已完成 {done}/{total} 步', '{done}/{total} steps completed'],
   dispatchPrevious: ['上轮进度', 'Previous turn'],
   dispatchUnavailable: ['进度暂不可用', 'Progress temporarily unavailable'],
   dispatchEmpty: ['本会话暂无工单', 'No tickets in this session yet'],

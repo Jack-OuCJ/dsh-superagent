@@ -5,6 +5,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { Context } from '@deepseek-ai/cordis'
 import { openKnownSession } from '../navigation.ts'
 import { ApiError, caller, usePoll } from './api.ts'
+import { Icon } from './controls.tsx'
+import { PinIcon } from './dispatcher-icons.tsx'
 import { DispatcherRows, useDispatcherExpansion } from './dispatcher-rows.tsx'
 import { messages } from './provider.tsx'
 import type { T } from './text.ts'
@@ -39,20 +41,23 @@ function Tickets({ sessionId, t, ctx, useSessions }: Props) {
   const workspaces = ctx.get('workspaces').list
   const subscribe = useCallback((notify: () => void) => workspaces.subscribe(notify), [workspaces])
   const archived = useSyncExternalStore(subscribe, () => open ? workspaces.getSnapshot().archivedSessionIds : undefined)
-  const call = caller(() => messages(t))
-  const { data, error } = usePoll(async () => {
+  const detail = !open ? '0' : expansion.history ? '1' : 'open'
+  const { data, error } = usePoll(async signal => {
+    const call = caller(() => messages(t), signal)
     try {
-      return await call('GET dispatchers/:id/progress', { id: sessionId, query: { detail: open ? '1' : '0' } })
+      return await call('GET dispatchers/:id/progress', { id: sessionId, query: { detail } })
     } catch (failure) {
       // Adoption preserves the preset. Retain that identity across outages until a successful read.
       if (failure instanceof ApiError && failure.status === 410) return null
       throw failure
     }
-  }, [sessionId, open])
+  }, [sessionId, detail])
   const adopted = data === null
   useLayoutEffect(() => {
     if (adopted) { setHost(undefined); setPinned(false) }
-  }, [adopted])
+    // A reopened last ticket removes the disclosure; don't keep polling invisible history.
+    if (adopted || data && data.total === data.open) expansion.setHistory(false)
+  }, [adopted, data, expansion.setHistory])
   if (adopted) return null
   const openSession = (id: string) => {
     pending.current?.abort()
@@ -64,6 +69,7 @@ function Tickets({ sessionId, t, ctx, useSessions }: Props) {
     }, request.signal)
       .catch(() => { if (!request.signal.aborted) setFailed(true) })
   }
+  const pinLabel = t(pinned ? 'dispatchUnpin' : 'dispatchPin')
   const close = () => { setHost(undefined); setPinned(false); setFailed(false) }
   const toggle = (button: HTMLElement) => {
     if (open) return close()
@@ -82,13 +88,21 @@ function Tickets({ sessionId, t, ctx, useSessions }: Props) {
     {host && createPortal(<aside className="dt-dispatch-panel" data-pinned={pinned} aria-label={t('dispatchProgress')}>
       <div className="dt-dispatch-toolbar">
         <strong>{t('dispatchProgress')}</strong>
-        <button type="button" onClick={() => setPinned(!pinned)}>{t(pinned ? 'dispatchUnpin' : 'dispatchPin')}</button>
-        <button type="button" onClick={close}>{t('dispatchClose')}</button>
+        <button type="button" aria-label={pinLabel} title={pinLabel} aria-pressed={pinned} onClick={() => setPinned(!pinned)}>
+          <PinIcon pinned={pinned} />
+        </button>
+        <button type="button" aria-label={t('dispatchClose')} title={t('dispatchClose')} onClick={close}>
+          <Icon name="close" size={19} />
+        </button>
       </div>
       <div className="dt-dispatch-body">
         {failed && <p role="alert">{t('dispatchOpenFailed')}</p>}
-        {error || !data?.tickets ? <p role="status">{t(error ? 'dispatchFailed' : 'dispatchLoading')}</p>
-          : <DispatcherRows {...expansion} tickets={data.tickets} t={t} openSession={openSession}
+        {error || !data?.tickets ? <p role="status">{t(error ? 'dispatchFailed' : 'dispatchLoading')}
+          {error && expansion.history && <button type="button" onClick={() => expansion.setHistory(false)}>
+            {t('collapse')} {t('ticketFilter.ended')}
+          </button>}
+        </p>
+          : <DispatcherRows {...expansion} tickets={data.tickets} endedCount={data.total - data.open} t={t} openSession={openSession}
               canOpen={id => !!listed?.[id as SessionId] && !archived?.includes(id as SessionId)} />}
       </div>
     </aside>, host)}

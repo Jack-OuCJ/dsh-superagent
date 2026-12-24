@@ -1,14 +1,14 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
-import { ticketStage, type Ticket, type TicketStage } from '../../core/index.ts'
+import { latestReport, ticketStage, type Ticket, type TicketStage } from '../../core/index.ts'
 import { DISPATCHER_PRESET } from '../../dispatcher.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { dispatcherOf, LOCAL, ownThreads } from '../../sources/local.ts'
 import type { Store } from '../store.ts'
-import type { ApiResponse, DispatcherTicket } from '../api.ts'
+import type { ApiResponse, DispatcherDetail, DispatcherTicket } from '../api.ts'
 import { WORKER_PRESET } from '../sessions.ts'
-import { ticketNote, ticketSessionId } from './records.ts'
+import { ticketSessionId } from './records.ts'
 
 /** DSH 0.3 prefers the live Session, or leases a replay-validated read-only snapshot without resuming an Agent. */
 interface Observation extends Disposable {
@@ -32,9 +32,10 @@ function matches(session: Observation, id: string, preset: string) {
 
 const Write = z.object({ todos: z.array(z.object({ content: z.string(), status: z.enum(['pending', 'in_progress', 'completed']) })) })
 /** Stop at the latest whole-list write, even an explicit clear. Only later turn starts make that list previous. */
-async function progress(worker: Observation): Promise<DispatcherTicket['progress']> {
+async function progress(worker: Observation, signal: AbortSignal): Promise<DispatcherTicket['progress']> {
   let previous = false
   for (let end = worker.cursor + 1; end > worker.inheritedEventCount;) {
+    signal.throwIfAborted()
     const from = Math.max(end - 128, worker.inheritedEventCount)
     const events = await worker.data.readEvents(from, end)
     for (let i = events.length - 1; i >= 0; i--) {
@@ -64,7 +65,7 @@ export class DispatcherProgress {
   private readonly cold = new Map<string, ColdProgress>()
   constructor(private readonly host: ProgressHost) {}
 
-  async read(source: Pick<SourceContext, 'state' | 'triggers' | 'threads'>, id: string, detail: boolean,
+  async read(source: Pick<SourceContext, 'state' | 'triggers' | 'threads'>, id: string, detail: DispatcherDetail,
     signal: AbortSignal): Promise<ApiResponse<'GET dispatchers/:id/progress'> | undefined> {
     const sessions = this.host.query()
     try {
@@ -73,14 +74,19 @@ export class DispatcherProgress {
     } catch { return }
     // Subscriptions route replies; removing one must not erase the dispatch's history.
     const owned = new Set(ownThreads(source, id).map(thread => `${LOCAL}:${thread}`))
-    const records = this.host.originatingTickets([...owned]).flatMap(ticket => {
-      const origin = source.triggers.get(ticket.origin.triggerId), thread = origin?.channel?.thread
-      if (!thread || !owned.has(thread) || dispatcherOf(origin) !== id || source.threads.get(thread)?.context?.includes(ticket.id)) return []
-      return [{ ticket, stage: ticketStage(ticket) }]
-    })
-    const counts = { open: records.filter(r => r.stage.stage !== 'ended').length,
-      person: records.filter(r => r.stage.stage === 'person').length, total: records.length }
-    if (!detail) return counts
+    const counts = { open: 0, person: 0, total: 0 }
+    const records = []
+    for (const { id: ticketId, triggerId, ticket } of this.host.originatingTickets([...owned], detail === '1')) {
+      const origin = source.triggers.get(triggerId), thread = origin?.channel?.thread
+      if (!thread || !owned.has(thread) || dispatcherOf(origin) !== id || source.threads.get(thread)?.context?.includes(ticketId)) continue
+      counts.total++
+      if (!ticket) continue
+      const stage = ticketStage(ticket)
+      if (stage.stage !== 'ended') counts.open++
+      if (stage.stage === 'person') counts.person++
+      records.push({ ticket, stage })
+    }
+    if (detail === '0') return counts
     const tickets = []
     // A prepared observation may pin a large log. Release it before opening the next Worker.
     for (const { ticket, stage } of records) {
@@ -94,7 +100,8 @@ export class DispatcherProgress {
     const { id, title, updatedAt, ended } = ticket
     const sessionId = ticketSessionId(ticket)
     const reason = stage.stage !== 'person' ? undefined : stage.action === 'answer' ? ticket.attention?.question
-      : stage.action === 'delivery' ? ticket.delivery?.error : ticketNote(ticket, stage)?.text
+      : stage.action === 'delivery' ? ticket.delivery?.error
+      : stage.action === 'blocked' || stage.action === 'failed' ? latestReport(ticket)?.summary : undefined
     const result = { id, title, updatedAt, ...stage, ...reason && { reason }, ...ended && { outcome: ended.outcome } }
     if (!sessionId) return result
     try {
@@ -109,7 +116,7 @@ export class DispatcherProgress {
       if (!matches(worker, sessionId, WORKER_PRESET) || worker.header.cwd !== ticket.execution?.directory) {
         return { ...result, progress: 'unavailable' }
       }
-      const list = await progress(worker).catch(() => 'unavailable' as const)
+      const list = await progress(worker, signal).catch(() => 'unavailable' as const)
       // Don't cache a transient read failure or let a single oversized list exhaust the cache budget.
       if (worker.revision !== undefined && list !== 'unavailable' && JSON.stringify(list ?? null).length <= 16_384) {
         this.cold.set(sessionId, { backend: persistence.identity, revision: worker.revision, progress: list })

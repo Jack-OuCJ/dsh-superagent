@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { key, type ReportState, type Ticket } from '../src/core/index.ts'
 import { DISPATCHER_PRESET } from '../src/dispatcher.ts'
-import { apply as installLocal, DISPATCHER_THREADS, LOCAL, LOCAL_KIND, localTrigger, OWNER } from '../src/sources/local.ts'
+import { apply as installLocal, DISPATCHER_THREADS, LOCAL, LOCAL_KIND, localReply, localTrigger, OWNER } from '../src/sources/local.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 const at = '2026-12-21T00:00:00.000Z'
@@ -73,15 +73,68 @@ function panel(onRead?: () => void) {
       return () => {}
     } } }
   registerHttp(ctx as never, h.runtime as unknown as HttpHost)
-  async function get(id: string, detail = '1', kind = 'owner') {
+  async function get(id: string, detail = '1', kind = 'owner', signal = new AbortController().signal) {
     let status = 0, text = ''
     const url = `/orchestrator/api/dispatchers/${encodeURIComponent(id)}/progress?detail=${detail}`
     await handler({ method: 'GET', url, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' } },
-      { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, { principal: { kind }, signal: new AbortController().signal })
+      { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, { principal: { kind }, signal })
     return { status, body: JSON.parse(text) }
   }
   return { get, observeSession, selected, logs, worker, dispose, sessionPersistence, archived: ctx.workspaceRegistry.archivedSessionIds }
 }
+
+it('projects only ownership keys for ended tickets when history is not requested', () => {
+  thread('alpha', 'one', [])
+  ticket('active', 'one')
+  ticket('old', 'one', { ended: { at, by: 'human', outcome: 'stopped' } })
+  const triggerId = key(LOCAL, 'one')
+  expect(h.runtime.store.read.originatingTickets(['local:one'], false)).toEqual(expect.arrayContaining([
+    { id: 'old', triggerId },
+    { id: 'active', triggerId, ticket: expect.objectContaining({ title: 'Fix active' }) },
+  ]))
+})
+
+it('counts 128 ended tickets without touching their Workers until history is requested', async () => {
+  const { get, worker, observeSession, sessionPersistence } = panel()
+  const stat = vi.spyOn(sessionPersistence, 'stat')
+  const ids = Array.from({ length: 128 }, (_, i) => `old-${i}`)
+  thread('alpha', 'one', ['active', ...ids])
+  ticket('active', 'one', { attention: { id: 'q', question: 'Which branch?' } })
+  const todos = [{ content: 'Verify', status: 'in_progress' }]
+  worker('active', [write(todos), start])
+  for (const id of ids) {
+    ticket(id, 'one', { ended: { at, by: 'executor', outcome: 'completed' } })
+    worker(id, [write(todos)], 'prepared')
+  }
+  const counts = { open: 1, person: 1, total: 129 }
+  expect((await get('alpha', '0')).body).toEqual(counts)
+  const open = await get('alpha', 'open')
+  expect(open).toMatchObject({ status: 200, body: { ...counts, tickets: [
+    { id: 'active', stage: 'person', progress: { previous: true, todos } },
+  ] } })
+  expect(observeSession.mock.calls.map(([id]) => id)).toEqual(['alpha', 'alpha', 'worker-active'])
+  const all = await get('alpha', '1')
+  expect(all.body.tickets).toHaveLength(129)
+  expect(all.body.tickets).toContainEqual(expect.objectContaining({ id: 'old-127', progress: { previous: false, todos } }))
+  observeSession.mockClear()
+  expect(await get('alpha', 'open')).toEqual(open)
+  expect(observeSession.mock.calls.map(([id]) => id)).toEqual(['alpha', 'worker-active'])
+  expect(stat).not.toHaveBeenCalled()
+})
+
+it('stops reading history pages and later Workers when the client cancels', async () => {
+  const controller = new AbortController()
+  const onRead = vi.fn(() => controller.abort())
+  const { get, worker, observeSession } = panel(onRead)
+  thread('alpha', 'one', ['a', 'b'])
+  for (const id of ['a', 'b']) {
+    ticket(id, 'one', { ended: { by: 'human', at, outcome: 'stopped' } })
+    worker(id, Array(300).fill(start))
+  }
+  await get('alpha', '1', 'owner', controller.signal)
+  expect(observeSession).toHaveBeenCalledTimes(2) // Dispatcher and one Worker
+  expect(onRead).toHaveBeenCalledTimes(1)
+})
 
 it('retains unchanged history, withholding archived links and discarding stale steps on storage or session changes', async () => {
   const { get, worker, logs, archived, sessionPersistence } = panel()
@@ -163,7 +216,7 @@ it('isolates unavailable or unrelated Workers and keeps completed lists independ
   ]))
 })
 
-it('withholds a pending response when the local owner loses authorization during the Worker read', async () => {
+it.each(['1', 'open'])('withholds detail=%s when the local owner loses authorization during the Worker read', async detail => {
   thread('alpha', 'one', ['a']); ticket('a', 'one')
   const { get, worker } = panel(() => {
     const { store } = h.runtime, settings = store.settings()
@@ -171,7 +224,7 @@ it('withholds a pending response when the local owner loses authorization during
     store.saveSettings(settings)
   })
   worker('a', [write([{ content: 'Private', status: 'pending' }])])
-  const result = await get('alpha')
+  const result = await get('alpha', detail)
   expect(result.status).toBe(403)
   expect(result.body).not.toHaveProperty('tickets')
   expect((await get('alpha', '0')).status).toBe(403)
@@ -215,8 +268,8 @@ it('returns stages, reasons and the actual outcome without exposing another Disp
     expect.objectContaining({ id: 'stopped', stage: 'ended', outcome: 'stopped' }),
     expect.objectContaining({ id: 'a', stage: 'person', action: 'answer', reason: question }),
     expect.objectContaining({ id: 'b', stage: 'person', action: 'delivery', reason: 'Not delivered' }),
-    expect.objectContaining({ id: 'blocked', stage: 'person', action: 'blocked', reason: 'blocked reason' }),
-    expect.objectContaining({ id: 'failed', stage: 'person', action: 'failed', reason: 'failed reason' }),
+    expect.objectContaining({ id: 'blocked', stage: 'person', action: 'blocked', reason: 'blocked reason\nlong details' }),
+    expect.objectContaining({ id: 'failed', stage: 'person', action: 'failed', reason: 'failed reason\nlong details' }),
     expect.objectContaining({ id: 'handoff', stage: 'person', action: 'handoff' }),
     expect.objectContaining({ id: 'ready', stage: 'person', action: 'review' }),
     expect.objectContaining({ id: 'waiting', stage: 'idle' }),
@@ -236,6 +289,24 @@ it('keeps a stopped ticket in its original Dispatcher history after unsubscribin
   expect(h.runtime.store.threads.get('local:one')?.subscriptions).toEqual([])
   expect(await get('alpha')).toEqual(before)
   expect((await get('alpha', '0')).body).toEqual({ open: 0, person: 0, total: 1 })
+  expect((await get('alpha', 'open')).body).toEqual({ open: 0, person: 0, total: 1, tickets: [] })
+})
+
+it('excludes context-only and other Dispatcher origins on the same Thread even from history counts', async () => {
+  const { store } = h.runtime
+  thread('alpha', 'one', ['own', 'context', 'foreign'])
+  store.threads.save({ ...store.threads.get('local:one')!, context: ['context'] })
+  const foreign = localReply('Private', 'one', 'beta', at, 'reply')
+  store.triggers.save(foreign)
+  const ended = { at, by: 'human', outcome: 'stopped' } as const
+  ticket('own', 'one', { ended })
+  ticket('context', 'one', { ended })
+  ticket('foreign', 'one', { ended, origin: { triggerId: foreign.id, triggerIds: [foreign.id] } })
+  const { get } = panel()
+  const counts = { open: 0, person: 0, total: 1 }
+  expect((await get('alpha', '0')).body).toEqual(counts)
+  expect((await get('alpha', 'open')).body).toEqual({ ...counts, tickets: [] })
+  expect((await get('alpha', '1')).body).toMatchObject({ ...counts, tickets: [{ id: 'own' }] })
 })
 
 it('counts each authorized ticket once without observing Workers, including on multi-ticket and shared threads', async () => {
