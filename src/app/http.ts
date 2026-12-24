@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
+import { DISPATCHER_DETAILS, THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
@@ -196,14 +196,14 @@ function routes(ctx: Context, runtime: HttpHost): Routes {
       const live = ctx.get('sessions')
       return !!live && !live.get(id)
     },
-    originatingTickets: threads => store.read.originatingTickets(threads),
+    originatingTickets: (threads, history) => store.read.originatingTickets(threads, history),
   })
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
     'GET state': () => stateView(runtime),
     'GET dispatchers/:id/progress': async ({ peer, params, query }) => {
-      const { detail } = z.object({ detail: z.enum(['0', '1']) }).parse(query)
+      const { detail } = z.object({ detail: z.enum(DISPATCHER_DETAILS) }).parse(query)
       const authorized = () => runtime.sources.policyPart(LOCAL)?.allowed.some(actor => actor.id === OWNER)
       if (peer?.principal?.kind !== 'owner' || !authorized()) throw new RouteError(403, 'Local owner required')
       const { id } = params
@@ -212,7 +212,7 @@ function routes(ctx: Context, runtime: HttpHost): Routes {
         throw new RouteError(404, 'Dispatcher unavailable')
       }
       const source = localSource(runtime)
-      const result = await progress.read(source, id, detail === '1', peer.signal)
+      const result = await progress.read(source, id, detail, peer.signal)
       if (!authorized() || !source.config(LOCAL)) throw new RouteError(403, 'Local owner required')
       if (id === runtime.masterId) throw new RouteError(410, 'Not a Dispatcher')
       if (!result || peer.signal.aborted) throw new RouteError(404, 'Dispatcher unavailable')

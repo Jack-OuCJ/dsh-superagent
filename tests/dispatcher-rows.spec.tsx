@@ -29,13 +29,29 @@ const completed = (count: number) => Array.from({ length: count }, (_, i) => ({ 
 const current = { content: '执行回归测试', status: 'in_progress' } as const
 const pending = { content: '创建 PR', status: 'pending' } as const
 
+it('shows one working label with a progress ring and an accessible timeline', () => {
+  const { view } = panel({ ...running, progress: { previous: false, todos: [...completed(2), current, pending, pending] } })
+  expect(view.textContent?.match(/执行中/g)).toHaveLength(1)
+  const button = view.querySelector('button[aria-expanded=false]')!
+  expect(button.textContent).toContain('40% 已完成 2/5 步')
+  expect(button.querySelector('circle[stroke-dasharray]')?.getAttribute('stroke-dasharray')).toBe('40 100')
+  act(() => (button as HTMLButtonElement).click())
+  expect(view.querySelectorAll('li')).toHaveLength(5)
+  expect(view.querySelector('li[data-status=in_progress] .dt-dispatch-sr')?.textContent).toBe('进行中')
+  expect(view.querySelector('li[data-status=completed] svg path')?.getAttribute('stroke')).toBe('#fff')
+  expect(view.querySelectorAll('li[data-status=in_progress] svg circle')).toHaveLength(2)
+  expect(view.querySelectorAll('li[data-status=pending] svg')).toHaveLength(2)
+  expect(view.querySelector('button[aria-label*="打开执行会话"] svg')).not.toBeNull()
+  expect(button.getAttribute('aria-expanded')).toBe('true')
+})
+
 it('shows only the current step until expanded and navigates only via a separate accessible Worker button', () => {
   const { view, openSession } = panel(
     { ...running, progress: { previous: false, todos: [...completed(3), current, pending] } },
     { ...ticket('排队任务'), stage: 'working', action: 'queued' },
     { ...ticket('不可访问'), stage: 'idle', sessionId: 'denied' },
   )
-  expect(view.textContent).toMatch(/3\/5\s*60%.*执行回归测试/)
+  expect(view.textContent).toMatch(/60% 已完成 3\/5 步.*执行回归测试/)
   expect(view.textContent).not.toContain('创建 PR')
   expect(view.querySelectorAll('button')).toHaveLength(2)
   act(() => view.querySelector<HTMLButtonElement>('button[aria-expanded=false]')!.click())
@@ -49,12 +65,12 @@ it('shows only the current step until expanded and navigates only via a separate
 
 it('replaces a previous checklist in place without showing its active step as current', () => {
   const { view, update } = panel({ ...running, progress: { previous: true, todos: [...completed(4), current] } })
-  expect(view.textContent).toMatch(/4\/5\s*80%.*上轮进度/)
+  expect(view.textContent).toMatch(/80% 已完成 4\/5 步.*上轮进度/)
   expect(view.textContent).not.toContain(current.content)
   act(() => view.querySelector('button')!.click())
   expect(view.textContent).toContain(current.content)
   update({ ...running, progress: { previous: false, todos: [...completed(4), pending, pending, pending, pending] } })
-  expect(view.textContent).toMatch(/4\/8\s*50%/)
+  expect(view.textContent).toMatch(/50% 已完成 4\/8 步/)
   expect(view.textContent).not.toContain('上轮进度')
   expect(view.textContent).not.toContain(current.content)
   expect(view.querySelectorAll('li')).toHaveLength(8)
@@ -65,14 +81,15 @@ it('distinguishes absent and cleared lists from zero and almost complete progres
   expect(view.querySelector('progress')).toBeNull()
   expect(view.querySelector('article')!.textContent).not.toContain('0%')
   update({ ...running, progress: { previous: false, todos: [pending, pending, pending, pending] } })
-  expect(view.textContent).toContain('0/4 0%')
+  expect(view.textContent).toContain('0% 已完成 0/4 步')
   expect(view.querySelector('progress')?.value).toBe(0)
+  expect(view.querySelector('circle[stroke-dasharray]')).toBeNull()
   update({ ...running, progress: { previous: false, todos: [] } })
   expect(view.querySelector('progress')).toBeNull()
   expect(view.querySelector('article')!.textContent).not.toContain('0%')
   update({ ...running, progress: { previous: false, todos: [...completed(200), current] } })
   expect(view.querySelector('progress')?.position).toBeCloseTo(200 / 201, 6)
-  expect(view.textContent).toContain('200/201 99%')
+  expect(view.textContent).toContain('99% 已完成 200/201 步')
 })
 
 it('keeps review, blocked and failed tickets actionable even at 100%', () => {
@@ -84,7 +101,7 @@ it('keeps review, blocked and failed tickets actionable even at 100%', () => {
   )
   expect(view.textContent).toContain('待你处理 3')
   expect([...view.querySelectorAll('article')].map(row => row.textContent)).toEqual([
-    '连接 待验收5/5 100%请确认是否接受交付结果', '验证 阻塞5/5 100%缺少权限', '提交 失败5/5 100%构建错误',
+    '连接 待验收100% 已完成 5/5 步请确认是否接受交付结果', '验证 阻塞100% 已完成 5/5 步缺少权限', '提交 失败100% 已完成 5/5 步构建错误',
   ])
 })
 
@@ -94,7 +111,7 @@ it('isolates a Worker read failure and preserves expanded tickets across updates
   const { view, update } = panel(first, other)
   for (const button of view.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')) act(() => button.click())
   update({ ...running, progress: 'unavailable' }, { ...other, progress: { previous: false, todos: completed(2) } })
-  expect(view.textContent).toMatch(/搜索.*执行中.*进度暂不可用.*上传.*2\/2 100%.*完成步骤1/)
+  expect(view.textContent).toMatch(/搜索.*进度暂不可用.*上传.*100% 已完成 2\/2 步.*完成步骤1/)
   expect(view.querySelectorAll('progress')).toHaveLength(1)
   update(first, other)
   expect(view.querySelectorAll('ol')).toHaveLength(2)
@@ -128,4 +145,25 @@ it('distinguishes a session with no tickets from a history of eleven actual outc
   expect(view.textContent).toMatch(/工单0\s*人工停止/)
   expect(view.textContent?.match(/已完成/g)).toHaveLength(10)
   expect(view.querySelectorAll('button')).toHaveLength(1)
+})
+
+it('keeps the full question independent of Worker navigation, checklist expansion and refreshed progress', () => {
+  const question = { ...running, stage: 'person', action: 'answer', reason: `[PR #43](https://example.org/pull/43)\n${'详细说明。'.repeat(40)}是否继续？` } as const
+  const withTodos = { ...question, progress: { previous: false, todos: [pending] } }
+  const { view, update, openSession } = panel(question)
+  const click = (label: string) => act(() => [...view.querySelectorAll('button')].find(button => button.textContent?.includes(label))!.click())
+  click('展开全文')
+  expect(view.textContent).toContain('是否继续？')
+  update(withTodos)
+  const link = view.querySelector('a')!
+  link.addEventListener('click', event => event.preventDefault())
+  act(() => link.click())
+  expect(view.querySelector('ol')).toBeNull()
+  expect(view.textContent).toContain('收起')
+  click('搜索')
+  expect(view.textContent).toContain('收起')
+  click('收起')
+  expect(view.textContent).toContain('展开全文')
+  expect(view.querySelector('ol')?.textContent).toContain(pending.content)
+  expect(openSession).not.toHaveBeenCalled()
 })

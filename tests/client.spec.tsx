@@ -157,6 +157,90 @@ it('A3: clears the panel on session change and ignores late details; errors are 
   } finally { view.dispose() }
 })
 
+it('polls only open tickets in the floating and pinned panel until history is expanded', async () => {
+  const active = { id: 'active', title: '待处理工单', stage: 'person', action: 'answer', updatedAt: '2026-01-01' }
+  const history = Array.from({ length: 128 }, (_, i) => ({ id: String(i), title: `历史工单 ${i}`, stage: 'ended', updatedAt: '2026-01-01' }))
+  const view = header(async url => Response.json({ open: 1, person: 1, total: 129,
+    ...!url.endsWith('detail=0') && { tickets: url.endsWith('detail=1') ? [active, ...history] : [active] } }))
+  const modes = () => view.fetch.mock.calls.map(([url]) => url.split('detail=')[1])
+  try {
+    await view.select('alpha')
+    await view.click('工单 1')
+    await view.tick()
+    await view.click('固定')
+    await view.tick()
+    expect(modes()).toEqual(['0', 'open', 'open', 'open'])
+    expect(view.container.querySelectorAll('article')).toHaveLength(1)
+    await view.click('已结束 128')
+    expect(modes().at(-1)).toBe('1')
+    expect(view.container.querySelectorAll('article')).toHaveLength(129)
+    expect(view.container.textContent).toContain('历史工单 127')
+    await view.click('已结束 128')
+    await view.tick()
+    expect(modes().slice(-2)).toEqual(['open', 'open'])
+    expect(view.container.textContent).not.toContain('历史工单')
+    await view.click('关闭')
+    expect(modes().at(-1)).toBe('0')
+  } finally { view.dispose() }
+})
+
+it('keeps history-only sessions expandable while loading and drops a late response after collapse', async () => {
+  const pending = Promise.withResolvers<Response>()
+  let total = 1
+  const view = header(async url => url.endsWith('detail=1') ? pending.promise
+    : Response.json({ open: 0, person: 0, total, ...url.endsWith('detail=open') && { tickets: [] } }))
+  try {
+    await view.select('alpha')
+    await view.click('工单 ✓')
+    expect(view.container.textContent).not.toContain('本会话暂无工单')
+    await view.click('已结束 1')
+    expect(view.container.querySelector('aside [role=status]')?.textContent).toContain('加载中')
+    total = 2
+    const signal = view.fetch.mock.calls.at(-1)?.[1].signal
+    await view.click('已结束 1')
+    expect(signal?.aborted).toBe(true)
+    await act(async () => pending.resolve(Response.json({ open: 0, person: 0, total: 1,
+      tickets: [{ id: 'old', title: '旧工单', stage: 'ended', updatedAt: '2026-01-01' }] })))
+    expect(view.container.textContent).toContain('已结束 2')
+    expect(view.container.textContent).not.toContain('旧工单')
+    expect(view.fetch.mock.calls.at(-1)?.[0]).toContain('detail=open')
+  } finally { view.dispose() }
+})
+
+it('lets the owner exit a failing history request without exposing stale rows', async () => {
+  const view = header(async url => url.endsWith('detail=1') ? Response.json({}, { status: 503 })
+    : Response.json({ open: 1, person: 0, total: 2, tickets: [{ id: 'one', title: '活跃工单', stage: 'working' }] }))
+  try {
+    await view.select('alpha')
+    await view.click('工单 1')
+    await view.click('已结束 1')
+    await view.tick()
+    expect(view.container.textContent).not.toContain('活跃工单')
+    await view.click('收起')
+    expect(view.fetch.mock.calls.at(-1)?.[0]).toContain('detail=open')
+    expect(view.container.textContent).toContain('活跃工单')
+  } finally { view.dispose() }
+})
+
+it('retries failed history and returns to open-only polling when the last ended ticket reopens', async () => {
+  const view = header(async url => Response.json({ open: 0, person: 0, total: 1,
+    ...url.endsWith('detail=open') && { tickets: [] } }))
+  try {
+    await view.select('alpha')
+    await view.click('工单 ✓')
+    view.fetch.mockResolvedValueOnce(Response.json({}, { status: 503 }))
+    await view.click('已结束 1')
+    expect(view.container.textContent).toContain('工单读取失败')
+    view.fetch.mockImplementation(async () => Response.json({ open: 1, person: 0, total: 1,
+      tickets: [{ id: 'one', title: '重新开启', stage: 'working', updatedAt: '2026-01-01' }] }))
+    await view.tick()
+    expect(view.container.textContent).toContain('重新开启')
+    expect(view.container.textContent).not.toContain('已结束')
+    await view.tick()
+    expect(view.fetch.mock.calls.at(-1)?.[0]).toContain('detail=open')
+  } finally { view.dispose() }
+})
+
 it('A6: rechecks archiving before opening a Worker between progress updates', async () => {
   const view = header(async () => Response.json({ open: 1, total: 1, person: 0, tickets: [
     { id: 'one', title: '搜索', sessionId: 'worker-one', stage: 'working', updatedAt: '2026-01-03' },
@@ -165,17 +249,17 @@ it('A6: rechecks archiving before opening a Worker between progress updates', as
     await view.select('a')
     await view.click('工单 1')
     view.workspaces.getSnapshot().archivedSessionIds = ['worker-one']
-    await view.click('↗')
+    await view.click('打开执行会话')
     expect(view.opened).not.toHaveBeenCalled()
     expect(view.container.textContent).toContain('搜索')
-    expect(view.container.textContent).not.toContain('↗')
+    expect(view.container.querySelector('button[aria-label*="打开执行会话"]')).toBeNull()
   } finally { view.dispose() }
 })
 
 it('A5/A6/B6: pins beside the same draft, keeps expanded steps live, and only opens a listed Worker explicitly', async () => {
   let content = '原步骤'
   const view = header(async url => Response.json({ open: 3, total: 3, person: 0,
-    ...url.endsWith('detail=1') && { tickets: [
+    ...url.endsWith('detail=open') && { tickets: [
       { id: 'one', title: '搜索', sessionId: 'worker-one', stage: 'working', updatedAt: '2026-01-03',
         progress: { previous: false, todos: [{ content, status: 'pending' }] } },
       { id: 'two', title: '未启动', stage: 'working', action: 'queued', updatedAt: '2026-01-02' },
@@ -186,7 +270,15 @@ it('A5/A6/B6: pins beside the same draft, keeps expanded steps live, and only op
     const draft = view.container.querySelector('textarea')!
     await view.click('工单 3')
     await view.click('搜索')
+    for (const label of ['固定', '关闭']) {
+      const button = view.container.querySelector(`aside button[aria-label="${label}"]`)
+      expect(button?.getAttribute('title')).toBe(label)
+      expect(button?.querySelector('svg')).not.toBeNull()
+    }
+    expect(view.container.querySelector('button[aria-label="固定"] path')?.getAttribute('fill')).toBe('none')
     await view.click('固定')
+    expect(view.container.querySelector('button[aria-label="取消固定"] path')?.getAttribute('fill')).toBe('currentColor')
+    expect(view.container.querySelector('button[aria-label="取消固定"]')?.getAttribute('aria-pressed')).toBe('true')
     draft.value += '继续编辑'
     expect(view.container.querySelector('ol')?.textContent).toContain('原步骤')
     content = '最新步骤'
@@ -196,7 +288,7 @@ it('A5/A6/B6: pins beside the same draft, keeps expanded steps live, and only op
     expect(view.container.querySelector('ol')?.textContent).toContain('最新步骤')
     expect(view.opened).not.toHaveBeenCalled()
     expect(view.container.querySelectorAll('article button[aria-label]')).toHaveLength(1)
-    await view.click('↗')
+    await view.click('打开执行会话')
     expect(view.opened).toHaveBeenCalledExactlyOnceWith('worker-one')
     await view.click('关闭')
     expect(view.container.querySelector('aside')).toBeNull()

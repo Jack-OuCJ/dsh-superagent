@@ -32,6 +32,9 @@ export interface ModelCatalog {
   readonly failures: readonly (CatalogItem & { readonly message: string })[]
 }
 
+/** Counts only, open rows, or all rows. Counts always cover the full authorized set. */
+export const DISPATCHER_DETAILS = ['0', 'open', '1'] as const
+export type DispatcherDetail = typeof DISPATCHER_DETAILS[number]
 export type DispatcherTicket = TicketStage & {
   id: string; title: string; updatedAt: string; reason?: string; outcome?: TicketOutcome; sessionId?: string
   progress?: 'unavailable' | { previous: boolean; todos: { content: string; status: 'pending' | 'in_progress' | 'completed' }[] }
@@ -40,7 +43,7 @@ export type DispatcherTicket = TicketStage & {
 export interface Api {
   'GET state': { response: StateView }
   'GET dispatchers/:id/progress': {
-    query: { detail: '0' | '1' }
+    query: { detail: DispatcherDetail }
     response: { open: number; person: number; total: number; tickets?: DispatcherTicket[] }
   }
   'GET cleanup': { response: { settings: CleanupSettings; history: Row[] } }
