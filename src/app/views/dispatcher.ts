@@ -102,7 +102,7 @@ export class DispatcherProgress {
     const reason = stage.stage !== 'person' ? undefined : stage.action === 'answer' ? ticket.attention?.question
       : stage.action === 'delivery' ? ticket.delivery?.error
       : stage.action === 'blocked' || stage.action === 'failed' ? latestReport(ticket)?.summary : undefined
-    const result = { id, title, updatedAt, ...stage, ...reason && { reason }, ...ended && { outcome: ended.outcome } }
+    const result = { id, ticketNumber: ticket.ticketNumber, title, updatedAt, ...stage, ...reason && { reason }, ...ended && { outcome: ended.outcome } }
     if (!sessionId) return result
     try {
       const cached = this.cold.get(sessionId), persistence = this.host.persistence()

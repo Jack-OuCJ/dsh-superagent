@@ -19,7 +19,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -34,6 +34,63 @@ const text = (value: unknown): string | undefined => typeof value === 'string' &
 function step<T>(record: string, work: () => T): T {
   try { return work() } catch (error) { throw new Error(`${record}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }) }
 }
+/** Schema 13: fill only missing mappings, after all prior Ticket rewrites. Reopening never renumbers a Ticket. */
+export function ensureTicketNumbers(store: Store, version: number | undefined) {
+  return step('the ticket numbers', () => {
+    const db = store.db
+    // Losing the whole table after the upgrade also loses its high-water mark. Never start over at 1.
+    if (version === undefined || version < 13) db.exec(`CREATE TABLE IF NOT EXISTS ticket_number (
+      number INTEGER PRIMARY KEY AUTOINCREMENT CHECK (number BETWEEN 1 AND 9007199254740991),
+      ticket_id TEXT NOT NULL REFERENCES ticket(id))`)
+    // A pre-existing map must have the same guarantees as a fresh one. Never resolve a conflict by picking a winner.
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ticket_number_by_ticket ON ticket_number(ticket_id)')
+    // IF NOT EXISTS checks only the name, even when the existing index belongs to another table.
+    const keys = db.prepare(`SELECT x.name, x.coll FROM pragma_index_list('ticket_number') i
+      JOIN pragma_index_xinfo(i.name) x ON x."key" = 1
+      WHERE i.name = 'ticket_number_by_ticket' AND i."unique" = 1 AND i.partial = 0`).all()
+    if (keys.length !== 1 || keys[0]?.name !== 'ticket_id' || keys[0]?.coll !== 'BINARY') {
+      throw new Error('ticket_number_by_ticket must uniquely index every ticket_id alone with binary collation')
+    }
+    const invalid = db.prepare(`SELECT ticket_id FROM ticket_number LEFT JOIN ticket ON ticket.id = ticket_id
+      WHERE ticket.id IS NULL OR typeof(number) <> 'integer' OR number NOT BETWEEN 1 AND 9007199254740991
+        OR (ticket.value ->> '$.id') IS NOT ticket_id LIMIT 1`).get()
+    if (invalid) throw new Error(`Invalid ticket number mapping for ${String(invalid.ticket_id)}`)
+    const sequence = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ticket_number'
+      AND sql LIKE '%AUTOINCREMENT%' AND EXISTS (SELECT 1 FROM pragma_table_info('ticket_number') WHERE name = 'number' AND pk = 1)`).get()
+    if (!sequence) throw new Error('Ticket numbers must have a unique, auto-incrementing primary key')
+    const timestamp = z.union([z.iso.datetime({ offset: true }), z.iso.date()])
+    const missing = db.prepare(`SELECT id, value ->> '$.id' AS bodyId, value ->> '$.createdAt' AS createdAt FROM ticket
+      WHERE NOT EXISTS (SELECT 1 FROM ticket_number WHERE ticket_id = ticket.id) ORDER BY id`).all()
+      .map(row => {
+        if (typeof row.id !== 'string' || row.bodyId !== row.id) throw new Error(`Inconsistent ticket ID for ${String(row.id)}`)
+        const parsed = timestamp.safeParse(row.createdAt)
+        // Parse the offset at whole-second precision; Date.parse would discard digits after milliseconds.
+        const time = parsed.success ? Date.parse(parsed.data.replace(/\.\d+/, '')) : NaN
+        if (!parsed.success || !Number.isFinite(time)) return { id: row.id, time: Infinity, fraction: '' }
+        // Keep leading zeros through the last nonzero digit, so .0001 and .000100 compare equal.
+        const fraction = /\.(\d*[1-9])/.exec(parsed.data)?.[1] ?? ''
+        return { id: row.id, time, fraction }
+      })
+    // Stable sort preserves SQLite's binary full-ID order for equal instants, including missing/invalid timestamps.
+    missing.sort((a, b) => a.time - b.time || (a.fraction < b.fraction ? -1 : a.fraction > b.fraction ? 1 : 0))
+    const assign = db.prepare('INSERT INTO ticket_number (ticket_id) VALUES (?)')
+    let invalidCreatedAt = 0
+    for (const { id, time } of missing) {
+      if (time === Infinity) invalidCreatedAt++
+      if (Number(assign.run(id).changes) !== 1) throw new Error(`No number assigned to ticket ${id}`)
+    }
+    // An UPSERT of an existing Ticket performs an UPDATE, so only creation allocates a number.
+    // The trigger definition is part of schema 13. Do not silently reuse or overwrite an unrelated same-name trigger.
+    const allocate = `CREATE TRIGGER number_new_ticket AFTER INSERT ON ticket BEGIN `
+      + `INSERT INTO ticket_number (ticket_id) VALUES (NEW.id); `
+      + `SELECT RAISE(ABORT, 'No ticket number assigned') WHERE NOT EXISTS (SELECT 1 FROM ticket_number WHERE ticket_id = NEW.id); END`
+    const trigger = db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='number_new_ticket' COLLATE NOCASE").get()
+    if (!trigger) db.exec(allocate)
+    else if (trigger.sql !== allocate) throw new Error('Conflicting number_new_ticket trigger')
+    return { backfilled: missing.length, invalidCreatedAt }
+  })
+}
+
 /** Rewrite all schema 10 records into their schema 11 shapes in place. */
 export function migrateTo11(store: Store): void {
   step('the settings', () => { migrateSettingsRecords(store) })
@@ -556,7 +613,9 @@ function reasonsAsCodes(store: Store): void {
     const disposition = JSON.parse(String(row.value)) as TriggerDisposition & { filtered: string }
     store.triggers.saveDisposition(String(row.id), { ...disposition, filtered: { code: SENTENCES[disposition.filtered] ?? disposition.filtered } })
   }
-  for (const ticket of store.tickets.list()) {
+  // Schema 10 has no number map yet, so read the unprojected aggregate just like the other rewrites.
+  for (const row of store.db.prepare('SELECT value FROM ticket ORDER BY rowid DESC').all()) {
+    const ticket = JSON.parse(String(row.value)) as Ticket
     const ended = (reason?: string) => reason && SENTENCES[reason] === 'retried' ? 'retried' : reason && SENTENCES[reason] === 'hostRestarted' ? 'hostRestarted' : reason
     if (!ticket.assignments.some(item => item.endedReason !== ended(item.endedReason))) continue
     const assignments = ticket.assignments.map(item => item.endedReason ? { ...item, endedReason: ended(item.endedReason) } : item)

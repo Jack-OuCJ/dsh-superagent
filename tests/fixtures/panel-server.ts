@@ -99,7 +99,7 @@ export interface PanelServer {
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
-  person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'>; history: HistoryView
+  person: TicketRow[]; search: Pick<ApiResponse<'GET search'>, 'items' | 'threads'> & { tickets?: TicketRow[] }; history: HistoryView
   retrospective: ApiResponse<'GET retrospective'>
   retrospectiveError?: string
   feedback?: Record<string, ApiResponse<'GET feedback/:id'>>
@@ -325,7 +325,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET search': { query: ['q'], answer: async ({ query }) => {
     const q = query.q ?? ''
     await server.searching?.(q)
-    return { tickets: [], threads: server.search.threads, items: server.search.items.filter(item => item.preview.includes(q)) }
+    return { tickets: server.search.tickets ?? [], threads: server.search.threads, items: server.search.items.filter(item => item.preview.includes(q)) }
   } },
   'GET sources': { answer: sourceStatuses },
   'GET settings': { answer: settingsView },

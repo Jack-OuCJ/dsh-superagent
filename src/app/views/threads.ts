@@ -65,19 +65,31 @@ export function search(host: ViewHost, query: string, links: Pick<TextCache, 'en
   const value = query.trim()
   if (!value) return { tickets: [], items: [], threads: [] }
   const view = snapshot(host)
-  const named = findReferences({ store, sources }, value, undefined, github)
+  // Only a bare #N spans both namespaces. An explicit GitHub reference must never select Ticket N.
+  const ticketRef = /^(?:(工单|ticket)\s*)?#([1-9]\d*)$/i.exec(value)
+  const githubRef = /^(?:PR|issue)\s*(#[1-9]\d*)$/i.exec(value)
+  const exact = ticketRef && Number(ticketRef[2])
+  const ticketOnly = !!ticketRef?.[1]
+  const token = (ticketRef || githubRef) && new RegExp(`${value}(?!\\d)`, 'i')
+  const named = findReferences({ store, sources }, githubRef?.[1] ?? value, undefined, github)
   const terms = new Set([value, ...named.terms])
   for (const [name, url] of links.entries()) if (url === value) terms.add(name.split(':').at(-1)!)
   const found = new Map<string, Trigger>()
-  for (const term of terms) for (const trigger of store.read.search(term)) found.set(trigger.id, trigger)
+  for (const term of terms) for (const trigger of store.read.search(term)) {
+    if (!token || token.test(trigger.text)) found.set(trigger.id, trigger)
+  }
   const threads = named.threads.flatMap(key => { const thread = store.threads.get(key); return thread ? [threadSummary(view, thread)]
     : [] })
   const lower = value.toLowerCase()
   // Match tickets by threads they own (e.g., bound PRs) or subscribe to, as well as by title.
   const reaches = (ticket: Ticket) => [...(ticket.follows ?? []).map(follow => follow.thread),
     ...view.threadsOf(ticket.id).map(thread => thread.key)]
-  const matches = (ticket: Ticket) => reaches(ticket).some(key => named.threads.includes(key)) || ticket.title.toLowerCase().includes(lower)
-  const tickets = store.tickets.list().filter(matches).sort(newestFirst).slice(0, 10)
+  const isExact = (ticket: Ticket) => ticket.ticketNumber === exact
+  const matches = (ticket: Ticket) => isExact(ticket) || !ticketOnly && (
+    reaches(ticket).some(key => named.threads.includes(key)) || (token ? token.test(ticket.title) : ticket.title.toLowerCase().includes(lower)))
+  // Filter the unique Ticket list once, so an exact match also linked to the PR appears just once.
+  const tickets = store.tickets.list().filter(matches)
+    .sort((a, b) => Number(isExact(b)) - Number(isExact(a)) || newestFirst(a, b)).slice(0, 10)
     .map(ticket => ({ ...ticketSummary(ticket), ...ticketRepository(store, ticket) }))
   // Omit automated triggers from threads already included in `threads`.
   const shownThreads = new Set(threads.map(thread => thread.key))

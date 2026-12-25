@@ -496,6 +496,8 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
     ended: { at, outcome: scenario === 'stopped' ? 'stopped' : 'completed', by: 'executor' } }
   store.saveSettings({ executor: { directory: root } })
   store.tickets.save(ticket)
+  const numbered = { ...ticket, ticketNumber: 1 }
+  expect(store.tickets.get(id)).toEqual(numbered)
   let hours = 24, busy = false, online = false
   const archived: string[] = []
   const ctx = new Context()
@@ -553,7 +555,7 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
       expect(existsSync(directory)).toBe(false)
       expect(refs()).toBe(initial)
       expect(store.get(KV.cleanup.removed(id))).toBe(at)
-      expect(store.tickets.get(id)).toEqual(ticket)
+      expect(store.tickets.get(id)).toEqual(numbered)
       online = true
       expect(await retry()).toMatchObject([{ action: 'archive', result: 'done' }])
       expect(archived).toEqual([session])
@@ -655,7 +657,7 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
     archived.pop()
     await run()
     expect(archived).toEqual([])
-    expect(store.tickets.get(id)).toEqual(ticket)
+    expect(store.tickets.get(id)).toEqual(numbered)
   } finally {
     release(); await cleanup.stop(); store.close()
     rmSync(temp, { recursive: true })

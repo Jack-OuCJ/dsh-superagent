@@ -159,7 +159,9 @@ Its interfaces are grouped by purpose:
 - **Outbox receipts:** `replyStatus` and `receipts`, written only by Outbox. Receipt operations are `get`, `waiting`, `behind`, `add`, `settle` and `withdraw`. `behind` checks whether an earlier message for the same Ticket and conversation is waiting with fewer than three failures. A withdrawn message settles with `channelGone` or `channelIgnored`. Read queries expose failed and dropped replies through `failingReplies`, `droppedReplies` and `droppedSince`.
 - **Typed key-value records:** `get`, `set`, `delete` and `keys`, using entries from `KV`.
 
-`afterCommit` runs an action only after the transaction commits, never after rollback. Runtime reads records in their stored shape; the Store upgrades supported schema versions at startup.
+`afterCommit` runs an action only after the transaction commits, never after rollback. The Store upgrades supported schema versions at startup.
+
+Ticket reads add `ticketNumber` from the Store's mapping. Saves ignore caller-supplied numbers and keep the number out of the Ticket JSON. The original Ticket id still identifies the Ticket for writes and Session recovery.
 
 ### Effects
 
@@ -344,7 +346,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
-| `src/app/migration.ts` | Sequential upgrades from schema 10; schema 12 annotates GitHub Issue and PR records with their repository |
+| `src/app/migration.ts` | Sequential upgrades from schema 10, including GitHub repository attribution in schema 12 and Ticket numbering in schema 13 |
+| `src/app/workspace-titles.ts` | Registers numbered Worker workspaces and checks ownership before updating existing default titles |
 | `src/app/effects.ts` | Effects |
 | `src/app/master-command.ts` | Recognizes direct owner chat commands and defines the main Session handoff contract |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
@@ -497,7 +500,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts`, `tests/panel-repositories.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to and the origin of same-number GitHub Threads and Tickets |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
-| `tests/migration.spec.ts` | Supported schema upgrades and refusal of older schemas |
+| `tests/migration.spec.ts` | Supported schema upgrades, Ticket number backfill and rollback, and refusal of older schemas |
+| `tests/workspace-titles.spec.ts` | Numbered workspace registration, protection of custom and shared workspaces, and retries after failure or shutdown |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/pr-review.spec.ts` | Manual independent review, consent, pinned squash, PR ownership and terminal delivery to Dispatcher and Feishu |
 | `tests/review-intent.spec.ts`, `release-flow.spec.ts`, `release-ledger.spec.ts` | Independent grants, revocation, merge timing, launch handshake and restart recovery |
@@ -534,6 +538,7 @@ One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
 | `trigger_thread` | Which Threads each Trigger is on, with its time and whether a person wrote it, so a Thread's Triggers are read without scanning every Trigger, in order of time and then id: a page of a Thread's timeline continues from a `<at>|<id>` cursor, and Triggers that share a time are not skipped | Store, with each Trigger |
 | `thread` | Threads: Subscriptions, the Tickets that follow it for context, queued Triggers, the Eval in progress, the count of its expiries and `meta`; the generated columns `active`, set while Triggers are queued or an Eval runs, and `subscribed`, its Source while a Ticket subscribes to it | Engine; Sources write `meta` |
 | `ticket` | Tickets with their Mandate, origin, execution, Assignments, Channels, Inputs and the Threads they follow; the generated columns `open`, set while it has not ended, and `active`, set while Inputs are undelivered or the latest Assignment is pending or running | Engine |
+| `ticket_number` | One permanent positive `number` per unique `ticket_id`, shared across all Sources in this database | Store, on Ticket insertion or backfill |
 | `decision` | Decisions, by Thread | Engine |
 | `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 migration queues what earlier versions kept for the main Session |
 | `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts | The Outbox |
@@ -552,6 +557,7 @@ A generated column is computed from its row's JSON and is empty outside its set,
 | Session prompt history | `session-prompts:<session id>` |
 | Source state | Read positions such as `github-cursor:<number>`, PR CI fingerprints and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
 | Display names | `source-labels:<source id>` |
+| Worker workspace titles | `workspace-title:<ticket id>` records the directory, workspace id when known, update status and any skip or retry reason |
 
 Dismissal is stored on its Decision. Input text is rendered from the Ticket when read, so neither needs a separate key-value record.
 
@@ -559,11 +565,39 @@ Read caches use bounded in-memory `TextCache` instances and are lost on restart.
 
 Nothing deletes old records yet, so these grow without bound: the `trigger`, `disposition` and `decision` rows; ended Tickets and their Threads; the outbox's receipts; and in `kv`, every saved settings revision and prompt version, the prompt revisions each Session worked under, and the Sources' records per Thread and per Issue or pull request.
 
-`SCHEMA_VERSION` only increases. The Store opens schema 12 and upgrades schema 10 or 11 in one startup transaction. It refuses schemas outside that range.
+### Schema upgrades and recovery
+
+`SCHEMA_VERSION` only increases. The Store opens schema 13 and upgrades schemas 10–12 in one startup transaction. It refuses schemas outside that range.
 
 Schema 12 records a repository for legacy GitHub Issues and PRs when their stored URLs identify it. Threads with conflicting repository evidence keep their history but stop polling. The migration keeps existing keys, subscriptions, delivery receipts, and poll checkpoints. New records from the configured repository carry its repository name and still use the existing numeric Thread keys. A bare number still points to those primary Threads; an explicit GitHub reference must match the stored repository.
 
+Schema 13 assigns numbers in the Ticket creation transaction, not on Trigger receipt. SQLite `AUTOINCREMENT` starts at 1. Retries and reopens keep the same number; gaps are allowed.
+
+After earlier migrations, the Store fills missing numbers above the previous high-water mark. It orders Tickets by `createdAt` instant, oldest first, then full id. Missing or invalid times come last in id order.
+
+Conflicting mappings, a shadowed unique index or a conflicting allocation trigger roll back the entire upgrade, including the schema version. Resolve the conflict before restarting.
+
+New Worker workspaces use `[Agent] #N <short name>`. If the directory name cannot be verified against the Ticket id, the Ticket title replaces the short name. The directory and Session title stay unchanged.
+
+After the Store commits, Runtime records pending workspace identities before calling `setTitle`. It updates only legacy defaults with a unique directory and matching Worker Session.
+
+The registry hides members whose headers it has not indexed. Even a title change can prune such members, so Runtime checks the complete membership through the open workspace domain's read-only diagnostic lookup as well as the registry. It defers a rename when it cannot verify membership, and never writes the domain directly.
+
+Host failures leave Ticket numbers intact. On restart, Runtime rechecks ownership and the current title before retrying, preserving manual edits.
+
+The startup log `dsh-superagent numbering` reports `backfilled` and `invalidCreatedAt` for newly numbered Tickets. `workspaces` counts `renamed`, `compliant`, `protected` and `unavailable` entries. A failure can count as both `failed` and `pending`.
+
+Before upgrading, back up the database and corresponding workspace titles together. Never let an older build write an unsupported schema. Preserve published numbers and later user renames during recovery.
+
 ## Model-facing interfaces
+
+### Ticket numbers
+
+Ticket cards and Dispatcher status return `ticket_number` alongside `ticket_id`. Local notices show `工单 #N`. Panel views and Dispatcher rows expose `ticketNumber` separately from the title.
+
+Panel search ranks an exact `#125` match before applying the result limit. A bare `#125` can also match GitHub references. Use `工单 #125` for the Ticket or `PR #125` for the pull request.
+
+`superagent_dispatches` and `superagent_reply` resolve a positive `ticket_number` only within the calling Session. Numbered replies are direct. Clarify ambiguous targets first. Use the review Ticket's `ticket_id` for PR confirmations.
 
 ### Main Session tools
 

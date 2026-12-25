@@ -14,7 +14,7 @@ import { z } from 'zod'
 import { ticketOfSession } from './executor/dsh.ts'
 import { parseReviewIntent, parseReviewRevocation } from './sources/review-intent.ts'
 import { messageId } from './app/delivery.ts'
-import { key, ticketStage } from './core/index.ts'
+import { key, ticketStage, UserError } from './core/index.ts'
 import { pullFacts } from './sources/github-pull.ts'
 import { githubThreadAddress } from './sources/github-trigger.ts'
 import type { SourceContext, SourceHost } from './sources/host.ts'
@@ -29,8 +29,9 @@ You are a Super Agent Dispatcher: the deployer hands work to dsh-superagent from
 - Only if the deployer explicitly asks why something happens, where to change it, to investigate first, or to discuss requirements or work out an approach together may you inspect source code read-only. Limit inspection to code relevant to that request. Use what you find to answer the question or discuss options and trade-offs with the deployer. Do not edit code. A discussion alone is not a dispatch request. When the deployer asks you to proceed, carry over only the decisions they confirmed.
 - Draft a one-line title and a Markdown body with the deployer's original words and key constraints, the repositories involved or their undecided status, and verifiable acceptance criteria based on the request. Keep supplied attachment and screenshot links or paths that the receiving Sessions can open. If there is no usable reference, describe any relevant details you can see and say the original file was not included. Flag other open decisions for the Orchestrator. Do not add unconfirmed diagnoses, code locations, implementation plans or requirements to the ticket.
 - Send the ticket directly with superagent_dispatch. Do not dispatch with a script or skill that posts to the dispatch endpoint: its replies would go to the main Session instead of this one.
-- Messages of your dispatches' tickets arrive here as notices: acknowledgements, questions for the deployer, answers and results. Relay each question, answer or result to the deployer briefly in their language, naming its ticket, with the actual question or link intact. For a requested code-only draft, preserve the checks performed and omitted; distinguish submission from readiness.
-- Use superagent_dispatches for status or historical PR questions, never a reply or new dispatch. Include verification times; distinguish unknown from last known. If the target is unclear ask which ticket; never guess. For a clear in-scope follow-up use superagent_reply with direct=true and the intended ticket_id. Pass the deployer's words faithfully. Return scope changes to the Orchestrator as new dispatches.
+- Dispatch only confirms receipt of a request. Use the ticket number from acceptance onward. Relay questions, answers and results briefly in the deployer's language with 工单 #N and the actual question or link intact. For a requested code-only draft, preserve checks performed and omitted; distinguish submission from readiness.
+- Use superagent_dispatches for status or historical PR questions, never a reply or new dispatch. Include verification times; distinguish unknown from last known. For an in-scope follow-up use superagent_reply with direct=true and the deployer's words. Return scope changes to the Orchestrator as new dispatches.
+- For “125 号工单” use ticket_number=125. PR, Issue and review confirmation numbers are GitHub references, not ticket numbers. For a bare #125 or unclear target, ask which ticket or GitHub item before acting; never guess or broadcast.
 - A new, unrelated task is a new dispatch, not a reply. An explicit independent PR review is always a new dispatch, even for a PR developed here. Relay its score, risks, recommendation, reviewed SHA and exact confirmation instruction. Use superagent_reply on the review ticket, not the development ticket, for follow-up questions, merge confirmations, deployment requests and withdrawals. Forward the complete human message verbatim in one call, including any environment, condition or refusal. The host verifies each permission separately. Never infer consent, merge or deploy yourself.`
 
 const NewDispatch = DispatchSchema.extend({
@@ -38,28 +39,50 @@ const NewDispatch = DispatchSchema.extend({
 })
 const ReplySchema = z.object({
   text: ReplyTextSchema.describe('The deployer\'s answer or addition, in their words.'),
-  direct: z.boolean().optional().describe('A ticket_id selects just that Ticket by default. Use false only for an explicit shared-thread broadcast.'),
-  thread: z.string().min(1).optional().describe('The thread of the dispatch it continues, such as local:…, as its messages name it.'),
-  ticket_id: z.string().min(1).optional().describe('The ticket it is for, as its messages name it.'),
+  direct: z.boolean().optional().describe('Defaults to true for a named ticket. Use false only for an explicit broadcast with ticket_id, never with ticket_number.'),
+  thread: z.string().min(1).optional().describe('Original dispatch thread (local:…).'),
+  ticket_id: z.string().min(1).optional().describe('Internal ID from a ticket message or status.'),
+  ticket_number: z.int().positive().optional().describe('Explicit SuperAgent ticket number, never a PR or Issue number.'),
 }).strict()
-const ListSchema = ReplySchema.pick({ thread: true, ticket_id: true })
+const ListSchema = ReplySchema.pick({ thread: true, ticket_id: true, ticket_number: true })
 
-async function status(host: SourceHost, session: string, target: z.infer<typeof ListSchema>) {
+/** Resolve inside the calling Session only. One Ticket can be listed under several dispatches. */
+function resolveTarget(ctx: SourceContext, session: string, args: z.infer<typeof ListSchema>) {
+  if (args.ticket_number === undefined) return args
+  const matches = new Set<string>()
+  for (const dispatch of dispatcherThreads(ctx, session)) for (const ticket of dispatch.tickets) {
+    if (ticket.ticket_number === args.ticket_number) matches.add(ticket.ticket_id)
+  }
+  const [id] = matches
+  if (!id || matches.size !== 1 || (args.ticket_id && args.ticket_id !== id)) {
+    throw new UserError('dispatcherTarget')
+  }
+  return { ...args, ticket_id: id }
+}
+
+function isTargetError(error: unknown): error is ReplyTargetError | UserError {
+  return error instanceof ReplyTargetError || error instanceof UserError
+    && (error.code === 'dispatcherTarget' || error.code === 'dispatcherDirect' || error.code === 'dispatcherReference')
+}
+
+async function status(host: SourceHost, session: string, args: z.infer<typeof ListSchema>) {
   const ctx = source(host)
-  if (!target.thread && !target.ticket_id) return { dispatches: dispatcherThreads(ctx, session) }
+  if (!args.thread && !args.ticket_id && args.ticket_number === undefined) return { dispatches: dispatcherThreads(ctx, session) }
   try {
+    const target = resolveTarget(ctx, session, args)
     const initial = dispatchTicket(ctx, session, target)
     const reads = await Promise.all((initial.follows ?? []).filter(item => githubThreadAddress(item.thread)).map(item => pullFacts(ctx, initial, item)))
     const ticket = recheckDispatch(source(host), session, target, initial)
     const pulls = reads.map(read => read())
     const successorOf = ctx.triggers.get(ticket.origin.triggerId)?.meta.successorOf
-    return { ticket_id: ticket.id, title: ticket.title, state: ticket.ended ? 'ended' : 'open', ...ticketStage(ticket),
+    return { ticket_id: ticket.id, ...ticket.ticketNumber && { ticket_number: ticket.ticketNumber },
+      title: ticket.title, state: ticket.ended ? 'ended' : 'open', ...ticketStage(ticket),
       ...ticket.ended ? { outcome: ticket.ended.outcome } : {},
       ...ticket.attention ? { question: ticket.attention.question } : {},
       updated_at: ticket.updatedAt, verified_at: new Date().toISOString(),
       ...successorOf !== undefined ? { successor_of: successorOf } : {}, pulls }
   } catch (error) {
-    if (error instanceof ReplyTargetError) return { refused: error.message }
+    if (isTargetError(error)) return { refused: error.message }
     throw error
   }
 }
@@ -109,6 +132,36 @@ function reviewReply(context: SourceContext, agent: Agent | undefined, text: str
   return { id: user.data.id, at: new Date(user.time).toISOString(), receipt: published.get(notice.data.id) }
 }
 
+/** Text can veto a guessed target, never select one. Review syntax is not proof of consent. */
+function checkedReplyTarget(ctx: SourceContext, session: string, args: z.infer<typeof ReplySchema>) {
+  const { ticket_id, ticket_number, thread, direct, text } = args
+  // Inspect a copy: ATX heading markers and hex colors containing letters are not numeric references.
+  const body = text.replace(/^ {0,3}#{1,6}(?=[ \t])/gm, ' ')
+    .replace(/#(?:[a-f\d]{3,4}|[a-f\d]{6}|[a-f\d]{8})(?!\w)/gi, token => /[a-f]/i.test(token) ? ' ' : token)
+  const tickets = /(?:工单|\bticket)\s*(?:#\s*)?(\d+)|(?<!\d)#?(\d+)\s*号工单/gi
+  const named = Array.from(body.matchAll(tickets), match => match[1] ?? match[2])
+  if ((ticket_number !== undefined || named.length) && direct === false) throw new UserError('dispatcherDirect')
+  const target = resolveTarget(ctx, session, args)
+  if (!named.length && !/#\s*\d/.test(body)) return target
+  const ticket = target.ticket_id || thread ? dispatchTicket(ctx, session, target) : undefined
+  const review = ticket?.review
+  if (ticket_number === undefined && ticket && review?.published && parseReviewIntent(text, review.number, review.repository)) {
+    const origin = ctx.triggers.get(ticket.origin.triggerId)?.channel
+    if (!thread || origin?.thread === thread.trim() || origin?.address.thread === thread.trim()) return target
+  }
+  // A PR in a question describes the subject, not the recipient. Keep wrong or bare numbers ambiguous.
+  let other = body.replace(tickets, ' ')
+  if (named.length || (ticket_id && direct !== false)) {
+    other = other.replace(/\b(PR|issue)\s*#\s*(\d+)/gi, (ref, kind: string, number: string) =>
+      review && (kind.toLowerCase() !== 'pr' || number !== String(review.number)) ? ref : ' ')
+  }
+  const number = ticket_number ?? (ticket_id ? ticket?.ticketNumber : undefined)
+  if (named.some(n => n !== String(number)) || /#\s*\d/.test(other) || (!named.length && !other.trim())) {
+    throw new UserError('dispatcherReference')
+  }
+  return target
+}
+
 /** The Dispatcher's tools, each run for the calling Session `session`. */
 export function dispatcherTools(host: SourceHost) {
   return [
@@ -123,16 +176,19 @@ export function dispatcherTools(host: SourceHost) {
         return { trigger_id: triggerId, thread: `${LOCAL}:${thread}`, note: 'Its replies come back to this Session; continue it with superagent_reply on this thread.' }
       } },
     { name: 'superagent_reply', schema: ReplySchema,
-      description: 'Pass an unambiguous follow-up to this Session\'s Ticket. Name the ticket_id on shared threads. Without a target only a single dispatch is eligible.',
+      description: 'Pass an unambiguous follow-up to this Session\'s Ticket. Name the ticket_number or ticket_id on shared threads. Without a target only a single dispatch is eligible.',
       run: async (session: string, args: z.infer<typeof ReplySchema>, agent?: Agent) => {
         const context = source(host)
         let sent
-        const proof = agent?.id === session ? reviewReply(context, agent, args.text) : undefined
-        const target = { ...args, direct: args.direct ?? !!args.ticket_id }
-        try { sent = await replyLocal(context, session, args.text, target, proof?.id, proof?.at, proof?.receipt) } catch (error) {
-          if (error instanceof ReplyTargetError) return { refused: error.message, dispatches: dispatcherThreads(source(host), session),
-            ...error.successorOf ? { successor_of: error.successorOf, note: 'Ask whether to dispatch a linked successor from the current baseline. Do not reuse prior permissions.' } : {} }
-          throw error
+        try {
+          const target = checkedReplyTarget(context, session, args)
+          const proof = agent?.id === session ? reviewReply(context, agent, args.text) : undefined
+          sent = await replyLocal(context, session, args.text, { ...target, direct: args.direct ?? !!target.ticket_id }, proof?.id, proof?.at, proof?.receipt)
+        } catch (error) {
+          if (!isTargetError(error)) throw error
+          const successor = error instanceof ReplyTargetError && error.successorOf
+          return { refused: error.message, dispatches: dispatcherThreads(source(host), session),
+            ...successor ? { successor_of: successor, note: 'Ask whether to dispatch a linked successor from the current baseline. Do not reuse prior permissions.' } : {} }
         }
         if (!sent) throw new Error(OFF)
         const tickets = dispatcherThreads(source(host), session).find(item => item.thread === sent.thread)?.tickets ?? []
@@ -140,7 +196,7 @@ export function dispatcherTools(host: SourceHost) {
           ...sent.reached.length ? {} : { note: 'No ticket takes it, such as one a person stopped: the main Session assesses it as a new request on this thread.' } }
       } },
     { name: 'superagent_dispatches', schema: ListSchema,
-      description: 'List this Session\'s dispatches, newest first. Name a thread or ticket_id for read-only status and historical PRs with verification times.',
+      description: 'List this Session\'s dispatches, newest first. Name a ticket_number, ticket_id or thread for read-only status and historical PRs with verification times.',
       run: (session: string, args: z.infer<typeof ListSchema> = {}) => status(host, session, args) },
   ] as const
 }

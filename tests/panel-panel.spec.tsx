@@ -4,9 +4,29 @@ import { act } from 'react'
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, click, type, text, field } from './fixtures/panel.tsx'
-import { server, found } from './fixtures/panel-server.ts'
+import { server, found, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
+it('labels the same number in the ticket list, search and detail without confusing it with the GitHub result', async () => {
+  const ticket = server.tickets.open[0]!
+  ticket.ticketNumber = server.ticketDetails.t1!.ticketNumber = 42
+  server.search = { tickets: [ticket], items: [], threads: [threadSummary({ key: 'github:42', source: 'github',
+    github: { kind: 'PR', number: 42 }, title: '#42 Fix login', url: 'https://github.com/acme/widgets/pull/42' }),
+    threadSummary({ key: 'github:acme/gadgets:42', source: 'github', github: { kind: 'Issue', number: 42 }, title: 'PR #7 broke this' })] }
+  await mount()
+  await click(zh['tab.execution'])
+  expect(document.querySelector('.dt-ticket .dt-open')?.textContent).toContain('#42 修复回归')
+  const search = field<HTMLInputElement>(zh.searchLabel)
+  await type(search, '#42')
+  await act(async () => search.closest('form')!.requestSubmit()); await settle()
+  const [result, github] = all('.dt-search-results .dt-open')
+  expect(result?.textContent).toBe('#42 修复回归')
+  expect(github?.textContent).toBe('PR #42 Fix login')
+  expect(all('.dt-search-results .dt-open')[2]?.textContent).toBe('Issue #42 PR #7 broke this')
+  await click(result!)
+  expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('#42 修复回归')
+})
+
 it('states why a filtered search result has no Thread instead of opening an empty one', async () => {
   const url = 'https://github.com/docs/handbook/issues/7#issuecomment-9'
   server.search = { items: [found('e9', '2026-09-20T00:00:00Z', { source: 'github', actor: { source: 'github', id: 'someone' },

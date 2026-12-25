@@ -87,7 +87,7 @@ it('backfills only repository metadata supported by the legacy GitHub thread and
   old.close()
 
   const migrated = new Store(path)
-  expect(migrated.get(KV.store.schema)).toBe(12)
+  expect(migrated.get(KV.store.schema)).toBe(SCHEMA_VERSION)
   expect(migrated.threads.list().map(({ key, meta }) => [key, meta.repository])).toEqual([
     ['github:7', 'Acme/Previous'], ['github:8', 'other/project'], ['github:9', undefined], ['github:10', null],
     ['github:11', undefined], ['github:12', undefined], ['github:13', 'acme/a'], ['github:14', null],
@@ -116,14 +116,14 @@ it('rolls back both migrations when adding a repository identity fails after the
   const db = new DatabaseSync(path)
   db.exec(`CREATE TRIGGER fail_repository BEFORE UPDATE OF value ON trigger WHEN json_type(NEW.value, '$.meta.repository') = 'text'
     BEGIN SELECT RAISE(ABORT, 'cannot add repository'); END;`)
-  expect(() => new Store(path)).toThrow(/unchanged at schema 10: its migration to schema 12 failed: the GitHub repository identities: cannot add repository/)
+  expect(() => new Store(path)).toThrow(/unchanged at schema 10: its migration to schema 13 failed: the GitHub repository identities: cannot add repository/)
   expect(db.prepare('SELECT key FROM kv ORDER BY key').all()).toEqual([{ key: 'schema' }, { key: 'settings' }])
   expect(db.prepare("SELECT value FROM kv WHERE key = 'schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare('SELECT value FROM trigger').get()!.value))).toEqual(trigger)
   db.exec('DROP TRIGGER fail_repository')
   db.close()
   const migrated = new Store(path)
-  expect(migrated.get(KV.store.schema)).toBe(12)
+  expect(migrated.get(KV.store.schema)).toBe(SCHEMA_VERSION)
   expect(migrated.triggers.get('issue')).toMatchObject({ source: 'github', meta: { repository: 'acme/previous' } })
   migrated.close()
 })
@@ -293,7 +293,7 @@ it('changes nothing when one step fails: the database stays at schema 10 as it w
     updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1', workspace: '/w/fix-1' } }
   // The current settings must validate; an invalid value aborts the migration transaction.
   schema10(path, { settings: { executor: { maxWorkers: 'many' } } }, { ticket: [ticket] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: the settings: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 13 failed: the settings: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t1'").get()!.value))).toMatchObject({ meta: { workspace: '/w/fix-1' } })
@@ -538,6 +538,162 @@ it('reads the reasons earlier versions stored in words as codes, and keeps any o
 
 const ticket10 = (id: string, fields: Record<string, unknown> = {}) => ({ id, title: 'Fix', decisionId: 'd1', channels: [], state: 'open', assignments: [],
   inputs: [], undelivered: [], summary: '', createdAt: '1', updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1' }, ...fields })
+it.each([10, 11, 12])('numbers all schema %i tickets after conversion, by instant then full ID, without changing list order', version => {
+  const path = join(directory, 'numbers.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL)`)
+  db.prepare('INSERT INTO kv VALUES (?,?)').run('schema', String(version))
+  const add = (id: string, createdAt?: string, extra = {}) => {
+    const { state, summary, meta, ...common } = ticket10(id)
+    const origin = { triggerId: `dispatcher-${id}`, triggerIds: [`dispatcher-${id}`] }
+    const row = { ...common, createdAt, ...version === 10 ? { state, summary, meta: { ...meta, sourceTriggerId: origin.triggerId } } : { origin }, ...extra }
+    db.prepare('INSERT INTO ticket VALUES (?,?)').run(id, JSON.stringify(row, null, 1))
+  }
+  add('z', '2026-02-30T00:00:00Z')
+  add('same-time-b', '2026-09-01T00:00:00Z')
+  add('later', '2026-09-01T00:00:00.001Z')
+  add('a')
+  add('same-time-a', '2026-09-01T08:00:00+08:00')
+  add('oldest', '2026-09-01T07:59:59+08:00', { state: 'ended', ended: { at: 'end', by: 'human', outcome: 'stopped' } })
+  const original = db.prepare('SELECT id, value FROM ticket ORDER BY rowid').all()
+  db.close()
+  const store = new Store(path)
+  expect(store.get(KV.store.schema)).toBe(13)
+  expect(store.numbering).toEqual({ backfilled: 6, invalidCreatedAt: 2 })
+  const migrated = store.tickets.list()
+  expect(migrated.map(t => [t.id, t.ticketNumber])).toEqual([['oldest', 1], ['same-time-a', 2], ['a', 5], ['later', 4], ['same-time-b', 3], ['z', 6]])
+  expect(migrated[0]).toMatchObject({ ended: { outcome: 'stopped' }, origin: { triggerId: 'dispatcher-oldest' } })
+  if (version !== 10) expect(store.db.prepare('SELECT id, value FROM ticket ORDER BY rowid').all()).toEqual(original)
+  expect(store.receipts.waiting()).toEqual([])
+  store.close()
+  const reopened = new Store(path)
+  expect(reopened.numbering).toEqual({ backfilled: 0, invalidCreatedAt: 0 })
+  expect(reopened.tickets.list()).toEqual(migrated)
+  reopened.tickets.save({ ...migrated[0]!, id: 'next' })
+  expect(reopened.tickets.get('next')?.ticketNumber).toBe(7)
+  reopened.close()
+})
+it('orders sub-millisecond instants by every fractional digit, breaking equal instants and invalid times by ID', () => {
+  const path = join(directory, 'precise.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO kv VALUES ('schema', '12');
+    CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL)`)
+  const add = (id: string, createdAt?: string) => db.prepare('INSERT INTO ticket VALUES (?,?)').run(id, JSON.stringify({ id, createdAt }))
+  add('z', 'invalid')
+  add('t1', '2026-09-01T00:00:00.0009Z')
+  add('t3', '2026-09-01T00:00:00.0001Z')
+  add('t2', '2026-09-01T08:00:00.00010000+08:00')
+  add('t0', '2026-09-01T00:00:00.00010000000000000001Z')
+  add('a')
+  db.close()
+  const store = new Store(path)
+  expect(store.numbering).toEqual({ backfilled: 6, invalidCreatedAt: 2 })
+  expect(store.tickets.list().map(t => [t.id, t.ticketNumber])).toEqual([['a', 5], ['t0', 3], ['t2', 1], ['t3', 2], ['t1', 4], ['z', 6]])
+  store.close()
+})
+it.each(['abort', 'ignore'])('rolls back all migrations if a later number cannot be assigned (%s), then resumes above the high-water mark', failure => {
+  const path = join(directory, 'rollback.sqlite')
+  lastSchema10(path)
+  const db = new DatabaseSync(path)
+  for (const id of ['b', 'a']) db.prepare('INSERT INTO ticket VALUES (?,?)').run(id, JSON.stringify(ticket10(id)))
+  db.exec(`CREATE TABLE ticket_number (number INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL UNIQUE REFERENCES ticket(id));
+    INSERT INTO ticket_number VALUES (37, 't1'), (58, 'b'); DELETE FROM ticket_number WHERE number = 58;
+    CREATE TRIGGER fail_number BEFORE INSERT ON ticket_number WHEN NEW.ticket_id = 'b' AND EXISTS (SELECT 1 FROM ticket_number WHERE ticket_id = 'a')
+    BEGIN SELECT RAISE(${failure === 'abort' ? "ABORT, 'cannot number'" : 'IGNORE'}); END`)
+  const snapshot = () => ['kv', 'ticket', 'ticket_number', 'sqlite_sequence', 'outbox', 'thread', 'trigger', 'sqlite_master']
+    .map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all())
+  const before = snapshot()
+  expect(() => new Store(path)).toThrow(/unchanged at schema 10: its migration to schema 13 failed: the ticket numbers/)
+  expect(snapshot()).toEqual(before)
+  db.exec('DROP TRIGGER fail_number')
+  db.close()
+  const store = new Store(path)
+  expect(store.numbering).toEqual({ backfilled: 2, invalidCreatedAt: 2 })
+  expect(store.tickets.list().map(item => [item.id, item.ticketNumber])).toEqual([['a', 59], ['b', 60], ['t1', 37]])
+  expect(store.receipts.waiting().map(item => item.id)).toEqual(['reply-1'])
+  store.close()
+  const reopened = new Store(path)
+  reopened.tickets.save({ ...reopened.tickets.get('t1')!, id: 'next' })
+  expect(reopened.tickets.get('next')?.ticketNumber).toBe(61)
+  reopened.close()
+})
+it('does not associate a permanent number with a different Ticket ID in the stored body', () => {
+  const path = join(directory, 'inconsistent.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO kv VALUES ('schema', '12');
+    CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO ticket VALUES ('first', '{"id":"second"}')`)
+  expect(() => new Store(path)).toThrow(/ticket numbers.*first/)
+  expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '12' })
+  expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name='ticket_number'").get()).toBeUndefined()
+  db.exec(`CREATE TABLE ticket_number (number INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL UNIQUE);
+    INSERT INTO ticket_number VALUES (17, 'first')`)
+  expect(() => new Store(path)).toThrow(/ticket numbers.*first/)
+  expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '12' })
+  db.close()
+})
+it.each([12, 13])('rejects a shadowed allocation trigger on schema %i and safely retries after repair', version => {
+  const path = join(directory, 'trigger.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO kv VALUES ('schema', '${version}');
+    CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO ticket VALUES ('t1', '{"id":"t1"}');
+    CREATE TABLE ticket_number (number INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL);
+    CREATE TRIGGER number_new_ticket AFTER INSERT ON ticket BEGIN SELECT 1; END`)
+  const snapshot = () => ['kv', 'ticket', 'ticket_number', 'sqlite_sequence', 'sqlite_master']
+    .map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all())
+  const before = snapshot()
+  expect(() => new Store(path)).toThrow(/ticket numbers.*number_new_ticket/)
+  expect(snapshot()).toEqual(before)
+  db.exec('DROP TRIGGER number_new_ticket')
+  db.close()
+  const store = new Store(path)
+  const original = store.tickets.get('t1')!
+  expect(original.ticketNumber).toBe(1)
+  store.tickets.save({ ...original, id: 't2' })
+  expect(store.tickets.get('t2')?.ticketNumber).toBe(2)
+  store.close()
+})
+
+it.each([
+  ['INDEX ticket_number_by_ticket ON ticket_number(ticket_id)', 't1'],
+  ['UNIQUE INDEX ticket_number_by_ticket ON ticket_number(ticket_id) WHERE number > 5', 't1'],
+  ['UNIQUE INDEX ticket_number_by_ticket ON ticket_number(number)', 't1'],
+  ['UNIQUE INDEX ticket_number_by_ticket ON ticket_number(ticket_id, number)', 't1'],
+  ['UNIQUE INDEX ticket_number_by_ticket ON ticket_number(ticket_id || number)', 't1'],
+  ['UNIQUE INDEX ticket_number_by_ticket ON ticket(id)', 't1'],
+  ['UNIQUE INDEX ticket_number_by_ticket ON ticket_number(ticket_id COLLATE NOCASE)', 't2'],
+])('refuses a misleading number index without changing the old database: %s', (definition, secondId) => {
+  const path = join(directory, 'index.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO kv VALUES ('schema', '12');
+    CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO ticket VALUES ('t1', '{"id":"t1"}'), ('t2', '{"id":"t2"}');
+    CREATE TABLE ticket_number (number INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL);
+    CREATE ${definition}; INSERT INTO ticket_number VALUES (4, 't1'), (5, '${secondId}')`)
+  const snapshot = () => ['kv', 'ticket', 'ticket_number', 'sqlite_sequence', 'sqlite_master']
+    .map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all())
+  const before = snapshot()
+  expect(() => new Store(path)).toThrow(/unchanged at schema 12.*ticket_number_by_ticket/)
+  expect(snapshot()).toEqual(before)
+  db.close()
+})
+it.each([
+  ['duplicate number', "(5, 't1'), (5, 't2')"],
+  ['duplicate ticket', "(5, 't1'), (6, 't1')"],
+  ['orphan', "(5, 'missing')"],
+  ['invalid number', "(0, 't1')"],
+])('refuses a conflicting ticket mapping (%s) instead of publishing changed numbers', (_reason, rows) => {
+  const path = join(directory, 'conflict.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO kv VALUES ('schema', '12');
+    CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE ticket_number (number INTEGER, ticket_id TEXT); INSERT INTO ticket_number VALUES ${rows}`)
+  for (const id of ['t1', 't2']) db.prepare('INSERT INTO ticket VALUES (?,?)').run(id, JSON.stringify({ id }))
+  const before = db.prepare('SELECT * FROM ticket_number').all()
+  expect(() => new Store(path)).toThrow(/unchanged at schema 12: its migration to schema 13 failed: the ticket numbers/)
+  expect(db.prepare('SELECT * FROM ticket_number').all()).toEqual(before)
+  expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '12' })
+  db.close()
+})
 /** Populate `trigger_thread` rows for `triggers` as schema 10 did on save. */
 function indexed(path: string, triggers: { id: string; at: string; threads: { source: string; id: string }[] }[]): void {
   const db = new DatabaseSync(path)
@@ -567,7 +723,7 @@ it('names the ticket it stopped at when a ticket does not read, and leaves the d
   const path = join(directory, 'db.sqlite')
   const { inputs: _inputs, ...broken } = ticket10('t9')
   schema10(path, {}, { ticket: [broken] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: ticket t9: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 13 failed: ticket t9: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t9'").get()!.value))).toEqual(broken)

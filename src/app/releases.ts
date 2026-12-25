@@ -93,9 +93,10 @@ export class Releases {
       throw refusal('Deployment intent not verified')
     }
   }
-  private notice(triggerId: string, id: string, text: string): void {
+  private notice(triggerId: string, id: string, text: string, ticketId?: string): void {
     const channel = this.host.store.triggers.get(triggerId)?.channel
-    if (channel) this.host.github.notify({ id: key('release-notice', triggerId, id), channel, kind: 'notice', sourceOnly: true, text })
+    if (channel) this.host.github.notify({ id: key('release-notice', triggerId, id), channel, kind: 'notice', sourceOnly: true, text,
+      ...channel.source === 'local' && ticketId && { ticketId } })
   }
   private consume(): void {
     const { store } = this.host
@@ -119,7 +120,7 @@ export class Releases {
               receipt: published.receipt, triggerId, sha: published.sha, target: intent.deploy })
             result = grant.ok ? 'authorized' : grant.reason
             if (grant.ok) this.record(this.ledger.get(grant.id)!)
-            if (!grant.ok) this.notice(triggerId, result, `${repository}#${number}：${rejected[result] ?? '未获部署授权。'}`)
+            if (!grant.ok) this.notice(triggerId, result, `${repository}#${number}：${rejected[result] ?? '未获部署授权。'}`, ticketId)
           } else {
             // A superseding report must not hide an earlier grant from a withdrawal in this conversation.
             for (const prior of conversationReviews(store, reply, number)) {
@@ -128,7 +129,7 @@ export class Releases {
             result = 'revoked'
           }
         } catch {
-          this.notice(triggerId, 'storage', '部署授权暂时无法保存，已保留请求并暂停相关操作。请管理员检查本地存储。')
+          this.notice(triggerId, 'storage', '部署授权暂时无法保存，已保留请求并暂停相关操作。请管理员检查本地存储。', ticketId)
           throw new Error('Deployment authorization storage unavailable')
         }
       }
@@ -265,7 +266,8 @@ export class Releases {
         other.id !== r.id && other.executionId === r.executionId && other.status !== 'cancelled')
       if (task && !task.ended && !shared) engine.report(task.id, { state: r.status === 'succeeded' ? 'ready' : 'dropped', summary: text })
       if (r.status === 'succeeded') recordDeployment(store, engine, r)
-      this.notice(r.triggerId, r.id, text)
+      // A shared execution may belong to another Dispatcher. Only identify its task to the originating grant.
+      this.notice(r.triggerId, r.id, text, task && task.origin.triggerId === r.triggerId ? task.id : r.ticketId)
     })
     const receipt = store.receipts.get(receiptId)
     if (!receipt || receipt.status === 'pending') return

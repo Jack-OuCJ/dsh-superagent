@@ -42,6 +42,87 @@ const ticket = (id: string, state: 'open' | 'ended', assignments: Pick<Assignmen
   channels: [], assignments: assignments.map((item, index) => ({ id: `${id}-${index}`, createdAt: '', ...item })), inputs: [],
   ...state === 'ended' ? { ended: { at: '', by: 'executor' as const, reason: 'closed', outcome: 'closed' as const } } : {},
   undelivered, createdAt: '', updatedAt: '', origin: { triggerId: '', triggerIds: [] } })
+it('assigns a permanent number on first save only, never on trigger arrival or a failed transaction', () => {
+  const path = join(directory, 'numbers.sqlite')
+  const store = new Store(path)
+  for (const repo of [new MemoryRepositories(), store] as Repositories[]) {
+    repo.triggers.save({ id: 'request', source: 'local', threads: [], actor: { source: 'local', id: 'a' }, human: true, at: '', text: 'do it', meta: {} })
+    const first = ticket('first', 'open', [{ state: 'running' }])
+    repo.tickets.save({ ...first, ticketNumber: 999 })
+    expect(repo.tickets.get('first')).toEqual({ ...first, ticketNumber: 1 })
+    expect(() => repo.atomic(() => {
+      repo.tickets.save(ticket('aborted', 'open', []))
+      repo.tickets.save(ticket('first', 'ended', []))
+      throw new Error('cancelled')
+    })).toThrow('cancelled')
+    expect(repo.tickets.get('aborted')).toBeUndefined()
+    expect(repo.tickets.get('first')).toEqual({ ...first, ticketNumber: 1 })
+    repo.tickets.save(ticket('first', 'ended', []))
+    repo.tickets.save({ ...first, ticketNumber: 23 })
+    repo.tickets.save(ticket('successor', 'ended', []))
+    expect(repo.tickets.list().map(item => [item.id, item.ticketNumber])).toEqual([['successor', 2], ['first', 1]])
+    expect(repo.tickets.open()).toEqual([{ ...first, ticketNumber: 1 }])
+    expect(repo.tickets.active()).toEqual([{ ...first, ticketNumber: 1 }])
+  }
+  expect(store.db.prepare('SELECT value FROM ticket WHERE id = ?').get('first')?.value).toBe(JSON.stringify(ticket('first', 'open', [{ state: 'running' }])))
+  store.close()
+  const again = new Store(path)
+  expect(again.tickets.get('first')?.ticketNumber).toBe(1)
+  again.tickets.save(ticket('later', 'open', []))
+  expect(again.tickets.get('later')?.ticketNumber).toBe(3)
+  again.close()
+})
+it('never commits a new Ticket or announces it if its number cannot be saved', () => {
+  const store = new Store(join(directory, 'db.sqlite'))
+  store.db.exec(`CREATE TRIGGER skip_number BEFORE INSERT ON ticket_number BEGIN SELECT RAISE(IGNORE); END`)
+  const published: string[] = []
+  expect(() => store.atomic(() => {
+    store.afterCommit(() => { published.push('new') })
+    store.tickets.save(ticket('new', 'open', []))
+  })).toThrow(/number/)
+  expect(published).toEqual([])
+  expect(store.tickets.list()).toEqual([])
+  store.db.exec('DROP TRIGGER skip_number')
+  store.tickets.save(ticket('new', 'open', []))
+  expect(store.tickets.get('new')?.ticketNumber).toBe(1)
+  store.close()
+})
+it('fills missing numbers past the committed upper bound but refuses a lost numbering table on restart', () => {
+  const path = join(directory, 'damaged.sqlite')
+  const store = new Store(path)
+  store.tickets.save(ticket('first', 'open', []))
+  store.tickets.save(ticket('second', 'ended', []))
+  store.db.exec("DELETE FROM ticket_number WHERE ticket_id = 'second'")
+  store.close()
+  const reopened = new Store(path)
+  expect(reopened.tickets.list().map(item => item.ticketNumber)).toEqual([3, 1])
+  expect(reopened.numbering).toEqual({ backfilled: 1, invalidCreatedAt: 1 })
+  reopened.db.exec('DROP TABLE ticket_number')
+  reopened.close()
+  expect(() => new Store(path)).toThrow(/ticket numbers/)
+})
+it('projects the same number for review and originating tickets without expanding ended history', () => {
+  const store = new Store(join(directory, 'db.sqlite'))
+  store.triggers.save({ id: 'request', source: 'local', threads: [{ source: 'local', id: 'x' }], actor: { source: 'local', id: 'a' }, human: true, at: '', text: 'do it', meta: {} })
+  const origin = { triggerId: 'request', triggerIds: ['request'] }
+  const review = { ...ticket('review', 'open', []), origin, review: { number: 199, repository: 'a/b' } }
+  const ended = { ...ticket('done', 'ended', []), origin }
+  store.tickets.save(review)
+  store.tickets.save(ended)
+  expect(store.tickets.reviews(199)).toEqual([{ ...review, ticketNumber: 1 }])
+  const current = { id: 'review', triggerId: 'request', ticket: { ...review, ticketNumber: 1 } }
+  const past = { id: 'done', triggerId: 'request' }
+  expect(store.read.originatingTickets(['local:x'], false)).toEqual([current, past])
+  expect(store.read.originatingTickets(['local:x'], true)).toEqual([current, { ...past, ticket: { ...ended, ticketNumber: 2 } }])
+  // A damaged association must never project a stale JSON number or #0.
+  store.db.exec(`UPDATE ticket SET value = json_set(value, '$.ticketNumber', 1) WHERE id = 'done'`)
+  expect(store.tickets.get('done')?.ticketNumber).toBe(2)
+  store.db.exec("DELETE FROM ticket_number WHERE ticket_id = 'done'")
+  expect(() => store.tickets.get('done')).toThrow(/number/)
+  expect(() => store.read.originatingTickets(['local:x'], true)).toThrow(/number/)
+  expect(store.read.originatingTickets(['local:x'], false)).toEqual([current, past])
+  store.close()
+})
 const thread = (id: string, source: string, fields: Partial<Thread> = {}): Thread =>
   ({ key: `${source}:${id}`, ref: { source, id }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {}, ...fields })
 const ids = (items: { id?: string; key?: string }[]) => items.map(item => item.id ?? item.key).sort()
@@ -77,7 +158,7 @@ it('adds the working sets to a database that predates them, from the rows it hol
   const db = new DatabaseSync(path)
   db.exec(`CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE ticket (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE thread (key TEXT PRIMARY KEY, value TEXT NOT NULL)`)
-  db.prepare('INSERT INTO kv VALUES (?,?)').run('schema', String(SCHEMA_VERSION))
+  db.prepare('INSERT INTO kv VALUES (?,?)').run('schema', '12')
   db.prepare('INSERT INTO ticket VALUES (?,?)').run('t', JSON.stringify(ticket('t', 'open', [{ state: 'running' }])))
   db.prepare('INSERT INTO thread VALUES (?,?)').run('github:1', JSON.stringify(thread('1', 'github', { pending: ['a'], subscriptions: ['t'] })))
   db.close()
@@ -207,7 +288,7 @@ it('replaces a working-set column an earlier build defined otherwise, and drops 
     ALTER TABLE ticket ADD COLUMN open INTEGER AS (CASE WHEN value ->> '$.state' = 'open' THEN 1 END);
     ALTER TABLE ticket ADD COLUMN ref TEXT AS (nullif(value ->> '$.assignments[#-1].ref', ''));
     CREATE INDEX ticket_open ON ticket(open) WHERE open IS NOT NULL; CREATE INDEX ticket_ref ON ticket(ref) WHERE ref IS NOT NULL`)
-  db.prepare('INSERT INTO kv VALUES (?,?)').run('schema', String(SCHEMA_VERSION))
+  db.prepare('INSERT INTO kv VALUES (?,?)').run('schema', '12')
   db.prepare('INSERT INTO ticket (id, value) VALUES (?,?)').run('t', JSON.stringify(ticket('t', 'open', [{ state: 'running' }])))
   db.close()
   const store = new Store(path)

@@ -10,7 +10,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { ticketCard } from '../src/app/cards.ts'
 import { Commands } from '../src/infra/commands.ts'
-import { key } from '../src/core/index.ts'
+import { key, USER_ERRORS } from '../src/core/index.ts'
 import { observePull } from '../src/sources/github-pull.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { DISPATCHER_PRESET, DISPATCHER_PROMPT, apply as applyDispatcher } from '../src/dispatcher.ts'
@@ -104,12 +104,13 @@ it('runs a dispatch end to end in its Dispatcher Session: question, answer on th
   expect(h.runtime.engine.candidate(ticket.triggerId)).toBeUndefined()
   // The acknowledgement goes into the Dispatcher's history without waking it; nothing reaches the main Session.
   expect(a.injected()).toEqual([expect.stringContaining('On it: Fix the footer.')])
+  expect(a.injected()[0]).toContain('已创建工单 #1 · Fix the footer')
   expect(a.woken()).toEqual([])
   expect(mainInjected()).toEqual([])
 
   await ask(ticket, 'Desktop too?')
-  expect(await a.list({ thread: ticket.thread })).toMatchObject({ stage: 'person', action: 'answer', question: 'Desktop too?' })
-  expect(a.woken()).toEqual([expect.stringMatching(new RegExp(`^dsh-superagent ticket ${ticket.ticketId} reply on thread ${ticket.thread} “Fix the footer”:\\n\\nDesktop too\\?`))])
+  expect(await a.list({ thread: ticket.thread })).toMatchObject({ ticket_number: 1, stage: 'person', action: 'answer', question: 'Desktop too?' })
+  expect(a.woken()).toEqual([expect.stringMatching(new RegExp(`^dsh-superagent ticket ${ticket.ticketId} reply on thread ${ticket.thread} “工单 #1 · Fix the footer”:\\n\\nDesktop too\\?`))])
   expect(a.woken()[0]).toContain(`superagent_reply (thread ${ticket.thread})`)
 
   // The deployer answers in place; it reaches the same ticket's worker, opens no ticket and starts no Eval.
@@ -118,7 +119,7 @@ it('runs a dispatch end to end in its Dispatcher Session: question, answer on th
   const answer = await a.reply({ text: 'Yes, desktop too.' })
   await h.runtime.idle()
   expect(answer).toEqual({ trigger_id: expect.any(String), thread: ticket.thread,
-    delivered_to: [{ ticket_id: ticket.ticketId, title: 'Fix the footer', state: 'open', question: 'Desktop too?' }] })
+    delivered_to: [{ ticket_id: ticket.ticketId, ticket_number: 1, title: 'Fix the footer', state: 'open', question: 'Desktop too?' }] })
   expect(h.relays(ticket.worker)).toEqual([expect.objectContaining({ trigger_id: answer.trigger_id, text: 'Yes, desktop too.' })])
   expect(h.runtime.store.triggers.disposition(answer.trigger_id as string)).toMatchObject({ fanout: [ticket.ticketId] })
   expect(h.candidates()).toEqual([])
@@ -131,11 +132,33 @@ it('runs a dispatch end to end in its Dispatcher Session: question, answer on th
     .toEqual({ status: 'sent' })
   await h.runtime.sendReplies()
   expect(a.injected().at(-1)).toContain('On it: desktop too.')
+  expect(a.woken().at(-1)).toContain('工单 #1 · Fix the footer')
   expect(a.woken().at(-1)).toContain('PR #7 is ready for review.')
   expect(mainInjected()).toEqual([])
 })
 
-it('reads a running ticket by ID or thread without changing it or starting work', async () => {
+it('numbers each ticket in a batch only after acceptance and delivers separate receipts', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const titles = ['Footer', 'Header']
+  const requests = await Promise.all(titles.map(title => a.dispatch({ title, body: 'Please fix.' })))
+  await h.runtime.idle()
+  for (const request of requests) expect(request).not.toHaveProperty('ticket_number')
+  expect(a.injected()).toEqual([])
+  await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: requests.map((request, i) => ({
+    kind: 'accept', trigger_id: request.trigger_id, title: titles[i], session_title: titles[i], worktree_name: titles[i]!.toLowerCase(),
+    branch: `fix/${titles[i]!.toLowerCase()}`, acknowledgement: `Accepted ${titles[i]}.`,
+  })) })
+  await h.runtime.idle(); await h.runtime.sendReplies()
+  expect(a.injected()).toHaveLength(2)
+  for (const number of [1, 2]) {
+    const ticket = await a.list({ ticket_number: number })
+    expect(titles).toContain(ticket.title)
+    expect(a.injected()).toContainEqual(expect.stringContaining(`已创建工单 #${number} · ${ticket.title}`))
+  }
+})
+
+it('reads a running ticket by number, ID or thread without changing it or starting work', async () => {
   await installLocal()
   const a = await dispatcher('dispatcher-a')
   const { ticketId, thread } = await dispatched(a, 'Fix footer')
@@ -144,8 +167,8 @@ it('reads a running ticket by ID or thread without changing it or starting work'
   const original = triggers()
   h.deliveries.mockClear()
   expect(await a.list({})).toMatchObject({ dispatches: [{ thread, tickets: [{ ticket_id: ticketId }] }] })
-  for (const target of [{ ticket_id: ticketId }, { thread }]) {
-    expect(await a.list(target)).toStrictEqual({ ticket_id: ticketId, title: 'Fix footer', state: 'open', stage: 'working',
+  for (const target of [{ ticket_id: ticketId }, { thread }, { ticket_number: 1 }]) {
+    expect(await a.list(target)).toStrictEqual({ ticket_id: ticketId, ticket_number: 1, title: 'Fix footer', state: 'open', stage: 'working',
       updated_at: expect.any(String), verified_at: expect.any(String), pulls: [] })
   }
   await h.runtime.idle()
@@ -191,7 +214,7 @@ it('reads verified historical status and PR in the original Session after cleanu
   expect(directory.startsWith(join(h.directory, 'work') + sep) && directory.endsWith(t.ticketId.slice(0, 12))).toBe(true)
   expect(existsSync(removed)).toBe(false)
   renameSync(directory, removed)
-  for (const target of [{ ticket_id: t.ticketId }, { thread: t.thread }]) {
+  for (const target of [{ ticket_id: t.ticketId }, { thread: t.thread }, { ticket_number: 1 }]) {
     expect(await b.list(target)).toEqual({ refused: expect.any(String) })
     const status = await a.list(target)
     expect(status).toMatchObject({ ticket_id: t.ticketId, state: 'ended', outcome: 'merged', updated_at: expect.any(String), verified_at: expect.any(String),
@@ -401,7 +424,7 @@ it('keeps two Dispatchers apart: each gets only its own tickets\' messages and m
   expect(await b.reply({ text: 'x', ticket_id: first.ticketId })).toMatchObject({ refused: `Ticket ${first.ticketId} follows no dispatch of this Session` })
   expect(h.runtime.store.read.triggers({ source: LOCAL }, 0, 50).items.length).toBe(triggers)
   expect(await a.list({})).toEqual({ dispatches: [{ thread: first.thread, title: 'Fix the footer', trigger_id: first.triggerId,
-    tickets: [{ ticket_id: first.ticketId, title: 'Fix the footer', state: 'open', question: 'Desktop too?' }] }] })
+    tickets: [{ ticket_id: first.ticketId, ticket_number: 1, title: 'Fix the footer', state: 'open', question: 'Desktop too?' }] }] })
 })
 
 it('locates a reply among one Dispatcher\'s dispatches by thread or ticket, and refuses to guess between several', async () => {
@@ -489,6 +512,110 @@ it('asks which Ticket on a shared thread and delivers a direct follow-up only to
   expect(h.relays(second.worker).map(item => item.text)).toEqual(['Header too.'])
 })
 
+it('keeps numbered replies direct across shared threads and refuses inconsistent selectors', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const first = await dispatched(a, 'Fix footer'), second = await dispatched(a, 'Fix header')
+  h.runtime.context(LOCAL_KIND).tickets.bindThread(second.ticketId, { source: LOCAL, id: first.thread.slice('local:'.length) }, false)
+  h.deliveries.mockClear()
+  const text = '2 号工单，继续修复。'
+  const { dispatches } = await a.list({})
+  for (const [selector, code] of [
+    [{ direct: false }, 'dispatcherDirect'],
+    [{ ticket_id: first.ticketId }, 'dispatcherTarget'],
+    [{ text: '工单 #1 继续' }, 'dispatcherReference'],
+  ] as const) {
+    const result = await a.reply({ text, ticket_number: 2, ...selector })
+    expect(result).toStrictEqual({ refused: expect.any(String), dispatches })
+    expect(USER_ERRORS[code]).toEqual(['refused', result.refused])
+  }
+  expect(await a.reply({ text: '继续。', ticket_number: 1, thread: second.thread })).toHaveProperty('refused')
+  expect(await a.list({ ticket_number: 2, ticket_id: first.ticketId })).toStrictEqual({ refused: USER_ERRORS.dispatcherTarget[1] })
+  const answer = await a.reply({ text, ticket_number: 2, thread: first.thread })
+  expect(answer.delivered_to).toEqual([expect.objectContaining({ ticket_id: second.ticketId, ticket_number: 2 })])
+  await h.runtime.idle()
+  expect(h.relays(first.worker)).toEqual([])
+  expect(h.relays(second.worker).map(item => item.text)).toEqual([text])
+  expect(h.candidates()).toEqual([])
+})
+
+it('checks numbered text even with just a ticket ID and never broadcasts it', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const first = await dispatched(a, 'Fix footer'), second = await dispatched(a, 'Fix header')
+  h.runtime.context(LOCAL_KIND).tickets.bindThread(second.ticketId, { source: LOCAL, id: first.thread.slice('local:'.length) }, false)
+  h.deliveries.mockClear()
+  const before = h.runtime.store.read.triggers({ source: LOCAL }, 0, 50).items
+  for (const text of ['2 号工单继续', '工单 #2 继续', 'Ticket #2', '继续 #1', '工单 #1 和 #2', '工单 #1 和 2 号工单', '确认合并 #1']) {
+    for (const direct of [undefined, false]) {
+      expect.soft(await a.reply({ text, ticket_id: first.ticketId, direct }), text).toHaveProperty('refused')
+    }
+  }
+  expect(await a.reply({ text: '1 号工单继续', ticket_id: first.ticketId, direct: false })).toHaveProperty('refused')
+  expect(h.runtime.store.read.triggers({ source: LOCAL }, 0, 50).items).toEqual(before)
+  const text = '2 号工单继续'
+  const sent = await a.reply({ text, thread: first.thread, ticket_id: second.ticketId })
+  expect(sent.delivered_to).toMatchObject([{ ticket_id: second.ticketId, ticket_number: 2 }])
+  await h.runtime.idle()
+  expect(h.relays(first.worker)).toEqual([])
+  expect(h.relays(second.worker).map(item => item.text)).toEqual([text])
+  expect(h.candidates()).toEqual([])
+})
+
+it('asks for clarification instead of treating a bare number, GitHub reference or merge instruction as a ticket target', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  h.deliveries.mockClear()
+  const before = h.runtime.store.read.triggers({ source: LOCAL }, 0, 50).items
+  for (const ticket_number of [0, 1.5, Number.MAX_SAFE_INTEGER + 1, 'PR #1', '#1']) {
+    await expect(a.list({ ticket_number })).rejects.toThrow(/ticket_number/)
+    await expect(a.reply({ ticket_number, text: '继续。' })).rejects.toThrow(/ticket_number/)
+  }
+  for (const text of ['继续 #1', 'PR #1', 'Issue #1', '确认合并 #1 并部署到测试环境', '回复工单 #10', '10 号工单继续', '工单 #1 和 #10 都继续']) {
+    expect(await a.reply({ text })).toHaveProperty('refused')
+    expect(await a.reply({ text, ticket_number: 1 })).toHaveProperty('refused')
+  }
+  expect(h.runtime.store.read.triggers({ source: LOCAL }, 0, 50).items).toEqual(before)
+  const text = '工单 #1：请核对 PR #1。'
+  const sent = await a.reply({ text, ticket_number: 1 })
+  expect(sent.delivered_to).toMatchObject([{ ticket_id: t.ticketId, ticket_number: 1 }])
+  await h.runtime.idle()
+  expect(h.relays(t.worker).map(item => item.text)).toEqual([text])
+})
+
+it('keeps explicitly labelled GitHub references in a direct ID reply without selecting by PR or Issue number', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const first = await dispatched(a, 'Fix footer'), second = await dispatched(a, 'Fix header')
+  h.runtime.context(LOCAL_KIND).tickets.bindThread(second.ticketId, { source: LOCAL, id: first.thread.slice('local:'.length) }, false)
+  h.deliveries.mockClear()
+  const text = '请核对 PR #2 是否修复了 Issue #42。'
+  expect(await a.reply({ text, ticket_id: first.ticketId, direct: false })).toHaveProperty('refused')
+  for (const ambiguous of ['PR #2', 'Issue #42', `${text} 继续 #2`]) {
+    expect(await a.reply({ text: ambiguous, ticket_id: first.ticketId })).toHaveProperty('refused')
+  }
+  const sent = await a.reply({ text, ticket_id: first.ticketId })
+  expect(sent.delivered_to).toMatchObject([{ ticket_id: first.ticketId, ticket_number: 1 }])
+  await h.runtime.idle()
+  expect(h.relays(first.worker).map(item => item.text)).toEqual([text])
+  expect(h.relays(second.worker)).toEqual([])
+})
+
+it('delivers colors and numeric Markdown headings verbatim without hiding a second target', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  h.deliveries.mockClear()
+  const messages = ['工单 #1：颜色改为 #123abc', '# 2. 验收范围\n\n## 3 个尺寸\n保留间距。']
+  for (const text of messages) {
+    expect.soft(await a.reply({ text, ticket_number: 1 })).toMatchObject({ delivered_to: [{ ticket_id: t.ticketId }] })
+    expect(await a.reply({ text: `${text} 继续 #123`, ticket_id: t.ticketId })).toHaveProperty('refused')
+  }
+  await h.runtime.idle()
+  expect(h.relays(t.worker).map(item => item.text)).toEqual(messages)
+})
+
 it('does not disclose a foreign subscription or let reassessment attach across Dispatcher Sessions', async () => {
   await installLocal()
   const a = await dispatcher('dispatcher-a'), b = await dispatcher('dispatcher-b')
@@ -498,6 +625,13 @@ it('does not disclose a foreign subscription or let reassessment attach across D
   h.deliveries.mockClear()
   expect(JSON.stringify(await a.list({}))).not.toContain('Hidden')
   expect(await a.list({ ticket_id: foreign.ticketId })).toMatchObject({ refused: expect.any(String) })
+  const missing = await a.list({ ticket_number: 999 })
+  expect(missing).toEqual({ refused: expect.any(String) })
+  expect(await a.list({ ticket_number: 2 })).toStrictEqual(missing)
+  const reply = await a.reply({ text: 'Continue.', ticket_number: 2 })
+  expect(reply).toHaveProperty('refused')
+  expect(reply).toStrictEqual(await a.reply({ text: 'Continue.', ticket_number: 999 }))
+  expect(JSON.stringify(reply)).not.toContain('Hidden')
   const refusal = await a.reply({ text: 'Continue.', ticket_id: foreign.ticketId })
   expect(refusal).toMatchObject({ refused: expect.any(String) })
   expect(JSON.stringify(refusal)).not.toContain('Hidden')
@@ -506,6 +640,27 @@ it('does not disclose a foreign subscription or let reassessment attach across D
   await h.runtime.idle()
   await expect(h.route({ kind: 'attach', trigger_id: fresh.trigger_id, ticket_id: foreign.ticketId })).rejects.toThrow(/Dispatcher/)
   expect(h.relays(foreign.worker)).toEqual([])
+})
+
+it('keeps numbered and ID access equivalent when a Dispatcher unsubscribes', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a')
+  const t = await dispatched(a, 'Fix footer')
+  expect(h.runtime.engine.unsubscribe(t.thread)).toBe(true)
+  h.deliveries.mockClear()
+  const targets = [{ ticket_id: t.ticketId }, { ticket_number: 1 }]
+  for (const target of targets) {
+    expect(await a.list(target)).toMatchObject({ ticket_id: t.ticketId, ticket_number: 1, state: 'open' })
+    expect(await a.reply({ ...target, text: 'Continue.' })).toHaveProperty('refused')
+  }
+  h.runtime.engine.stopTicket(t.ticketId)
+  for (const target of targets) {
+    expect(await a.list(target)).toHaveProperty('refused')
+    expect(await a.reply({ ...target, text: 'Continue.' })).toHaveProperty('refused')
+  }
+  await h.runtime.idle()
+  expect(h.relays(t.worker)).toEqual([])
+  expect(h.candidates()).toEqual([])
 })
 
 it('offers but does not create a successor for a finished baseline; a chosen link starts separate assessment', async () => {
@@ -529,7 +684,9 @@ it('offers but does not create a successor for a finished baseline; a chosen lin
   await h.runtime.idle()
   const id = (created.ticket as { ticket_id: string }).ticket_id
   expect(id).not.toBe(t.ticketId)
-  expect(await a.list({ ticket_id: id })).toMatchObject({ successor_of: t.ticketId, state: 'open', pulls: [] })
+  expect(next).not.toHaveProperty('ticket_number')
+  expect(await a.list({ ticket_id: id })).toMatchObject({ ticket_number: 2, successor_of: t.ticketId, state: 'open', pulls: [] })
+  expect(await a.list({ ticket_number: 1 })).toMatchObject({ ticket_id: t.ticketId, state: 'ended' })
   expect(h.relays(t.worker)).toEqual([])
   expect((await h.api('GET', `tickets/${t.ticketId}`)).body.assignments).toHaveLength(1)
 })
@@ -570,7 +727,7 @@ it('does not return a dispatch list to a caller whose rights were revoked during
       h.runtime.store.blockRevision('policy'), 'panel')
     return draft
   })
-  await expect(a.reply({ text: 'Please continue.', ticket_id: t.ticketId, direct: true })).rejects.toThrow(/owner/)
+  await expect(a.reply({ text: 'Please continue.', ticket_id: t.ticketId, ticket_number: 1, direct: true })).rejects.toThrow(/owner/)
 })
 
 it('does not wake an ended subscriber when it closes during a legacy follow-up read', async () => {
@@ -631,7 +788,9 @@ it('keeps the reply address across a restart, delivers a pending message there o
   expect(again.woken()).toHaveLength(1)
   // A pending human decision survives restart. Only the reply wakes the Worker.
   expect(h.relays(ticket.worker)).toEqual([])
-  await again.reply({ text: 'Include desktop.', ticket_id: ticket.ticketId, thread: ticket.thread })
+  expect(again.woken()[0]).toContain('工单 #1 · Fix the footer')
+  expect(await again.list({ ticket_number: 1 })).toMatchObject({ ticket_id: ticket.ticketId, ticket_number: 1, question: 'Desktop too?' })
+  await again.reply({ text: 'Include desktop.', ticket_id: ticket.ticketId, ticket_number: 1, thread: ticket.thread })
   await h.runtime.idle()
   expect(h.relays(ticket.worker)).toMatchObject([{ text: 'Include desktop.' }])
 

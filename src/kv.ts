@@ -59,6 +59,8 @@ export const KV = {
     githubNamespaces: record<Record<string, { key: string; repositoryId?: number }>>('github-namespaces') },
   /** Active executor batch only. No command text, output or requests to replay. */
   executor: { heavy: record<HeavyLease[]>('executor:heavy') },
+  /** Private upgrade journal: never include Workspace identities or failures in a Dispatcher response. */
+  workspaceTitle: family<import('./app/workspace-titles.ts').WorkspaceTitleState>('workspace-title:'),
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */

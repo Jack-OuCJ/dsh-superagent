@@ -56,6 +56,7 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions, WORKER_PRESET } from './sessions.ts'
+import { alignWorkspaceTitles } from './workspace-titles.ts'
 import { executionHost } from './worker-execution.ts'
 import { isMasterCommand, MASTER_EFFECTS, MasterRebindError, type MasterRebindResult } from './master-command.ts'
 import { Settings } from './settings.ts'
@@ -92,6 +93,7 @@ export class Runtime extends Service implements SourceHost {
   readonly passes: Passes
   readonly releases: Releases
   readonly ready: Promise<void>
+  readonly workspaceNumbering: ReturnType<typeof alignWorkspaceTitles>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   private activeMasterId: string
@@ -367,6 +369,7 @@ export class Runtime extends Service implements SourceHost {
         onError: () => ctx.logger.warn('Workspace cleanup scan failed') })
       this.disposers.push(worker.install())
       this.releaseExecution = sessions.protectWorkers()
+      this.workspaceNumbering = alignWorkspaceTitles(ctx, store, WORKER_PRESET, this.lifetime)
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -410,7 +413,9 @@ export class Runtime extends Service implements SourceHost {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     dispatchToken(this.machine.stateDir)
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
-    if (!await this.setup.run(this.store.settings())) {
+    const [configured, workspaces] = await Promise.all([this.setup.run(this.store.settings()), this.workspaceNumbering])
+    this.ctx.logger.info('dsh-superagent numbering: %s', JSON.stringify({ ...this.store.numbering, workspaces }))
+    if (!configured) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
     }
@@ -546,7 +551,7 @@ export class Runtime extends Service implements SourceHost {
     } finally {
       // No old setup write may overwrite a replacement's shims. Finish lineage reads before closing the database.
       try {
-        const results = await Promise.allSettled([this.setup.drainWrites(), this.releaseExecution()])
+        const results = await Promise.allSettled([this.setup.drainWrites(), this.releaseExecution(), this.workspaceNumbering])
         for (const result of results) if (result.status === 'rejected') this.ctx.logger.warn('SuperAgent execution environment cleanup failed')
         this.store.close()
       } finally {

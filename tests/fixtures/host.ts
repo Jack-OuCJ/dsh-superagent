@@ -160,6 +160,8 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
   }
   type WorkerCommand = { argv: readonly string[]; cwd: string; env?: Record<string, string> }
   const hooks: {
+    /** The open Workspace domain's unfiltered account; absent when diagnostics are unavailable. */
+    workspaceRecord?: (id: string) => unknown
     /** A prepare command (`sh -c`) waits for this while it is set. */
     prepare?: Promise<void>
     /** Override stdout for selected worker commands; undefined uses the fixture's defaults. */
@@ -258,6 +260,8 @@ export async function startRuntime(seed?: (store: Store) => void, github?: FakeG
   const shellEnv = shellEnvRegistry()
   const services = { agents, shellEnv, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
+    storageDomain: { get: (name: string) => name === 'workspace' && hooks.workspaceRecord
+      ? { table: (table: string) => table === 'workspaces' ? { get: hooks.workspaceRecord } : undefined } : undefined },
     jobs: jobs.service, subagents: subagents.service }
   let ctx: Context, runtime: Runtime
   function openRuntime() {

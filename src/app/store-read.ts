@@ -1,18 +1,26 @@
 /** Read-only Store queries for views, tools, and Source polling. */
-import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite'
 import type { Decision, Thread, Ticket, Trigger } from '../core/index.ts'
 import type { Dropped, Receipt, TimelinePlace } from './store.ts'
+
+/** The mapping, never a value embedded in Ticket JSON, supplies the permanent display number. */
+export function ticketFromRow(row: Record<string, SQLOutputValue>): Ticket {
+  const ticket = JSON.parse(String(row.body)) as Ticket
+  const ticketNumber = Number(row.number)
+  if (ticket.id !== row.id || !Number.isSafeInteger(ticketNumber) || ticketNumber < 1) throw new Error(`Invalid ticket number mapping for ${String(row.id)}`)
+  return { ...ticket, ticketNumber }
+}
 
 export function storeReads(db: DatabaseSync) {
   const values = <T>(sql: string, ...parameters: SQLInputValue[]): T[] => db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   return {
   /** Keep ownership keys even after unsubscribe; don't materialize ended Tickets for counts or open-only views. */
   originatingTickets: (threads: string[], history: boolean): { id: string; triggerId: string; ticket?: Ticket }[] =>
-    !threads.length ? [] : db.prepare(`SELECT id, value ->> '$.origin.triggerId' AS triggerId,
-      CASE WHEN ? OR open = 1 THEN value END AS body FROM ticket
+    !threads.length ? [] : db.prepare(`SELECT id, value ->> '$.origin.triggerId' AS triggerId, number,
+      CASE WHEN ? OR open = 1 THEN value END AS body FROM ticket LEFT JOIN ticket_number ON ticket_id = ticket.id
       WHERE value ->> '$.origin.triggerId' IN (SELECT id FROM trigger_thread WHERE thread IN (SELECT value FROM json_each(?)))`)
       .all(Number(history), JSON.stringify(threads)).map(row => ({ id: String(row.id), triggerId: String(row.triggerId),
-        ...row.body !== null && { ticket: JSON.parse(String(row.body)) as Ticket } })),
+        ...row.body !== null && { ticket: ticketFromRow(row) } })),
   /** Only consult registered workspaces; avoid loading historical ticket bodies for the panel. */
   retrospectiveTickets: () => db.prepare(`SELECT id, value ->> '$.execution.directory' AS directory FROM ticket
     WHERE value ->> '$.ended.outcome' IN ('completed', 'merged') AND value -> '$.releaseId' IS NULL

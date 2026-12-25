@@ -5,7 +5,7 @@ import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
-import { Earlier, OriginalMessageLink, RepositoryLabel, ThreadLine, automatedRuns, type EarlierMessage } from './rows.tsx'
+import { Earlier, OriginalMessageLink, RepositoryLabel, ThreadLine, TicketNumber, automatedRuns, type EarlierMessage } from './rows.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { ActionLink, ConfirmButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, MarkdownLite, PageHead, Section, SessionButton,
   StageMark, When } from './widgets.tsx'
@@ -178,7 +178,7 @@ export function TicketPage({ id }: { id: string }) {
   })()
   const channel = data.channels[0]
   return <>
-    <PageHead title={data.title}>
+    <PageHead title={<><TicketNumber value={data.ticketNumber} />{data.title}</>}>
       {opening?.url && <ActionLink href={opening.url}>{t('openThread', { source: valueLabel(t, 'source', opening.source) })}</ActionLink>}
       {data.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
         message={t('retryConfirm', { title: data.title })}

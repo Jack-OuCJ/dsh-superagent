@@ -1,5 +1,5 @@
 /** Compact, bounded model-facing projections of triggers, tickets, threads, and decisions; full texts stay behind readable resources. */
-import { latestReport, reasonText, threadKey, ticketStage, visibleAcceptance, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
+import { compareTicketCreation, latestReport, reasonText, threadKey, ticketStage, visibleAcceptance, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
   type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { pullAddressOf } from '../sources/github-pull.ts'
 import { batchLine, inputResource } from '../executor/dsh.ts'
@@ -27,7 +27,7 @@ export function ticketCard(ticket: Ticket) {
   const ended = ticket.ended && { at: ticket.ended.at, by: ticket.ended.by, reason: ticket.ended.reason ?? ticket.ended.outcome }
   const { attention } = ticket
   const pull = pullAddressOf(ticket), plan = visibleAcceptance(ticket)
-  return { ticket_id: ticket.id, title: ticket.title, state: cardState(ticket), strength: ticket.mandate.strength,
+  return { ticket_id: ticket.id, ticket_number: ticket.ticketNumber, title: ticket.title, state: cardState(ticket), strength: ticket.mandate.strength,
     ...(pull ? { pr_number: pull.number, ...pull.repository ? { pr_repository: pull.repository } : {} } : {}), ...(ended ? { ended } : {}),
     ...plan ? { acceptance_status: plan.status, partial: plan.partial } : {},
     ...ticket.review ? { review_pr_number: ticket.review.number, pr_repository: ticket.review.repository } : {},
@@ -101,6 +101,6 @@ export function textPage(resource: string, text: string, offset: number, limit: 
   return { resource, offset, total_chars: text.length, next_offset: end < text.length ? end : null, text: text.slice(offset, end) }
 }
 export function relatedTickets(tickets: readonly Ticket[]) {
-  const order = [...tickets].sort((a, b) => Number(!a.ended) === Number(!b.ended) ? b.createdAt.localeCompare(a.createdAt) : a.ended ? 1 : -1)
+  const order = [...tickets].sort((a, b) => Number(!a.ended) === Number(!b.ended) ? compareTicketCreation(a, b, true) : a.ended ? 1 : -1)
   return { related_tickets: order.slice(0, 8).map(ticketCard), tickets_total: tickets.length }
 }
