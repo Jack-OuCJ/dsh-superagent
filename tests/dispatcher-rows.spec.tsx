@@ -29,11 +29,29 @@ const completed = (count: number) => Array.from({ length: count }, (_, i) => ({ 
 const current = { content: '执行回归测试', status: 'in_progress' } as const
 const pending = { content: '创建 PR', status: 'pending' } as const
 
+it('prefixes original titles in all groups and opens the right Worker without expanding its row', () => {
+  const { view, openSession } = panel(
+    { ...ticket('输入'), stage: 'person', action: 'answer', ticketNumber: 1 },
+    { ...running, ticketNumber: 126, progress: { previous: false, todos: [pending] } },
+    { ...ticket('排队'), stage: 'working', action: 'queued', ticketNumber: 1000 },
+    { ...ticket('搜索历史'), stage: 'ended', outcome: 'completed', ticketNumber: 12345 },
+  )
+  expect(view.textContent).not.toContain('#12345')
+  act(() => view.querySelector<HTMLButtonElement>('h3 button')!.click())
+  expect([...view.querySelectorAll('article')].map(row => row.textContent)).toEqual([
+    expect.stringMatching(/^#1\s*输入/), expect.stringMatching(/^#126\s*搜索/),
+    expect.stringMatching(/^#1000\s*排队/), expect.stringMatching(/^#12345\s*搜索历史/),
+  ])
+  act(() => view.querySelector<HTMLButtonElement>('button[aria-label="打开执行会话：#126 搜索"]')!.click())
+  expect(openSession.mock.calls).toEqual([['worker']])
+  expect(view.querySelector('article button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false')
+})
+
 it('shows one working label with a progress ring and an accessible timeline', () => {
   const { view } = panel({ ...running, progress: { previous: false, todos: [...completed(2), current, pending, pending] } })
   expect(view.textContent?.match(/执行中/g)).toHaveLength(1)
   const button = view.querySelector('button[aria-expanded=false]')!
-  expect(button.textContent).toContain('40% 已完成 2/5 步')
+  expect(button.textContent).toContain('40% · 2/5 步')
   expect(button.querySelector('circle[stroke-dasharray]')?.getAttribute('stroke-dasharray')).toBe('40 100')
   act(() => (button as HTMLButtonElement).click())
   expect(view.querySelectorAll('li')).toHaveLength(5)
@@ -51,7 +69,7 @@ it('shows only the current step until expanded and navigates only via a separate
     { ...ticket('排队任务'), stage: 'working', action: 'queued' },
     { ...ticket('不可访问'), stage: 'idle', sessionId: 'denied' },
   )
-  expect(view.textContent).toMatch(/60% 已完成 3\/5 步.*执行回归测试/)
+  expect(view.textContent).toMatch(/60% · 3\/5 步.*执行回归测试/)
   expect(view.textContent).not.toContain('创建 PR')
   expect(view.querySelectorAll('button')).toHaveLength(2)
   act(() => view.querySelector<HTMLButtonElement>('button[aria-expanded=false]')!.click())
@@ -65,15 +83,35 @@ it('shows only the current step until expanded and navigates only via a separate
 
 it('replaces a previous checklist in place without showing its active step as current', () => {
   const { view, update } = panel({ ...running, progress: { previous: true, todos: [...completed(4), current] } })
-  expect(view.textContent).toMatch(/80% 已完成 4\/5 步.*上轮进度/)
+  expect(view.textContent).toMatch(/80% · 4\/5 步.*上轮进度/)
   expect(view.textContent).not.toContain(current.content)
   act(() => view.querySelector('button')!.click())
   expect(view.textContent).toContain(current.content)
   update({ ...running, progress: { previous: false, todos: [...completed(4), pending, pending, pending, pending] } })
-  expect(view.textContent).toMatch(/50% 已完成 4\/8 步/)
+  expect(view.textContent).toMatch(/50% · 4\/8 步/)
   expect(view.textContent).not.toContain('上轮进度')
   expect(view.textContent).not.toContain(current.content)
   expect(view.querySelectorAll('li')).toHaveLength(8)
+})
+
+it('allows expanding an overflowing title without inventing a checklist and keeps it open across refreshes', () => {
+  // jsdom does not lay out text; simulate three lines in a two-line viewport.
+  const title = 'Release-候选版本-'.repeat(8)
+  const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(44)
+  const scroll = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(66)
+  onTestFinished(() => { height.mockRestore(); scroll.mockRestore() })
+  const row = { ...running, title, ticketNumber: 10001 }
+  const { view, update, openSession } = panel(row)
+  const toggle = view.querySelector<HTMLButtonElement>('article button[aria-expanded=false]')
+  expect(toggle?.textContent).toContain(title)
+  act(() => toggle!.click())
+  update({ ...row, updatedAt: '2026-01-02', progress: 'unavailable' })
+  expect(view.querySelector('article button[aria-expanded=true]')?.textContent).toContain(title)
+  expect(view.textContent).not.toMatch(/0\/0|%/)
+  expect(view.querySelector('progress, ol')).toBeNull()
+  expect(openSession).not.toHaveBeenCalled()
+  act(() => toggle!.click())
+  expect(toggle!.getAttribute('aria-expanded')).toBe('false')
 })
 
 it('distinguishes absent and cleared lists from zero and almost complete progress', () => {
@@ -81,7 +119,7 @@ it('distinguishes absent and cleared lists from zero and almost complete progres
   expect(view.querySelector('progress')).toBeNull()
   expect(view.querySelector('article')!.textContent).not.toContain('0%')
   update({ ...running, progress: { previous: false, todos: [pending, pending, pending, pending] } })
-  expect(view.textContent).toContain('0% 已完成 0/4 步')
+  expect(view.textContent).toContain('0% · 0/4 步')
   expect(view.querySelector('progress')?.value).toBe(0)
   expect(view.querySelector('circle[stroke-dasharray]')).toBeNull()
   update({ ...running, progress: { previous: false, todos: [] } })
@@ -89,7 +127,7 @@ it('distinguishes absent and cleared lists from zero and almost complete progres
   expect(view.querySelector('article')!.textContent).not.toContain('0%')
   update({ ...running, progress: { previous: false, todos: [...completed(200), current] } })
   expect(view.querySelector('progress')?.position).toBeCloseTo(200 / 201, 6)
-  expect(view.textContent).toContain('99% 已完成 200/201 步')
+  expect(view.textContent).toContain('99% · 200/201 步')
 })
 
 it('keeps review, blocked and failed tickets actionable even at 100%', () => {
@@ -101,8 +139,25 @@ it('keeps review, blocked and failed tickets actionable even at 100%', () => {
   )
   expect(view.textContent).toContain('待你处理 3')
   expect([...view.querySelectorAll('article')].map(row => row.textContent)).toEqual([
-    '连接 待验收100% 已完成 5/5 步请确认是否接受交付结果', '验证 阻塞100% 已完成 5/5 步缺少权限', '提交 失败100% 已完成 5/5 步构建错误',
+    '连接 待验收100% · 5/5 步请确认是否接受交付结果', '验证 阻塞100% · 5/5 步缺少权限', '提交 失败100% · 5/5 步构建错误',
   ])
+})
+
+it('shows actual history outcomes with available steps instead of a percentage or a progress bar', () => {
+  const progress = { previous: false, todos: completed(6) }
+  const { view } = panel(
+    { ...ticket('同步'), stage: 'ended', outcome: 'merged', progress },
+    { ...ticket('停止'), stage: 'ended', outcome: 'stopped', progress },
+    { ...ticket('关闭'), stage: 'ended', outcome: 'closed', progress: 'unavailable' },
+  )
+  act(() => view.querySelector('button')!.click())
+  const rows = [...view.querySelectorAll('article')]
+  expect(rows.map(row => row.textContent)).toEqual([
+    '同步 PR 已合并 · 6/6 步', '停止 人工停止 · 6/6 步', '关闭 PR 已关闭（未合并）进度暂不可用',
+  ])
+  expect(view.querySelector('progress, circle[stroke-dasharray]')).toBeNull()
+  act(() => rows[0]!.querySelector('button')!.click())
+  expect(rows[0]!.querySelectorAll('li')).toHaveLength(6)
 })
 
 it('isolates a Worker read failure and preserves expanded tickets across updates and recovery', () => {
@@ -111,7 +166,7 @@ it('isolates a Worker read failure and preserves expanded tickets across updates
   const { view, update } = panel(first, other)
   for (const button of view.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')) act(() => button.click())
   update({ ...running, progress: 'unavailable' }, { ...other, progress: { previous: false, todos: completed(2) } })
-  expect(view.textContent).toMatch(/搜索.*进度暂不可用.*上传.*100% 已完成 2\/2 步.*完成步骤1/)
+  expect(view.textContent).toMatch(/搜索.*进度暂不可用.*上传.*100% · 2\/2 步.*完成步骤1/)
   expect(view.querySelectorAll('progress')).toHaveLength(1)
   update(first, other)
   expect(view.querySelectorAll('ol')).toHaveLength(2)

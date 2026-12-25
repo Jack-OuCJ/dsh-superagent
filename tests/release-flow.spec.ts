@@ -7,6 +7,8 @@ import { ReleaseLedger } from '../src/app/release-ledger.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { observePull } from '../src/sources/github-pull.ts'
 import { githubKind } from '../src/sources/github.ts'
+import { LOCAL, apply as install } from '../src/sources/local.ts'
+import { dispatcherTools } from '../src/dispatcher.ts'
 
 const repository = 'Jack-OuCJ/widgets', sha = 'a'.repeat(40), commit = 'c'.repeat(40)
 const pull = { number: 42, state: 'open', html_url: `https://github.com/${repository}/pull/42`, user: { login: 'author' },
@@ -86,6 +88,52 @@ it('records a successful host deployment against the agreed development item, no
     expect((await h.api('GET', `tickets/${ticket.id}`)).body).toMatchObject({ acceptance: { status: 'met', items: [
       { evidence: [{ kind: 'verification' }, { kind: 'deployment', environment: '测试环境', version: sha, trigger: approval.id }] }] } })
   } finally { pull.head.ref = ref; pull.user.login = login }
+})
+
+it('numbers independent acceptances of a single input before launch and reuses both decisions on replay', () => {
+  h.runtime.effects.hold(['launch'])
+  const input = reply('3', '独立验证两个目标')
+  const { engine, store } = h.runtime
+  const accept = (id: string) => engine.assessRelease(input.id, id, repository, `验证 ${id}`).ticketId!
+  const ids = [accept('one'), accept('two')]
+  expect(ids.map(id => store.tickets.get(id))).toMatchObject([1, 2].map(i => ({ origin: { triggerId: input.id }, ticketNumber: i + 1 })))
+  expect([accept('one'), accept('two')]).toEqual(ids)
+  expect(store.tickets.list()).toHaveLength(3) // Includes the original review.
+  expect(store.receipts.get(key('ack', input.id))).toBeUndefined()
+  expect(readFileSync(log, 'utf8')).toBe('')
+})
+
+it('labels the local deployment result with the deployment ticket, not the original review', async () => {
+  install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
+  await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
+  const session = 'dispatcher', dir = h.runtime.machine.stateDir
+  writeFileSync(join(dir, 'releases.json'), JSON.stringify({ targets: [{ repository, executable: join(dir, 'fake-release'),
+    source: LOCAL, actors: ['owner'], target: '测试环境' }] }))
+  await h.controller.create({ sessionId: session })
+  const [dispatch, answer] = dispatcherTools(h.runtime)
+  const request = await dispatch.run(session, { title: '审核 PR #42', body: repository })
+  await h.runtime.idle()
+  const result = await h.route({ kind: 'accept', trigger_id: request.trigger_id, title: '审核 #42', session_title: '审核 #42',
+    branch: 'chore/local-review', worktree_name: 'local-review', acknowledgement: '审核 #42。', repository, review_pr_number: 42 })
+  const id = (result.ticket as { ticket_id: string }).ticket_id
+  await h.runtime.idle()
+  await h.runTool(`worker-${id}`, 'orchestrator_report', { state: 'ready', pr_number: 42, summary: 'Full report', review: { head_sha: sha, report: '评分 96。' } })
+  await h.runtime.sendReplies()
+  const notices = () => h.deliveries.mock.calls.flatMap(([message]) => message.sessionId === session ? [message] : [])
+  expect(notices()[0]?.text).toContain('工单 #2 ·')
+  const text = '#42 我自己合并；合并后部署到测试环境'
+  const agent = { id: session, session: { snapshotEvents: () => [
+    { type: 'user/message', seq: 1, data: { id: notices()[0]!.id, source: { kind: 'dsh-superagent' } } },
+    { type: 'user/message', seq: 2, time: Date.now() + 1000, data: { id: 'reply', source: { kind: 'user' }, content: [{ type: 'text', text }] } },
+  ] } }
+  expect(await answer.run(session, { ticket_id: id, text }, agent as never)).toHaveProperty('trigger_id')
+  await reconcile()
+  merged = true
+  await reconcile()
+  await h.runtime.sendReplies()
+  const task = h.runtime.store.tickets.list().find(t => t.releaseId)
+  expect(task?.ticketNumber).toBe(3)
+  expect(notices().find(m => m.text.includes('部署成功'))?.text).toContain(`工单 #3 · ${task!.title}`)
 })
 
 it('dispatches once from the verified grant after manual squash and review closure', async () => {

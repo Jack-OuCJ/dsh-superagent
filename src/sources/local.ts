@@ -126,25 +126,37 @@ export interface DispatcherThread {
   thread: string
   title: string
   trigger_id: string
-  tickets: { ticket_id: string; title: string; state: 'open' | 'ended'; stage?: 'handoff'; question?: string }[]
+  tickets: { ticket_id: string; ticket_number?: number; title: string; state: 'open' | 'ended'; stage?: 'handoff'; question?: string }[]
 }
 /** The tickets that follow a Thread, or that it started, each once. */
-function threadTickets(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'triggers'>, thread: string, session: string): Ticket[] {
-  const local = ctx.threads.get(`${LOCAL}:${thread}`)
-  const ids = new Set(local?.subscriptions ?? [])
-  for (const ticket of ctx.tickets.open()) if (ticket.origin.triggerId === key(LOCAL, thread)) ids.add(ticket.id)
+function threadTickets(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'triggers'>, thread: string, session: string,
+  options: { id?: string; openByOrigin?: Map<string, Ticket[]> } = {}): Ticket[] {
+  const local = ctx.threads.get(`${LOCAL}:${thread}`), origin = key(LOCAL, thread)
+  const subscribed = new Set(local?.subscriptions)
+  const ids = new Set<string>()
+  if (options.id) ids.add(options.id)
+  else {
+    for (const id of subscribed) ids.add(id)
+    const open = options.openByOrigin ? options.openByOrigin.get(origin) ?? [] : ctx.tickets.open()
+    for (const ticket of open) if (ticket.origin.triggerId === origin) ids.add(ticket.id)
+  }
   return [...ids].flatMap(id => ctx.tickets.get(id) ?? []).filter(ticket => !local?.context?.includes(ticket.id)
+    && (subscribed.has(ticket.id) || (liveTicket(ticket) && ticket.origin.triggerId === origin))
     && dispatcherOf(ctx.triggers.get(ticket.origin.triggerId)) === session)
 }
 /** The dispatches of Dispatcher Session `session`, newest first, with the tickets each reached. */
 export function dispatcherThreads(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'state' | 'triggers'>, session: string): DispatcherThread[] {
-  return ownThreads(ctx, session).toReversed().map(thread => ({
+  const threads = ownThreads(ctx, session)
+  if (!threads.length) return []
+  const openByOrigin = Map.groupBy(ctx.tickets.open(), ticket => ticket.origin.triggerId)
+  return threads.toReversed().map(thread => ({
     thread: `${LOCAL}:${thread}`,
     title: String(ctx.threads.get(`${LOCAL}:${thread}`)?.meta.label ?? ''),
     trigger_id: key(LOCAL, thread),
-    tickets: threadTickets(ctx, thread, session).map(ticket => {
+    tickets: threadTickets(ctx, thread, session, { openByOrigin }).map(ticket => {
       const stage = ticketStage(ticket)
-      return { ticket_id: ticket.id, title: ticket.title, state: liveTicket(ticket) ? 'open' as const : 'ended' as const,
+      return { ticket_id: ticket.id, ...ticket.ticketNumber && { ticket_number: ticket.ticketNumber },
+        title: ticket.title, state: liveTicket(ticket) ? 'open' as const : 'ended' as const,
         ...stage.stage === 'person' && stage.action === 'handoff' ? { stage: 'handoff' as const } : {},
         ...ticket.attention ? { question: ticket.attention.question } : {} }
     }),
@@ -202,7 +214,7 @@ export function replyThread(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'st
   if (named !== undefined && !own.includes(named)) throw new ReplyTargetError(`Thread ${target.thread} is not a dispatch of this Session`)
   const candidates = named !== undefined ? [named] : own
   const matches = target.ticket_id === undefined ? candidates
-    : candidates.filter(thread => threadTickets(ctx, thread, session).some(ticket => ticket.id === target.ticket_id))
+    : candidates.filter(thread => threadTickets(ctx, thread, session, { id: target.ticket_id }).length)
   if (target.ticket_id !== undefined && !matches.length) {
     throw new ReplyTargetError(named !== undefined ? `Ticket ${target.ticket_id} does not follow thread ${target.thread}`
       : `Ticket ${target.ticket_id} follows no dispatch of this Session`)
@@ -218,8 +230,8 @@ export function replyThread(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'st
 /** A subscription alone does not entitle a Dispatcher to inspect a different conversation's Ticket. */
 export function dispatchTicket(ctx: Pick<SourceContext, 'threads' | 'tickets' | 'state' | 'triggers'>, session: string, target: { thread?: string; ticket_id?: string }) {
   const thread = replyThread(ctx, session, { ...target, direct: true })
-  const tickets = threadTickets(ctx, thread, session)
-  const ticket = target.ticket_id ? tickets.find(item => item.id === target.ticket_id) : tickets.length === 1 ? tickets[0] : undefined
+  const tickets = threadTickets(ctx, thread, session, { id: target.ticket_id })
+  const ticket = tickets.length === 1 ? tickets[0] : undefined
   if (!ticket) {
     throw new ReplyTargetError('Name one ticket_id from this Dispatcher Session')
   }
@@ -247,7 +259,7 @@ export async function replyLocal(ctx: SourceContext, session: string,
   text: string, target: { thread?: string; ticket_id?: string; direct?: boolean }, id: string = randomUUID(), at = new Date().toISOString(), reviewReceipt?: string):
   Promise<{ trigger_id: string; thread: string; reached: string[] } | undefined> {
   const thread = replyThread(ctx, session, target)
-  const tickets = threadTickets(ctx, thread, session)
+  const tickets = threadTickets(ctx, thread, session, { id: target.direct ? target.ticket_id : undefined })
   if (tickets.length > 1 && !target.ticket_id) throw new ReplyTargetError('Several tickets follow this thread; name a ticket_id')
   const selected = tickets.find(ticket => !target.ticket_id || ticket.id === target.ticket_id)
   if (selected?.review && selected.ended && !reviewReceipt) {
@@ -300,11 +312,12 @@ export async function replyLocal(ctx: SourceContext, session: string,
 }
 
 /** The text a reply on the local Channel reaches the main Session with: what it is, its ticket and Thread, then the message. */
-export function localText(message: OutboundMessage): string {
+export function localText(message: OutboundMessage, summary?: string): string {
   const ticket = message.ticketId ? ` for ticket ${message.ticketId}` : ''
+  const named = summary ? ` “${summary}”` : ''
   const session = message.channel.address.session
   const gone = session ? `; its Dispatcher Session ${session} no longer exists` : ''
-  return `dsh-superagent local dispatch ${message.kind}${ticket} (thread ${message.channel.thread}${gone}):\n\n${message.text}`
+  return `dsh-superagent local dispatch ${message.kind}${ticket}${named} (thread ${message.channel.thread}${gone}):\n\n${message.text}`
 }
 /** The text a reply on the local Channel reaches its Dispatcher Session with, with how to answer it. */
 export function dispatcherText(message: OutboundMessage, title?: string): string {
@@ -320,6 +333,8 @@ export interface LocalDelivery {
   main(id: string, text: string, summary: string): Promise<void>
   /** Delivers into Session `session` as `SourceContext.session` does, answering false when the Session does not exist. */
   session(session: string, id: string, text: string, summary: string, wake: boolean): Promise<boolean>
+  /** Read the committed ticket at delivery time, including for pending pre-upgrade messages. */
+  ticket?(id: string, session?: string): Pick<Ticket, 'ticketNumber' | 'title' | 'origin'> | undefined
   /** The label of Thread `key`, if it has one. */
   label?(key: string): string | undefined
 }
@@ -347,10 +362,13 @@ export function localKind(deliver: LocalDelivery): SourceKind<LocalConfig> {
     channel: {
       send: async (_host, message) => {
         const id = `${LOCAL}:${message.id}`, session = message.channel.address.session
-        if (session && await deliver.session(session, id, dispatcherText(message, deliver.label?.(message.channel.thread)),
-          `dsh-superagent ticket ${message.kind}`, message.kind !== 'acknowledgement')) return 'sent'
+        const ticket = message.ticketId ? deliver.ticket?.(message.ticketId, session) : undefined
+        const created = ticket && message.kind === 'acknowledgement' && message.id === key('ack', ticket.origin.triggerId)
+        const summary = ticket?.ticketNumber ? `${created ? '已创建' : ''}工单 #${ticket.ticketNumber} · ${ticket.title}` : undefined
+        if (session && await deliver.session(session, id, dispatcherText(message, summary ?? deliver.label?.(message.channel.thread)),
+          summary ?? `dsh-superagent ticket ${message.kind}`, message.kind !== 'acknowledgement')) return 'sent'
         if (session && message.sourceOnly) return 'gone'
-        await deliver.main(id, localText(message), `dsh-superagent local dispatch ${message.kind}`)
+        await deliver.main(id, localText(message, summary), summary ?? `dsh-superagent local dispatch ${message.kind}`)
         return 'sent'
       },
       link: address => ({ url: '', label: address.session ? { zh: 'Dispatcher 会话', en: 'Dispatcher Session' } : { zh: '主 Session', en: 'Main Session' } }),
@@ -379,6 +397,11 @@ export function apply(ctx: Context): void {
   const kind = localKind({
     main: (id, text, summary) => source().mainSession(id, text, summary),
     session: (session, id, text, summary, wake) => source().session(session, id, text, summary, wake),
+    ticket: (id, session) => {
+      const context = source(), ticket = context.tickets.get(id)
+      if (session && ticket && dispatcherOf(context.triggers.get(ticket.origin.triggerId)) !== session) return
+      return ticket
+    },
     label: thread => { const label = source().threads.get(thread)?.meta.label; return typeof label === 'string' ? label : undefined },
   })
   ctx.effect(() => ctx.orchestrator.sources.register(kind), 'local: source kind')

@@ -279,13 +279,15 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', session_title: 'again', branch: 'fix/regression', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
 })
 
-it('names a new Worker workspace after its directory and uses the separate Session title without shortening the Ticket', async () => {
+it('numbers a new Worker workspace and uses the separate Session title without shortening the Ticket', async () => {
   const title = '排查长对话发送消息时的动效卡顿、跳跃与闪烁，回报复现结果供讨论'
   const short = '排查聊天动效闪烁'
   const { ticket, sessionId } = await acceptedTicket(feishu('1', `@bot ${title}`), title, short)
   expect(ticket.execution?.sessionTitle).toBe(short)
   const cwd = ticket.execution!.directory
-  expect(createWorkspace).toHaveBeenCalledWith(cwd, `[Agent] ${basename(cwd)}`)
+  expect(ticket.ticketNumber).toBe(1)
+  expect(basename(cwd)).toBe(`fix-regression-${ticket.id.slice(0, 12)}`)
+  expect(createWorkspace).toHaveBeenCalledWith(cwd, '[Agent] #1 fix-regression')
   expect(controller.rename).toHaveBeenCalledWith({ sessionId, title: short })
   expect(ticketDetail(viewsOf(runtime), ticket.id)?.title).toBe(title)
   expect(relays(sessionId)[0]?.title).toBe(title)
@@ -1796,6 +1798,30 @@ it('keeps replies and acknowledgements to an IM conversation within the IM limit
   const follow = feishu('3', '还有一个问题', { mentions: [], root_id: trigger.meta.messageId as string, sender_id: MEMBER })
   await receive(follow)
   await expect(runTool(sessionId, 'orchestrator_ack', { trigger_id: follow.id, text: long })).rejects.toThrow(`at most ${IM_WORDS} words`)
+})
+
+it('resumes open legacy tickets with missing or non-string creation times without changing their records or launching workers', async () => {
+  await runtime.stop()
+  const db = new DatabaseSync(join(directory, 'orchestrator.sqlite'))
+  db.exec(`DROP TRIGGER number_new_ticket; DROP TABLE ticket_number; UPDATE kv SET value='12' WHERE key='schema'`)
+  const at = '2026-01-01T00:00:00Z'
+  for (const [id, createdAt] of [['missing', undefined], ['invalid', 2], ['valid', at]] as const) {
+    db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(id, JSON.stringify({ id, createdAt, updatedAt: at,
+      title: id, decisionId: 'decision', origin: { triggerId: 'x', triggerIds: ['x'] }, channels: [], assignments: [], inputs: [], undelivered: [],
+      mandate: { strength: 'explicit', actor: { source: 'local', id: 'owner' }, scope: 'local', policyVersion: '1', basis: { via: 'listed' } } }))
+  }
+  const records = 'SELECT value FROM ticket ORDER BY id'
+  const before = db.prepare(records).all()
+  db.close()
+  const ctx = new Context()
+  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+  await runtime.ready
+  expect(runtime.store.numbering).toEqual({ backfilled: 3, invalidCreatedAt: 2 })
+  expect(runtime.store.tickets.open().map(t => [t.id, t.ticketNumber])).toEqual([['valid', 1], ['invalid', 2], ['missing', 3]])
+  expect(runtime.store.db.prepare(records).all()).toEqual(before)
+  expect(runtime.store.receipts.waiting()).toEqual([])
+  expect([...agents.keys()].filter(id => id.startsWith('worker-'))).toEqual([])
 })
 
 it('refuses a second process on the same state directory before it opens the database, so it migrates nothing', () => {

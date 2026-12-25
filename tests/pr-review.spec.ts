@@ -381,11 +381,49 @@ it.each([{ state: 'CLOSED' }, { isDraft: true }, { mergeStateStatus: 'BLOCKED' }
     expect(merges()).toEqual([])
   })
 
+it('delivers a Dispatcher PR question verbatim only to the named reviewer, without granting consent', async () => {
+  install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
+  await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
+  for (const sessionId of ['dispatcher', 'other']) await h.controller.create({ sessionId })
+  const [dispatch, answer, list] = dispatcherTools(h.runtime)
+  const request = await dispatch.run('dispatcher', { title: '审核 PR #42', body: repository })
+  const audit = await review(h.runtime.store.triggers.get(request.trigger_id)!)
+  await h.runTool(audit.session, 'orchestrator_report', report)
+  await h.runtime.sendReplies()
+  const notice = h.deliveries.mock.calls.find(([message]) => message.sessionId === 'dispatcher')![0]
+  const dev = await h.acceptedTicket(localTrigger({ title: '开发', body: '修复页脚' }, 'dev', new Date().toISOString(), 'dispatcher'))
+  h.runtime.engine.bindThread(dev.ticket.id, { source: LOCAL, id: request.thread.slice('local:'.length) }, false)
+  expect(await list.run('dispatcher')).toMatchObject({ dispatches: [{ thread: request.thread,
+    tickets: expect.arrayContaining([expect.objectContaining({ ticket_id: audit.id }), expect.objectContaining({ ticket_id: dev.ticket.id })]) }] })
+  h.deliveries.mockClear()
+  const text = '请解释 PR #42 的评分'
+  const args = { ticket_id: audit.id, direct: true, text }
+  const agent = { id: 'dispatcher', session: { snapshotEvents: () => [
+    { type: 'user/message', seq: 1, data: { id: notice.id, source: { kind: 'dsh-superagent' } } },
+    { type: 'user/message', seq: 2, time: Date.now() + 1000, data: { id: 'question', source: { kind: 'user' }, content: [{ type: 'text', text }] } },
+  ] } }
+  expect(await answer.run('other', args)).toStrictEqual({ refused: expect.any(String), dispatches: [] })
+  expect(await answer.run('dispatcher', { thread: request.thread, text })).toHaveProperty('refused')
+  for (const message of ['请解释 PR #43 的评分', '工单 #1：请解释 PR #420 的评分', `${text} 和 #43`, `${text} 和 PR #43`, `工单 #2：${text}`]) {
+    expect.soft(await answer.run('dispatcher', { ...args, text: message }), message).toHaveProperty('refused')
+  }
+  const sent = await answer.run('dispatcher', args, agent as never)
+  if (!('trigger_id' in sent)) throw new Error(sent.refused)
+  expect(sent.delivered_to).toMatchObject([{ ticket_id: audit.id, ticket_number: 1 }])
+  await h.runtime.idle()
+  expect(h.relays(audit.session).map(item => item.text)).toEqual([text])
+  expect(h.relays(dev.sessionId)).toEqual([])
+  expect(h.candidates()).toEqual([])
+  expect(h.runtime.store.triggers.get(sent.trigger_id)?.meta).not.toHaveProperty('reviewReceipt')
+  await expect(h.runTool(audit.session, merge, { trigger_id: sent.trigger_id })).rejects.toThrow(/confirmation/)
+})
+
 it.each([
+  { shared: false, threadOnly: true, text: '确认合并 #42' },
   { shared: false, text: '确认合并 #42' }, { shared: true, text: '确认合并 #42' },
   { shared: true, text: '确认合并 #42 并部署到测试环境' },
   { shared: true, direct: true, text: '确认合并 #42 并部署到测试环境' },
-])('confirms a Dispatcher report only with a real user reply: %j', async ({ shared, text, direct }) => {
+])('confirms a Dispatcher report only with a real user reply: %j', async ({ shared, text, direct, threadOnly }) => {
   install({ orchestrator: h.runtime, effect: (effect: () => unknown) => { effect() } } as never)
   await vi.waitFor(() => expect(h.runtime.store.settings().policy.sources[LOCAL]).toBeDefined())
   await h.controller.create({ sessionId: 'dispatcher' })
@@ -412,15 +450,22 @@ it.each([
     if (!('trigger_id' in message)) throw new Error(message.refused)
     expect(message.delivered_to.map(item => item.ticket_id)).toEqual([id])
   }
-  const args = { ticket_id: audit.id, text, direct }
+  const withdrawal = '撤销部署授权 #42'
+  const target = threadOnly ? { thread: request.thread } : { ticket_id: audit.id }
+  const args = { ...target, text, direct }
+  const ambiguous = shared ? [text, withdrawal] : ['确认合并 #43', '撤销部署授权 #43', '确认合并 #42 和 #43', '继续 #42']
+  for (const message of ambiguous) {
+    expect(await answer.run('dispatcher', { thread: request.thread, text: message })).toHaveProperty('refused')
+  }
   const invented = await answer.run('dispatcher', args)
   if (!('trigger_id' in invented)) throw new Error(invented.refused)
   await expect(h.runTool(audit.session, merge, { trigger_id: invented.trigger_id })).rejects.toThrow(/confirmation/)
   const notice = h.deliveries.mock.calls.find(([message]) => message.sessionId === 'dispatcher')![0]
-  const agent = { id: 'dispatcher', session: { snapshotEvents: () => [
+  const events = [
     { type: 'user/message', seq: 1, data: { id: notice.id, source: { kind: 'dsh-superagent' } } },
     { type: 'user/message', seq: 2, time: Date.now() + 1000, data: { id: 'user-reply', source: { kind: 'user' }, content: [{ type: 'text', text: args.text }] } },
-  ] } }
+  ]
+  const agent = { id: 'dispatcher', session: { snapshotEvents: () => events } }
   if (text.includes('部署')) {
     const shortened = await answer.run('dispatcher', { ...args, text: '确认合并 #42' }, agent as never)
     if (!('trigger_id' in shortened)) throw new Error(shortened.refused)
@@ -428,7 +473,16 @@ it.each([
   }
   const reply = await answer.run('dispatcher', args, agent as never)
   if (!('trigger_id' in reply)) throw new Error(reply.refused)
-  expect(reply.delivered_to).toContainEqual(expect.objectContaining({ ticket_id: audit.id }))
+  expect(reply.delivered_to).toEqual([expect.objectContaining({ ticket_id: audit.id })])
+  if (!shared) {
+    // Only a verified, later deployment withdrawal leaves the original merge permission intact.
+    events.push({ type: 'user/message', seq: 3, time: Date.now() + 2000,
+      data: { id: 'withdrawal', source: { kind: 'user' }, content: [{ type: 'text', text: withdrawal }] } })
+    const revoked = await answer.run('dispatcher', { thread: request.thread, text: withdrawal }, agent as never)
+    if (!('trigger_id' in revoked)) throw new Error(revoked.refused)
+    expect(revoked.delivered_to).toEqual([expect.objectContaining({ ticket_id: audit.id })])
+    await expect(h.runTool(audit.session, merge, { trigger_id: revoked.trigger_id })).rejects.toThrow(/confirmation/)
+  }
   await h.runtime.idle()
   h.step(audit.session)
   vi.mocked(Commands.prototype.run).mockResolvedValueOnce(JSON.stringify(view)).mockResolvedValueOnce('').mockResolvedValueOnce(JSON.stringify(mergedView))
@@ -438,6 +492,7 @@ it.each([
   await h.runtime.sendReplies()
   expect(dispatcher()).toEqual([expect.stringContaining('评分 96'),
     ...text.includes('部署') ? [expect.stringContaining('未配置部署入口')] : [], expect.stringContaining('已合并')])
+  for (const notice of dispatcher()) expect(notice).toContain('工单 #1 ·')
   if (direct) {
     expect(await answer.run('dispatcher', { ...args, text: '继续之前的开发。' })).toMatchObject({ refused: expect.any(String) })
     expect((await h.api('GET', `tickets/${audit.id}`)).body.assignments).toHaveLength(1)

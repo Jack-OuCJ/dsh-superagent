@@ -2,7 +2,7 @@
 import type { Acceptance } from './acceptance.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { deliveriesMet, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, targetsAssignment, threadKey, waitsForPerson } from './model.ts'
+import { compareTicketCreation, deliveriesMet, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, targetsAssignment, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -224,7 +224,7 @@ export class Tickets extends EnginePart {
   policyChanged(from: string, to: string, effects: ReadonlyMap<string, PolicyEffect>): void {
     const at = this.now()
     // Iterate tickets oldest first so deliveries queue in acceptance order.
-    for (const ticket of this.repo.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+    for (const ticket of this.repo.tickets.open().sort(compareTicketCreation)) {
       const effect = effects.get(ticket.id)
       // Include `at` in the input key so repeated transitions between the same policy versions still record a new input.
       if (effect) this.addInput(ticket, { id: key('input', ticket.id, 'policy', from, to, at), kind: 'policy-changed', from, to, at, effect })

@@ -11,7 +11,7 @@ import { OverviewPage } from './overview.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { HOME, TABS, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
   type Tab } from './route.ts'
-import { OriginalMessageLink, RepositoryLabel } from './rows.tsx'
+import { OriginalMessageLink, RepositoryLabel, TicketNumber } from './rows.tsx'
 import { SettingsPage } from './settings.tsx'
 import { SourceStatus } from './source.tsx'
 import { actorName, errorText, reasonLabel, valueLabel, type T, readableMarkers } from './text.ts'
@@ -66,6 +66,14 @@ function Result({ name, open, children }: { name: ReactNode; open: (() => void) 
     <div className="dt-row-meta">{children}</div>
   </div></li>
 }
+function threadName(t: T, thread: SearchView['threads'][number]) {
+  const title = readableMarkers(t, thread.title)
+  if (!thread.github) return title
+  const { number, kind } = thread.github
+  const startsWith = (label: string) => title === label || title.startsWith(`${label} `)
+  if (startsWith(`${kind} #${number}`)) return title
+  return `${kind} ${startsWith(`#${number}`) ? title : `#${number} ${title}`}`
+}
 function SearchResults({ result, query, onClose }: { result: SearchView; query: string; onClose: () => void }) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
@@ -79,12 +87,13 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
       <Button variant="ghost" size="sm" icon={<Icon name="close" size={14} />} aria-label={t('close')} onClick={onClose} />
     </div>
     {!empty && <ul className="dt-list">
-      {result.tickets.map(ticket => <Result key={ticket.id} name={<Highlight text={ticket.title} query={query} />}
+      {result.tickets.map(ticket => <Result key={ticket.id} name={<><TicketNumber value={ticket.ticketNumber} />
+        <Highlight text={ticket.title} query={query} /></>}
         open={go({ page: 'execution', id: ticket.id })}>
         <span>{t('term.ticket')}</span><RepositoryLabel repository={ticket.repository} />
         <span>{ticket.stage === 'ended' ? t('ticket.ended') : ticketMark(t, ticket).label}</span>
       </Result>)}
-      {result.threads.map(thread => <Result key={thread.key} name={readableMarkers(t, thread.title)} open={go({ page: 'trigger',
+      {result.threads.map(thread => <Result key={thread.key} name={threadName(t, thread)} open={go({ page: 'trigger',
         id: thread.key })}>
         <span>{t('term.thread')}</span><RepositoryLabel repository={thread.repository} />
       </Result>)}

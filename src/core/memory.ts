@@ -13,11 +13,14 @@ export class MemoryRepositories implements Repositories {
   private readonly threadRows = new Map<string, Thread>()
   private readonly ticketRows = new Map<string, Ticket>()
   private readonly decisionRows = new Map<string, Decision>()
+  private lastTicketNumber = 0
   atomic<T>(work: () => T): T {
     const maps: Map<string, unknown>[] = [this.triggerRows, this.dispositions, this.threadRows, this.ticketRows, this.decisionRows]
     const snapshot = maps.map(map => new Map(map))
+    const lastTicketNumber = this.lastTicketNumber
     try { return work() }
     catch (error) {
+      this.lastTicketNumber = lastTicketNumber
       maps.forEach((map, index) => { map.clear(); for (const [id, value] of snapshot[index]!) map.set(id, value) })
       throw error
     }
@@ -36,7 +39,11 @@ export class MemoryRepositories implements Repositories {
   }
   readonly tickets = {
     get: (id: string) => clone(this.ticketRows.get(id)),
-    save: (ticket: Ticket) => { this.ticketRows.set(ticket.id, clone(ticket)) },
+    save: (ticket: Ticket) => {
+      const row = clone(ticket)
+      row.ticketNumber = this.ticketRows.get(ticket.id)?.ticketNumber ?? ++this.lastTicketNumber
+      this.ticketRows.set(ticket.id, row)
+    },
     /** Newest first, matching the SQLite Store's order. */
     list: () => [...this.ticketRows.values()].reverse().map(clone),
     open: () => this.tickets.list().filter(ticket => !ticket.ended),

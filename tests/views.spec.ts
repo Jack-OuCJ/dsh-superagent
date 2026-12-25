@@ -8,7 +8,8 @@ import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
-import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
+import { basisFacts, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
+import { ticketCard, ticketDetails } from '../src/app/cards.ts'
 import { search, threadDetail } from '../src/app/views/threads.ts'
 import { findReferences } from '../src/app/links.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
@@ -66,6 +67,52 @@ const live = (id: string) => store.tickets.save({ id, title: id, decisionId: 'd'
   origin: { triggerId: 'e0', triggerIds: ['e0'] }, assignments: [], inputs: [] })
 const message = (id: string, actor: { source: string; id: string }, human = true) => ({ id, source: actor.source,
   threads: [{ source: 'feishu', id: 'oc_1:om_root' }], actor, human, at, text: `message ${id}`, meta: {} })
+
+it('keeps ticket numbers separate from titles, internal ids and pull numbers on every read surface', () => {
+  const host = views()
+  live('original')
+  const ticket = store.tickets.get('original')!
+  const expected = { id: 'original', title: 'original', ticketNumber: 1 }
+  expect(ticketList(host, 'open', 0, 10).items[0]).toMatchObject(expected)
+  expect(ticketDetail(host, ticket.id)).toMatchObject(expected)
+  expect(search(host, 'original', new Map()).tickets[0]).toMatchObject(expected)
+  for (const card of [ticketCard(ticket), ticketDetails(ticket, [], [])]) {
+    expect(card).toMatchObject({ ticket_id: 'original', title: 'original', ticket_number: 1, read: 'ticket/original' })
+    expect(card).not.toHaveProperty('pr_number')
+  }
+})
+
+it('prioritizes exact ticket numbers before the cap without reinterpreting GitHub references or matching longer numbers', () => {
+  const host = views()
+  live('original')
+  live('PR #10')
+  live('linked')
+  const lookup = (query: string) => search(host, query, new Map())
+  expect(lookup('#1').tickets.map(row => row.id)).toEqual(['original'])
+  store.threads.save({ key: 'github:1', ref: { source: 'github', id: '1' }, createdAt: at, subscriptions: ['linked'],
+    correlated: [], pending: [], meta: { number: 1, label: '#1 release' } })
+  expect(lookup('PR #1').tickets.map(row => row.id)).toEqual(['linked'])
+  expect(lookup('Issue #1').threads.map(row => row.key)).toEqual(['github:1'])
+  expect(lookup('工单 #1')).toMatchObject({ tickets: [{ id: 'original' }], threads: [] })
+  expect(lookup('#1')).toMatchObject({ tickets: [{ id: 'original' }, { id: 'linked' }], threads: [{ key: 'github:1' }] })
+  for (let i = 0; i < 15; i++) live(`see #1 note ${i}`)
+  const ids = lookup('#1').tickets.map(row => row.id)
+  expect(ids).toHaveLength(10)
+  expect(ids[0]).toBe('original')
+  expect(new Set(ids).size).toBe(10)
+  expect(lookup('#10').tickets[0]?.ticketNumber).toBe(10)
+  expect(lookup('工单 #1000').tickets).toEqual([])
+})
+
+it.each([
+  [{ isPr: false }, 'Issue'], [{ isPr: true }, 'PR'], [{ url: 'https://github.com/acme/widgets/pull/42' }, 'PR'],
+  [{ url: 'https://github.com/acme/widgets/issues/7' }, 'GitHub'],
+] as const)('identifies the actual GitHub result independently of its title: %j', (meta, kind) => {
+  const host = views()
+  store.threads.save({ key: 'github:42', ref: { source: 'github', id: '42' }, createdAt: at, subscriptions: [],
+    correlated: [], pending: [], meta: { number: 42, label: 'PR #7 broke this', ...meta } })
+  expect(search(host, '#42', new Map()).threads).toMatchObject([{ github: { kind, number: 42 }, title: 'PR #7 broke this' }])
+})
 
 it('looks up two same-number GitHub threads without treating an unrelated URL as a primary reference', () => {
   const host = views()

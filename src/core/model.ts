@@ -297,6 +297,8 @@ export interface PendingPull {
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   id: string
+  /** Permanent display number projected by the repository, absent before the first save. */
+  ticketNumber?: number
   title: string
   decisionId: string
   mandate: Mandate
@@ -338,6 +340,12 @@ export interface Ticket {
   execution?: Execution
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
+}
+/** Preserve the existing order for stored timestamps. Legacy tickets can lack a string timestamp. */
+export function compareTicketCreation(a: Ticket, b: Ticket, newestFirst = false): number {
+  if (typeof a.createdAt !== 'string') return typeof b.createdAt === 'string' ? 1 : 0
+  if (typeof b.createdAt !== 'string') return -1
+  return newestFirst ? b.createdAt.localeCompare(a.createdAt) : a.createdAt.localeCompare(b.createdAt)
 }
 /**
  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it

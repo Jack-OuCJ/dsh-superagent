@@ -110,12 +110,12 @@ it('counts 128 ended tickets without touching their Workers until history is req
   expect((await get('alpha', '0')).body).toEqual(counts)
   const open = await get('alpha', 'open')
   expect(open).toMatchObject({ status: 200, body: { ...counts, tickets: [
-    { id: 'active', stage: 'person', progress: { previous: true, todos } },
+    { id: 'active', ticketNumber: 1, stage: 'person', progress: { previous: true, todos } },
   ] } })
   expect(observeSession.mock.calls.map(([id]) => id)).toEqual(['alpha', 'alpha', 'worker-active'])
   const all = await get('alpha', '1')
   expect(all.body.tickets).toHaveLength(129)
-  expect(all.body.tickets).toContainEqual(expect.objectContaining({ id: 'old-127', progress: { previous: false, todos } }))
+  expect(all.body.tickets).toContainEqual(expect.objectContaining({ id: 'old-127', ticketNumber: 129, progress: { previous: false, todos } }))
   observeSession.mockClear()
   expect(await get('alpha', 'open')).toEqual(open)
   expect(observeSession.mock.calls.map(([id]) => id)).toEqual(['alpha', 'worker-active'])
@@ -157,7 +157,7 @@ it('retains unchanged history, withholding archived links and discarding stale s
   worker('a', [write(todos), write([])], 'prepared')
   expect((await get('alpha')).body.tickets[0]).not.toHaveProperty('progress')
   logs.delete('worker-a')
-  expect((await get('alpha')).body.tickets[0]).toEqual({ id: 'a', title: 'Fix a', stage: 'ended', outcome: 'stopped', updatedAt: at,
+  expect((await get('alpha')).body.tickets[0]).toEqual({ id: 'a', ticketNumber: 1, title: 'Fix a', stage: 'ended', outcome: 'stopped', updatedAt: at,
     progress: 'unavailable' })
 })
 
@@ -173,8 +173,8 @@ it('restores a cold previous list on first open, replaces it live, and distingui
   worker('a', history, 'prepared')
   worker('b', [])
   logs.set('child-a', { events: [write(done.slice(0, 2))], source: 'live', cwd: '/work/a', parentSession: 'worker-a' })
-  const a = { id: 'a', title: 'Fix a', stage: 'working', updatedAt: at, sessionId: 'worker-a' }
-  const b = { id: 'b', title: 'Fix b', stage: 'working', updatedAt: at, sessionId: 'worker-b' }
+  const a = { id: 'a', ticketNumber: 1, title: 'Fix a', stage: 'working', updatedAt: at, sessionId: 'worker-a' }
+  const b = { id: 'b', ticketNumber: 2, title: 'Fix b', stage: 'working', updatedAt: at, sessionId: 'worker-b' }
   expect((await get('alpha')).body.tickets).toEqual([{ ...a, progress: { previous: true, todos: prior } }, b])
   worker('a', [...history, write(next)])
   worker('b', [start, write(pending)])
@@ -209,7 +209,7 @@ it('isolates unavailable or unrelated Workers and keeps completed lists independ
   const result = await get('alpha')
   expect(result).toMatchObject({ status: 200, body: { total: 8, open: 8, person: 3 } })
   expect(result.body.tickets).toEqual(expect.arrayContaining([
-    ...rejected.map(id => ({ id, title: `Fix ${id}`, updatedAt: at, stage: 'working', progress: 'unavailable',
+    ...rejected.map((id, index) => ({ id, ticketNumber: index + 1, title: `Fix ${id}`, updatedAt: at, stage: 'working', progress: 'unavailable',
       ...id === 'bad-list' && { sessionId: 'worker-bad-list' } })),
     ...states.map(id => expect.objectContaining({ id, sessionId: `worker-${id}`, stage: 'person', action: id === 'ready' ? 'review' : id,
       progress: { previous: false, todos } })),
@@ -264,7 +264,7 @@ it('returns stages, reasons and the actual outcome without exposing another Disp
   expect(result).toMatchObject({ status: 200, body: { total: 9, open: 8, person: 6 } })
   expect(result.body.tickets).toHaveLength(9)
   expect(result.body.tickets).toEqual(expect.arrayContaining([
-    { id: 'queued', title: 'Fix queued', updatedAt: at, stage: 'working', action: 'queued' },
+    { id: 'queued', ticketNumber: 2, title: 'Fix queued', updatedAt: at, stage: 'working', action: 'queued' },
     expect.objectContaining({ id: 'stopped', stage: 'ended', outcome: 'stopped' }),
     expect.objectContaining({ id: 'a', stage: 'person', action: 'answer', reason: question }),
     expect.objectContaining({ id: 'b', stage: 'person', action: 'delivery', reason: 'Not delivered' }),

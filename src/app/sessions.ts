@@ -15,6 +15,7 @@ import { WorkerDelegation, workerErrorDetail } from '../executor/delegation.ts'
 import { delegatedRepository, homeRoot } from '../executor/repositories.ts'
 import { delegationWorkerId } from '../delegation-id.ts'
 import { WorkerExecution, type ExecutionHost } from './worker-execution.ts'
+import { registerWorkerWorkspace } from './workspace-titles.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { SessionTitleSchema } from './assessment.ts'
 import { AgentDelivery, messageId, type DeliveryMode } from './delivery.ts'
@@ -247,7 +248,7 @@ export class Sessions {
     if ('error' in result && result.error.code === 'session/not-found') {
       // The registry applies the display title only when registering a new path.
       const workspace = role === 'worker'
-        ? await ctx.workspaceRegistry.create(cwd, `[Agent] ${basename(cwd)}`)
+        ? await registerWorkerWorkspace(ctx, this.host.store, id, cwd)
         : await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId, workspaceId: workspace.id,

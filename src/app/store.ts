@@ -6,9 +6,9 @@ import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, t
   type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
-import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, migrateTo12, tooOld } from './migration.ts'
+import { OLDEST_SCHEMA, SCHEMA_VERSION, ensureTicketNumbers, migrateTo11, migrateTo12, tooOld } from './migration.ts'
 import { Versions } from './versions.ts'
-import { storeReads } from './store-read.ts'
+import { storeReads, ticketFromRow } from './store-read.ts'
 
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
@@ -50,6 +50,8 @@ export { SCHEMA_VERSION }
  */
 export class Store implements Repositories {
   readonly db: DatabaseSync
+  /** Counts for this open only; invalidCreatedAt counts just the newly numbered Tickets. */
+  readonly numbering: ReturnType<typeof ensureTicketNumbers>
   /**
    * Opens or creates the SQLite database at `path`, applying any needed migrations in order in a single transaction.
    * @param report - Receives errors thrown by `afterCommit` callbacks without failing the committed transaction.
@@ -67,7 +69,7 @@ export class Store implements Repositories {
       if (version !== undefined && version < OLDEST_SCHEMA) throw new Error(tooOld(version))
       const migrating = version !== undefined && version < SCHEMA_VERSION
       try {
-        this.atomic(() => {
+        this.numbering = this.atomic(() => {
           this.db.exec(`
             CREATE TABLE IF NOT EXISTS trigger (id TEXT PRIMARY KEY, value TEXT NOT NULL, at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS disposition (id TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -90,7 +92,9 @@ export class Store implements Repositories {
             if (version < 11) migrateTo11(this)
             if (version < 12) migrateTo12(this)
           }
+          const numbering = ensureTicketNumbers(this, version)
           if (version !== SCHEMA_VERSION) this.set(KV.store.schema, SCHEMA_VERSION)
+          return numbering
         })
       } catch (error) {
         if (!migrating) throw error
@@ -233,17 +237,24 @@ export class Store implements Repositories {
       if (JSON.stringify(meta) !== JSON.stringify(thread.meta)) this.threads.save({ ...thread, meta })
     }),
   }
+  /** Read raw aggregates with the permanent number without rewriting the stored JSON. */
+  private ticketRows(where = '', ...parameters: SQLInputValue[]): Ticket[] {
+    return this.db.prepare(`SELECT id, value AS body, number FROM ticket LEFT JOIN ticket_number ON ticket_id = ticket.id
+      ${where} ORDER BY ticket.rowid DESC`).all(...parameters).map(ticketFromRow)
+  }
   readonly tickets = {
-    get: (id: string): Ticket | undefined => { const row = this.db.prepare('SELECT value FROM ticket WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Ticket : undefined },
-    save: (ticket: Ticket): void => { this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket)) },
+    get: (id: string): Ticket | undefined => this.ticketRows('WHERE ticket.id = ?', id)[0],
+    save: ({ ticketNumber: _number, ...ticket }: Ticket): void => {
+      this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket))
+    },
     /** Newest first. */
-    list: (): Ticket[] => this.values('SELECT value FROM ticket ORDER BY rowid DESC'),
+    list: (): Ticket[] => this.ticketRows(),
     /** Newest first. */
-    reviews: (number: number): Ticket[] => this.values("SELECT value FROM ticket WHERE value ->> '$.review.number' = ? ORDER BY rowid DESC", number),
+    reviews: (number: number): Ticket[] => this.ticketRows("WHERE value ->> '$.review.number' = ?", number),
     /** Newest first. */
-    open: (): Ticket[] => this.values('SELECT value FROM ticket WHERE open = 1 ORDER BY rowid DESC'),
+    open: (): Ticket[] => this.ticketRows('WHERE open = 1'),
     /** Newest first. */
-    active: (): Ticket[] => this.values('SELECT value FROM ticket WHERE active = 1 ORDER BY rowid DESC'),
+    active: (): Ticket[] => this.ticketRows('WHERE active = 1'),
     /** The id of the ticket, ended ones included, that records `branch` as its own; the earliest if more than one does. */
     branchOwner: (branch: string): string | undefined => {
       const row = this.db.prepare("SELECT id FROM ticket WHERE value ->> '$.execution.branch' = ? ORDER BY rowid LIMIT 1").get(branch)

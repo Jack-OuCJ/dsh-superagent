@@ -155,6 +155,27 @@ async function localDispatch(h: Host) {
 const repositoryOf = (h: Host, id: string) =>
   h.runtime.ticketEnvironment(h.runtime.store.tickets.get(id)!).find(item => item.key === 'DSH_SUPERAGENT_GITHUB_REPOSITORY')?.value
 
+it('numbers concurrent accepts across repositories and Dispatcher Sessions only after routing, and keeps the links on restart', async () => {
+  const gh = fakeGithub(), h = await start(gh)
+  await localDispatch(h)
+  const send = dispatcherTools(h.runtime)[0]
+  const [first, second] = await Promise.all(['alpha', 'beta'].map(session =>
+    send.run(session, { title: 'Update title', body: 'Please update the title' })))
+  const [github] = await secondaryRequests(h, gh, [42])
+  expect(h.runtime.store.tickets.list()).toEqual([])
+  const decisions = [acceptArgs(first!.trigger_id, 'alpha'), acceptArgs(second!.trigger_id, 'beta'), acceptArgs(github!.id, 'docs')]
+  const results = await Promise.all(decisions.map(item => h.route(item)))
+  await h.runtime.idle()
+  const cards = results.map(result => result.ticket as { ticket_id: string; ticket_number: number; read: string })
+  expect(cards.map(card => card.ticket_number).sort()).toEqual([1, 2, 3])
+  expect(new Set(cards.map(card => card.ticket_id)).size).toBe(3)
+  expect(repositoryOf(h, cards[2]!.ticket_id)).toBe(SECONDARY)
+  await h.restart()
+  for (const { ticket_id, ticket_number, read } of cards) {
+    expect(await h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: read })).toMatchObject({ ticket_id, ticket_number })
+  }
+})
+
 async function deliveryFixture(dispatcher?: string, gh = fakeGithub()) {
   const h = await start(gh), dispatch = await localDispatch(h)
   const title = 'Update widgets and docs together'

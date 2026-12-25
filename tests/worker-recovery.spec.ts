@@ -46,7 +46,8 @@ async function worker() {
 
 it('retries a disconnected model request in the same step without delivering the tool or assignment again', async () => {
   const { current, deliveries, event, request } = await worker()
-  event('tool/result', { turn: 1, step: 1 })
+  expect(current().ticketNumber).toBe(1)
+  event('tool/result', { turn: 1, step: 1, message: { toolCallId: 'call-1' } })
   const done = vi.fn()
   const decision = request().then(done)
   await vi.advanceTimersByTimeAsync(14_999)
@@ -54,6 +55,7 @@ it('retries a disconnected model request in the same step without delivering the
   await vi.advanceTimersByTimeAsync(1)
   expect(done).toHaveBeenCalledWith({ kind: 'retry' })
   await decision
+  expect(current().ticketNumber).toBe(1)
   expect(deliveries()).toHaveLength(1)
   expect(latestAssignment(current())?.report).toBeUndefined()
 })

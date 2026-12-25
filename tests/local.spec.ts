@@ -98,11 +98,25 @@ it('never ignores a dispatch: the main Session accepts it, and its acknowledgeme
   const ack = key('ack', id)
   expect(h.runtime.store.replyStatus(ack)).toBe('sent')
   expect(injected()).toEqual([expect.objectContaining({ content: [expect.objectContaining({
-    text: `dsh-superagent local dispatch acknowledgement for ticket ${ticketId} (thread ${h.runtime.store.triggers.get(id)!.channel!.thread}):\n\nOn it: the footer.` })] })])
+    text: `dsh-superagent local dispatch acknowledgement for ticket ${ticketId} “已创建工单 #1 · Fix the footer” (thread ${h.runtime.store.triggers.get(id)!.channel!.thread}):\n\nOn it: the footer.` })] })])
   // A retry of a message the main Session holds already delivers nothing more.
   const context = h.runtime.context(LOCAL_KIND)
   await context.mainSession(`${LOCAL}:${ack}`, 'again', 'again')
   expect(injected()).toHaveLength(1)
+})
+
+it('identifies the accepted ticket in Dispatcher history, without treating a later acknowledgement as creation', async () => {
+  const session = vi.fn(async () => true)
+  const ticket = { ticketNumber: 125, title: 'Fix footer', origin: { triggerId: 'request', triggerIds: ['request'] } }
+  const kind = localKind({ main: vi.fn(), session, ticket: () => ticket, label: () => 'Shared request' })
+  const message: OutboundMessage = { id: key('ack', 'request'), kind: 'acknowledgement', ticketId: 't1', text: 'On it.',
+    channel: { source: LOCAL, thread: 'local:th', address: { thread: 'th', session: 'dispatcher' } } }
+  await kind.channel!.send({ commands: undefined as never }, message)
+  await kind.channel!.send({ commands: undefined as never }, { ...message, id: key('ack', 'follow-up') })
+  expect(session.mock.calls).toEqual([
+    ['dispatcher', `local:${message.id}`, expect.stringContaining('已创建工单 #125 · Fix footer'), '已创建工单 #125 · Fix footer', false],
+    ['dispatcher', `local:${key('ack', 'follow-up')}`, expect.stringContaining('工单 #125 · Fix footer'), '工单 #125 · Fix footer', false],
+  ])
 })
 
 it('delivers each message under its own id and retries one the main Session could not take', async () => {

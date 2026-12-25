@@ -36,7 +36,7 @@ export interface ModelCatalog {
 export const DISPATCHER_DETAILS = ['0', 'open', '1'] as const
 export type DispatcherDetail = typeof DISPATCHER_DETAILS[number]
 export type DispatcherTicket = TicketStage & {
-  id: string; title: string; updatedAt: string; reason?: string; outcome?: TicketOutcome; sessionId?: string
+  id: string; ticketNumber?: number; title: string; updatedAt: string; reason?: string; outcome?: TicketOutcome; sessionId?: string
   progress?: 'unavailable' | { previous: boolean; todos: { content: string; status: 'pending' | 'in_progress' | 'completed' }[] }
 }
 

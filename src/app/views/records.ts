@@ -141,7 +141,7 @@ export function ticketSummary(ticket: Ticket) {
   const stage = ticketStage(ticket)
   const note = ticketNote(ticket, stage)
   const state = liveTicket(ticket) ? 'open' as const : 'ended' as const
-  return { id: ticket.id, title: ticket.title, state, ...stage, ...note ? { note } : {},
+  return { id: ticket.id, ...ticket.ticketNumber && { ticketNumber: ticket.ticketNumber }, title: ticket.title, state, ...stage, ...note ? { note } : {},
     actions: { retry: canRetry(ticket), stop: liveTicket(ticket) }, strength: ticket.mandate.strength, ended: ticket.ended,
     attention: ticket.attention && { ...ticket.attention, question: markdown(ticket.attention.question) },
       assignments: ticket.assignments.length, inputs: ticket.inputs.length, undelivered: ticket.undelivered.length,
@@ -196,6 +196,14 @@ function threadStage(thread: Thread, pending: number, tickets: { state: string }
   if (tickets.some(ticket => ticket.state === 'open')) return 'subscribed'
   return tickets.length ? 'dormant' : 'unsubscribed'
 }
+function githubReference(thread: Thread, url?: string) {
+  const address = githubThreadAddress(thread.key)
+  if (!address) return
+  const location = githubLocation(url)
+  const pr = typeof thread.meta.isPr === 'boolean' ? thread.meta.isPr : location?.number === address.number ? location.pr : undefined
+  const kind: 'GitHub' | 'PR' | 'Issue' = pr === undefined ? 'GitHub' : pr ? 'PR' : 'Issue'
+  return { number: address.number, kind }
+}
 export function threadSummary(view: Snapshot, thread: Thread) {
   const { store } = view
   const tickets = thread.subscriptions.map(id => {
@@ -203,11 +211,12 @@ export function threadSummary(view: Snapshot, thread: Thread) {
     return { id, title: ticket?.title ?? id, state: !ticket ? 'unknown' : liveTicket(ticket) ? 'open' : 'ended' }
   })
   const pending = awaitingEval(view, thread).length
+  const origin = threadOrigin(store, thread), github = githubReference(thread, origin.url)
   return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), stage: threadStage(thread, pending, tickets),
     latest: latestOnThread(view, thread), lastAt: thread.lastAt ?? thread.createdAt, createdAt: thread.createdAt,
     subscriptions: thread.subscriptions.length, tickets,
     evaluating: thread.evaluating ? { id: thread.evaluating.id, strength: thread.evaluating.strength, triggers: thread.evaluating.triggerIds.length, startedAt: thread.evaluating.startedAt, deadline: thread.evaluating.deadline } : undefined,
-    pending, pollError: attribute(thread.meta.pollError), ...threadOrigin(store, thread),
+    pending, pollError: attribute(thread.meta.pollError), ...origin, ...github && { github },
     facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadSummaryView = ReturnType<typeof threadSummary>

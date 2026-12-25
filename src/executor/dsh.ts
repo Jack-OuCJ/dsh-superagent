@@ -6,7 +6,7 @@ import { readdirSync, statSync } from 'node:fs'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { STATUS_CODES } from 'node:http'
 import { basename, dirname, join } from 'node:path'
-import { deliveredSinceReport, executionBranch, holdsInputs, humanFollowup, key, latestAssignment, latestReport, liveTicket, reviewInputEligible, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { compareTicketCreation, deliveredSinceReport, executionBranch, holdsInputs, humanFollowup, key, latestAssignment, latestReport, liveTicket, reviewInputEligible, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -896,7 +896,7 @@ export class DshExecutor implements Executor {
    */
   resume(): void {
     // Launch pending tickets oldest first (in acceptance order).
-    for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+    for (const ticket of this.host.store.tickets.open().sort(compareTicketCreation)) {
       const running = runningAssignment(ticket), latest = latestAssignment(ticket)
       if (running && ticket.releaseId) continue // Reconciled against the execution ID, not the Session inbox.
       if (running) {

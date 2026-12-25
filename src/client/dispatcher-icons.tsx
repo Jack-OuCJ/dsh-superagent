@@ -7,6 +7,13 @@ export function PinIcon({ pinned }: { pinned: boolean }) {
   </svg>
 }
 
+export function ActivityIcon() {
+  return <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none"
+    stroke="var(--dt-accent)" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M1.5 8H5L7 2.5L10 13.5L12 8H14.5" />
+  </svg>
+}
+
 export function StepIcon({ status }: { status: 'completed' | 'in_progress' | 'pending' }) {
   if (status === 'completed') return <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
     <circle cx="8" cy="8" r="6.5" fill="currentColor" />
