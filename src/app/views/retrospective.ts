@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { z } from 'zod'
-import { latestAssignment, type Ticket } from '../../core/index.ts'
+import { latestAssignment, type Assignment, type Ticket } from '../../core/index.ts'
 import { KV } from '../../kv.ts'
 import type { ApiResponse } from '../api.ts'
 import type { Store } from '../store.ts'
@@ -15,8 +15,20 @@ const review = z.object({
 }).refine(({ first, rounds, results }) =>
   rounds === Object.values(results).reduce((sum, count) => sum + count, 0) &&
   (first === null ? rounds === 0 : !!results[first]))
+const confidence = z.strictObject({
+  state: z.enum(['verified', 'partial', 'unknown']), reasons: z.array(z.string().trim().min(1)),
+}).refine(({ state, reasons }) => (state === 'verified') === (reasons.length === 0))
+const grantId = z.string().regex(/^\d+:\d+:\d+$/), segmentId = z.string().regex(/^[\w.:-]{1,128}$/)
+const Episode = z.strictObject({
+  grant: grantId, segments: z.array(segmentId).min(1), level: z.enum(['L0', 'L1', 'L2', 'L3', 'L4']).nullable(),
+  startedAt: timestamp.nullable(), readyAt: timestamp.nullable(), deliveryMs: z.number().nonnegative().nullable(),
+  review: review.strict(), confidence: z.strictObject({
+    delivery: confidence, stages: confidence, review: confidence, agents: confidence, overhead: confidence,
+  }),
+})
 const seconds = z.number().nullish()
 const Metrics = z.strictObject({
+  episode: Episode.optional(),
   ticket: z.string(), segment: z.string(), status: z.literal('completed'), partial: z.boolean(), issues: z.array(z.string()),
   startedAt: timestamp.nullable(), readyAt: timestamp.nullable(), endedAt: timestamp.nullable(),
   outcome: z.enum(['completed', 'merged']).nullable(), deliveryMs: z.number().nonnegative().nullable(), firstReview: verdict.nullable(),
@@ -26,20 +38,41 @@ const Metrics = z.strictObject({
 })
 
 const Fact = z.strictObject({
-  ticket: z.string(), grant: z.string().regex(/^\d+:\d+:\d+$/), segment: z.string().regex(/^[\w.:-]{1,128}$/),
+  ticket: z.string(), grant: grantId, segment: segmentId,
   dispatchedAt: timestamp.optional(), startedAt: timestamp.optional(), readyAt: timestamp.optional(), endedAt: timestamp.optional(),
   outcome: z.enum(['completed', 'merged', 'stopped', 'closed', 'dropped']).optional(),
   missingTail: z.boolean(), provisional: z.boolean().optional(),
 })
 
-function projection(store: Store, ticket: Ticket, grant: string) {
+type Segment = { segment: string; startedAt?: string }
+
+// Walk back from the committed tail, not from the first segment claimed by the projection.
+function restartChain({ assignments }: Ticket, tail: Segment, interrupted: (prior: Assignment) => Segment | undefined) {
+  const chain = [tail]
+  for (let i = assignments.length - 2; i >= 0; i--) {
+    const prior = assignments[i]!, next = assignments[i + 1]!
+    if (chain.at(-1)!.segment !== next.id) break // A follow-up starts after a closure.
+    const work = interrupted(prior)
+    if (!work) break
+    if (prior.state !== 'ended' || !prior.endedAt || prior.endedAt > next.createdAt ||
+      (next.startedAt && next.startedAt < next.createdAt) || (work.startedAt && work.startedAt > prior.endedAt) ||
+      (prior.startedAt && (prior.startedAt < prior.createdAt || prior.startedAt > prior.endedAt))) {
+      throw new Error('Unconfirmed restart')
+    }
+    chain.push(work)
+  }
+  return chain.reverse()
+}
+
+function projection(store: Store, ticket: Ticket, { id: grant, at: grantAt }: NonNullable<ReturnType<typeof workflowPermission>>) {
   const { id } = ticket, assignment = latestAssignment(ticket), closed = store.get(KV.workflow.closed(id))
   if (!assignment || closed?.assignment !== assignment.id) return
   const out = join(ticket.execution!.directory, 'observability')
-  const facts = new Map<string, z.infer<typeof Fact>>()
+  const facts = new Map<string, z.infer<typeof Fact>>(), settled = new Set<string>()
   for (const line of readWorkflowFile(join(out, 'finalizations.jsonl')).trim().split('\n')) {
     const fact = Fact.parse(JSON.parse(line))
     if (fact.ticket !== id || !(fact.readyAt || fact.endedAt) || !!fact.outcome !== !!fact.endedAt) throw new Error('Invalid finalization')
+    settled.add(fact.segment) // A closure under another grant is still a boundary, never a measurement.
     if (fact.grant !== grant) continue
     if (facts.has(fact.segment)) throw new Error('Duplicate finalization')
     facts.set(fact.segment, fact)
@@ -74,7 +107,70 @@ function projection(store: Store, ticket: Ticket, grant: string) {
     (summary.deliveryMs !== null && (!start || !latest.readyAt || summary.deliveryMs !== Date.parse(latest.readyAt) - Date.parse(start)))) {
     throw new Error('Inconsistent projection')
   }
-  return summary
+  const { episode, partial } = summary
+  const boundary = (segment: string) => {
+    // A pending closure rules out joining through it, but cannot yet authenticate a later start.
+    const pending = store.get(pendingKey({ ticket: id, segment, grant }))
+    return pending ? { ...pending, provisional: true } : facts.get(segment)
+  }
+  const capturedHere = (segment: string, startedAt?: string) => {
+    const recorded = store.get(KV.workflow.capture(id, segment))
+    // A legacy predecessor starting before the current grant cannot prove
+    // capture during that grant. Never splice it in by recovery time alone.
+    return recorded !== undefined ? recorded === grant : !!startedAt && Date.parse(startedAt) >= grantAt
+  }
+  const chain = restartChain(ticket, latest, prior => {
+    if (prior.endedReason !== 'hostRestarted' || (prior.endedAt && Date.parse(prior.endedAt) < grantAt)) return
+    // Each ready closes the preceding work. The first read after the last ready, if any,
+    // is the only follow-up that can resume across this restart.
+    let closure = boundary(prior.id), closureStart = prior.startedAt, resumed
+    for (const input of ticket.inputs) {
+      const followup = followupSegment(prior.id, input)
+      if (!followup) continue
+      const fact = boundary(followup.segment)
+      if (fact) {
+        closure = fact
+        closureStart = followup.startedAt
+        resumed = undefined
+      } else if (settled.has(followup.segment)) return
+      else if (closure?.readyAt && followup.startedAt > closure.readyAt) resumed ??= followup
+    }
+    if (closure) {
+      if (!resumed || (prior.report?.state === 'ready' && prior.report.at >= resumed.startedAt)) return
+      if (closure.provisional || closure.endedAt || !closure.readyAt || !closureStart ||
+        closure.startedAt !== closureStart || closure.readyAt < closureStart) throw new Error('Unconfirmed follow-up')
+      return capturedHere(resumed.segment, resumed.startedAt) ? resumed : undefined
+    }
+    if (!settled.has(prior.id) && prior.report?.state !== 'ready' && capturedHere(prior.id, prior.startedAt)) {
+      return { segment: prior.id, startedAt: prior.startedAt }
+    }
+  })
+  if (!episode) {
+    const tailOnly = chain.length > 1
+    // missing_manual already requires checks and firstReview to be null, not a missing host clock.
+    if (tailOnly || summary.issues.some(issue => issue !== 'record_overlap' && issue !== 'missing_manual')) {
+      return { partial, deliveryMs: null, firstReview: null }
+    }
+    return summary
+  }
+  if (episode.segments.length !== chain.length || chain.some((work, i) => work.segment !== episode.segments[i])) {
+    throw new Error('Invalid restart chain')
+  }
+  const first = chain[0]!.startedAt
+  // An interrupted segment can lack its start event. Never infer a duration from the tail in that case.
+  const missingStart = episode.segments.length > 1 && episode.startedAt === null && episode.deliveryMs === null &&
+    episode.confidence.delivery.state === 'unknown'
+  if (episode.grant !== grant || episode.segments.at(-1) !== summary.segment ||
+    (episode.segments.length === 1 && summary.level !== undefined && episode.level !== summary.level) ||
+    (!missingStart && episode.startedAt !== (first ?? null)) || episode.readyAt !== summary.readyAt ||
+    (episode.deliveryMs !== null && (!first || !latest.readyAt || episode.deliveryMs !== Date.parse(latest.readyAt) - Date.parse(first)))) {
+    throw new Error('Inconsistent episode')
+  }
+  // Episode reviews reconcile both delivery checks; the raw segment retains the manual verdict.
+  return { partial,
+    deliveryMs: episode.confidence.delivery.state === 'verified' ? episode.deliveryMs : null,
+    firstReview: episode.confidence.review.state === 'verified' ? episode.review.first : null,
+  }
 }
 
 export async function retrospective(store: Store): Promise<ApiResponse<'GET retrospective'>> {
@@ -89,13 +185,13 @@ export async function retrospective(store: Store): Promise<ApiResponse<'GET retr
       if (ticket?.execution?.directory !== directory || ticket.releaseId ||
         (ticket.ended?.outcome !== 'completed' && ticket.ended?.outcome !== 'merged')) continue
       let summary, invalid = false
-      try { summary = projection(store, ticket, token.id) }
+      try { summary = projection(store, ticket, token) }
       catch (error) { invalid = (error as NodeJS.ErrnoException).code !== 'ENOENT' }
       if (workflowPermission(directory, id)?.id !== token.id) continue
       if (invalid) { failed++; continue }
       if (!summary) { missing++; continue }
-      if (summary.partial) { partial++; continue }
-      complete++
+      if (summary.partial) partial++
+      else complete++
       if (summary.deliveryMs !== null) times.push(summary.deliveryMs)
       const first = summary.firstReview
       if (first === 'pass' || first === 'fail' || first === 'blocked') review[first]++

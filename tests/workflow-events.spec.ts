@@ -23,8 +23,12 @@ function fixture() {
   }
   const rows = () => readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   let seq = 0
-  const event = (type: string, data: object, id = 'worker', sequence = ++seq) =>
-    ctx.emit('session/event', { id } as never, { type, seq: sequence, time: Date.now(), data } as never)
+  const event = (type: string, data: object, id = 'worker', sequence = ++seq, envelope = {}) =>
+    ctx.emit('session/event', { id } as never, { type, seq: sequence, time: Date.now(), data, ...envelope } as never)
+  const receipt = (data: object, sequence: number, source: number, replace = false) =>
+    event('tool/result', data, 'worker', sequence, {
+      surfaceOp: replace ? { op: 'replace', startSeq: source, endSeq: source } : 'append', sourceEventSeqs: [source],
+    })
   onTestFinished(() => { observer.dispose(); rmSync(directory, { recursive: true, force: true }); vi.useRealTimers(); vi.restoreAllMocks() })
   const dispatch = (callId: string, next: () => Promise<object>, name = 'read', args = {}) =>
     ctx.waterfall('tools/execute', { agent: { id: 'worker' }, name, callId, arguments: args } as never, next as never)
@@ -38,7 +42,7 @@ function fixture() {
     expect(actual).toBe(stream)
     if (!purpose) frame({ type: 'start', ...step })
   }
-  return { info, dir, gate, file, ctx, observer, install, enable, rows, event, dispatch, frame, chunk, stream, lookup }
+  return { info, dir, gate, file, ctx, observer, install, enable, rows, event, receipt, dispatch, frame, chunk, stream, lookup }
 }
 
 it('requires this ticket’s live grant on each write; keeps historical facts and measures only recording', () => {
@@ -100,6 +104,17 @@ it('never follows log links or blocks work; reports gaps and recovers dispatch a
 })
 
 const step = { turn: 3, step: 1 }
+
+it('marks only a reopened ticket start and does not accept a caller-supplied closure flag', () => {
+  const { info, observer, enable, rows } = fixture()
+  enable()
+  const at = new Date().toISOString()
+  observer.record({ ...info, startedAt: at }, 'ticket.paused', { afterClosure: true })
+  observer.record({ ...info, segment: 'second', afterClosure: true, startedAt: at, dispatchedAt: at }, 'ticket.resumed')
+  expect(rows().filter(row => 'afterClosure' in row)).toMatchObject([
+    { kind: 'ticket.started', segment: 'second', afterClosure: true },
+  ])
+})
 
 it('marks mid-segment activation, rechecks consent at settlement and does no lookup per delta', async () => {
   const { dir, gate, event, stream, chunk, lookup, info, enable, rows, dispatch } = fixture()
@@ -172,6 +187,345 @@ it('does not wrap unobserved calls or treat a nonzero foreground exit as a passe
   event('tool/result', { ...step, message: { toolCallId: callId, isError: false } })
   expect(rows().find(row => row.kind === 'job.mode')).toMatchObject({ mode: 'foreground', jobId: 'fg' })
   expect(rows().find(row => row.kind === 'tool.result')).toMatchObject({ status: 'failed', exitCode: 9, check: 'test' })
+})
+
+it('keeps both failed executions when pruning and replay overlap a reused call id in the same step', async () => {
+  const { dispatch, enable, event, receipt, rows, ctx } = fixture()
+  enable()
+  const callId = 'same'
+  const call = { ...step, callId, name: 'bash', arguments: 'secret' }
+  const data = { ...step, message: { toolCallId: callId, isError: false, content: 'secret' }, meta: 'secret' }
+  const run = async (seq: number, exitCode: number) => {
+    const result = { isError: false, value: { kind: 'foreground', exitCode } }
+    event('tool/call', call, 'worker', seq)
+    await dispatch(callId, async () => result, 'bash', { command: 'pnpm test' })
+    ctx.emit('tools/result', { agent: { id: 'worker' }, name: 'bash', callId } as never, result as never)
+  }
+  await run(1, 9)
+  receipt(data, 2, 1)
+  await run(3, 7)
+  receipt(data, 4, 2, true)
+  event('tool/call', call, 'worker', 1)
+  receipt(data, 2, 1)
+  receipt(data, 5, 1)
+  receipt(data, 6, 3)
+  const facts = rows().filter(row => row.kind === 'tool.result')
+  expect(facts.at(-1)).toMatchObject({ status: 'failed', exitCode: 7, check: 'test' })
+  expect(facts.map(row => row.resultOrigin)).toEqual(['execution', 'replacement', 'replay', 'replay', 'execution'])
+  expect(facts[0]).toMatchObject({ status: 'failed', exitCode: 9, check: 'test' })
+  expect(new Set(facts.map(row => row.id)).size).toBe(5)
+  for (const ignored of facts.slice(1, 4)) {
+    expect(ignored.sourceResultId).toBe(facts[0].id)
+    expect(ignored).not.toHaveProperty('check')
+  }
+  for (const seq of [1, 3]) {
+    const id = `worker:${seq}:tool.call`
+    expect(rows().filter(row => row.callEventId === id && (!row.resultOrigin || row.resultOrigin === 'execution'))
+      .map(row => row.kind)).toEqual(expect.arrayContaining(['tool.call', 'tool.start', 'tool.end', 'tool.result']))
+  }
+  expect(JSON.stringify(rows())).not.toContain('secret')
+})
+
+it('retains unresolved and synthetic results without consuming the next matching request', async () => {
+  const { event, receipt, rows, info, enable, dispatch } = fixture()
+  enable()
+  const call = { ...step, callId: 'same', name: 'read' }
+  const data = { ...step, message: { toolCallId: call.callId, isError: false } }
+  event('tool/call', call, 'worker', 1)
+  info.segment = 'next'
+  event('tool/call', call, 'worker', 2)
+  await dispatch(call.callId, async () => ({}))
+  receipt(data, 3, 1)
+  receipt({ ...data, turn: 1 }, 4, 2)
+  event('tool/result', data, 'worker', 5, { sourceEventSeqs: [1, 2], surfaceOp: 'append' })
+  receipt({ ...data, error: { code: 'TOOL_OUTCOME_UNKNOWN', reason: 'secret' }, message: { ...data.message, isError: true } }, 6, 2)
+  receipt(data, 7, 2)
+  event('tool/call', call, 'worker', 8)
+  await dispatch(call.callId, async () => ({}))
+  event('tool/result', data, 'worker', 9)
+  receipt(data, 10, 8)
+  receipt({ ...data, turn: 1 }, 11, 8)
+  const results = rows().filter(row => row.kind === 'tool.result')
+  expect(results.map(row => row.resultOrigin)).toEqual([
+    'unknown', 'unknown', 'unknown', 'unknown', 'execution', 'unknown', 'execution', 'unknown',
+  ])
+  expect(results.map(row => row.callEventId)).toEqual([
+    'worker:1:tool.call', undefined, undefined, undefined, 'worker:2:tool.call', undefined, 'worker:8:tool.call', undefined,
+  ])
+  expect(results[3].status).toBe('failed')
+  expect(JSON.stringify(results)).not.toContain('secret')
+})
+
+it('requires normal batch citations and ignores premature success while keeping legacy commit support', async () => {
+  const { event, receipt, rows, enable, dispatch } = fixture()
+  enable()
+  const callId = 'fresh'
+  const data = { ...step, message: { toolCallId: callId, isError: false } }
+  event('tool/call', { ...step, name: 'read', callId }, 'worker', 1)
+  receipt(data, 2, 1)
+  await dispatch(callId, async () => ({}))
+  event('tool/result', data, 'worker', 3, { surfaceOp: 'append' })
+  event('tool/result', { ...step, message: { toolCallId: callId, isError: true } }, 'worker', 4)
+  const results = rows().filter(row => row.kind === 'tool.result')
+  expect(results.map(row => row.resultOrigin)).toEqual(['unknown', 'unknown', 'execution'])
+  expect(results.at(-1)).toMatchObject({ rejected: false, status: 'failed', callEventId: 'worker:1:tool.call' })
+})
+
+it('ties foreground exit status to the exact dispatch when earlier tool callbacks arrive late', async () => {
+  const { event, ctx, receipt, rows, enable, info } = fixture()
+  enable()
+  const callId = 'same'
+  const run = async (seq: number) => {
+    const exec = { agent: { id: 'worker' }, name: 'bash', arguments: { command: 'pnpm build' }, callId, token: Symbol() }
+    event('tool/call', { ...step, name: exec.name, callId }, 'worker', seq)
+    await ctx.waterfall('tools/execute', exec as never, (async () => ({})) as never)
+    return (code: number) => ctx.emit('tools/result', exec as never, { isError: false, value: { kind: 'foreground', exitCode: code } } as never)
+  }
+  const first = await run(1)
+  info.segment = 'second'
+  const second = await run(2)
+  const third = await run(3)
+  third(12)
+  second(3)
+  first(0)
+  const data = { ...step, message: { toolCallId: callId, isError: false } }
+  receipt(data, 4, 2)
+  receipt(data, 5, 3)
+  expect(rows().filter(row => row.resultOrigin === 'execution').map(row => [row.status, row.exitCode]))
+    .toEqual([['failed', 3], ['failed', 12]])
+})
+
+it('SP-06: does not assign either dispatch when two indistinguishable requests precede both starts', async () => {
+  const { event, ctx, receipt, rows, enable, info } = fixture()
+  enable()
+  Object.assign(info, { afterClosure: true })
+  const call = { ...step, callId: 'shared', name: 'bash' }
+  const run = async (exitCode: number) => {
+    const exec = { agent: { id: 'worker' }, name: call.name, callId: call.callId, token: Symbol(), arguments: { command: 'pnpm build' } }
+    const result = { isError: false, value: { kind: 'foreground', exitCode } }
+    await ctx.waterfall('tools/execute', exec as never, (async () => result) as never)
+    ctx.emit('tools/result', exec as never, result as never)
+  }
+  const data = { ...step, message: { toolCallId: call.callId, isError: false } }
+  event('tool/call', call, 'worker', 1)
+  event('tool/call', call, 'worker', 2)
+  await run(8)
+  await run(0)
+  receipt(data, 3, 1)
+  receipt({ ...step, message: { ...data.message, isError: true } }, 4, 2)
+  expect(rows().filter(row => row.kind === 'tool.start' || row.kind === 'tool.end')).toHaveLength(0)
+  const results = rows().filter(row => row.kind === 'tool.result')
+  expect(results.map(row => row.resultOrigin)).toEqual(['unknown', 'unknown'])
+  for (const row of results) {
+    for (const field of ['callEventId', 'exitCode', 'check', 'rejected']) expect(row).not.toHaveProperty(field)
+  }
+  event('tool/call', call, 'worker', 5)
+  await run(9)
+  receipt(data, 6, 5)
+  expect(rows().findLast(row => row.kind === 'tool.result')).toMatchObject({
+    resultOrigin: 'execution', callEventId: 'worker:5:tool.call', exitCode: 9, status: 'failed',
+  })
+})
+
+it('SP-06: tokenless callbacks cannot transfer an exit between overlapping same-name calls', async () => {
+  const { event, receipt, rows, ctx, dispatch, enable } = fixture()
+  enable()
+  const call = { ...step, name: 'bash', callId: 'shared' }
+  for (const seq of [1, 2]) {
+    event('tool/call', call, 'worker', seq)
+    await dispatch(call.callId, async () => ({}), call.name, { command: 'pnpm test' })
+  }
+  for (const exitCode of [9, 0]) {
+    const result = { isError: false, value: { kind: 'foreground', exitCode } }
+    ctx.emit('tools/result', { agent: { id: 'worker' }, name: call.name, callId: call.callId } as never, result as never)
+  }
+  const data = { ...step, message: { toolCallId: call.callId, isError: false } }
+  receipt(data, 3, 1)
+  receipt(data, 4, 2)
+  const results = rows().filter(row => row.kind === 'tool.result')
+  expect(results.map(row => row.resultOrigin)).toEqual(['unknown', 'unknown'])
+  for (const row of results) {
+    expect(row).not.toHaveProperty('exitCode')
+    expect(row).not.toHaveProperty('callEventId')
+  }
+})
+
+it('SP-06: a tokenless callback cannot invalidate a failure already observed on the original execution', async () => {
+  const { event, ctx, receipt, enable, rows } = fixture()
+  enable()
+  const call = { ...step, name: 'bash', callId: 'shared' }
+  const start = async (seq: number) => {
+    const exec = { agent: { id: 'worker' }, name: call.name, callId: call.callId, arguments: { command: 'pnpm test' } }
+    event('tool/call', call, 'worker', seq)
+    await ctx.waterfall('tools/execute', exec as never, (async () => ({})) as never)
+    return exec
+  }
+  const first = await start(1)
+  await start(2)
+  ctx.emit('tools/result', first as never, { isError: false, value: { kind: 'foreground', exitCode: 10 } } as never)
+  ctx.emit('tools/result', { ...first } as never, { isError: false, value: { kind: 'foreground', exitCode: 0 } } as never)
+  const data = { ...step, message: { toolCallId: call.callId, isError: false } }
+  receipt(data, 3, 1)
+  receipt(data, 4, 2)
+  const results = rows().filter(row => row.kind === 'tool.result')
+  expect(results.map(row => [row.resultOrigin, row.exitCode])).toEqual([['execution', 10], ['unknown', undefined]])
+})
+
+it('SP-06: overlapping jobs keep their creating dispatch even when the provider reuses an id', async () => {
+  const { event, ctx, receipt, rows, enable } = fixture()
+  enable()
+  const call = { ...step, name: 'bash', callId: 'shared' }
+  const unblock = Promise.withResolvers<void>()
+  const start = (seq: number, jobId: string, command: string, wait: Promise<void>) => {
+    event('tool/call', call, 'worker', seq)
+    const exec = { agent: { id: 'worker' }, name: call.name, callId: call.callId, token: Symbol(), arguments: { command } }
+    const work = ctx.waterfall('tools/execute', exec as never, (async () => {
+      await wait
+      event('job/registered', { owner: 'worker', jobId, startedAt: Date.now(), toolCall: { callId: call.callId } }, 'worker', seq === 1 ? 4 : 3)
+      return {}
+    }) as never)
+    return { work, finish: (value: object) => ctx.emit('tools/result', exec as never, { isError: false, value } as never) }
+  }
+  const first = start(1, 'record', 'python observe.py secret', unblock.promise)
+  const second = start(2, 'check', 'pnpm test', Promise.resolve())
+  await second.work
+  unblock.resolve()
+  await first.work
+  first.finish({ kind: 'foreground', exitCode: 0 })
+  second.finish({ kind: 'background', jobId: 'check' })
+  const data = { ...step, message: { toolCallId: call.callId } }
+  receipt(data, 5, 1)
+  receipt(data, 6, 2)
+  const modes = rows().filter(row => row.kind === 'job.mode')
+  expect(modes.map(row => [row.jobId, row.mode, row.recordOnly])).toEqual([
+    ['record', 'foreground', true], ['check', 'background', undefined],
+  ])
+  expect(JSON.stringify(rows())).not.toContain('secret')
+})
+
+it('closes only the matching report tail, even if a reopened segment reports with the same id', async () => {
+  const { observer, info, dispatch, event, receipt, enable, rows } = fixture()
+  enable()
+  const call = { ...step, name: 'orchestrator_report', callId: 'report' }
+  const data = { ...step, message: { toolCallId: call.callId } }
+  const begin = async (seq: number, done: () => void) => {
+    event('tool/call', call, 'worker', seq)
+    await dispatch(call.callId, async () => {
+      expect(observer.retainReport({ ...info }, done)).toBeTypeOf('function')
+      return {}
+    }, call.name)
+  }
+  const first = vi.fn(), second = vi.fn()
+  await begin(2, first)
+  receipt(data, 3, 1, true)
+  receipt({ ...data, step: 2 }, 4, 2)
+  expect(first).not.toHaveBeenCalled()
+  Object.assign(info, { segment: 'next', afterClosure: true })
+  await begin(5, second)
+  event('tool/result', data, 'worker', 6)
+  expect(first).not.toHaveBeenCalled()
+  expect(second).not.toHaveBeenCalled()
+  receipt(data, 7, 5)
+  expect(second).toHaveBeenCalledOnce()
+  expect(first).not.toHaveBeenCalled()
+  receipt(data, 8, 2)
+  expect(first).toHaveBeenCalledOnce()
+  expect(rows().filter(row => row.resultOrigin === 'execution').map(row => row.segment)).toEqual(['next', 'development1'])
+})
+
+it('keeps only rewrites linked to the reopened capture, not old or expired report evidence', async () => {
+  const { info, event, receipt, dispatch, rows, enable } = fixture()
+  enable()
+  const call = { ...step, name: 'read', callId: 'same' }
+  const data = { ...step, message: { toolCallId: call.callId } }
+  const run = async (seq: number) => {
+    event('tool/call', call, 'worker', seq)
+    await dispatch(call.callId, async () => ({}))
+    receipt(data, seq + 1, seq)
+  }
+  await run(1)
+  Object.assign(info, { afterClosure: true, segment: 'next' })
+  await run(3)
+  receipt(data, 5, 2, true)
+  receipt(data, 6, 1)
+  receipt(data, 7, 4, true)
+  receipt(data, 8, 3)
+  expect(rows().filter(row => row.segment === 'next' && row.resultOrigin).map(row => row.resultOrigin))
+    .toEqual(['execution', 'replacement', 'replay'])
+})
+
+it.each(['cited', 'legacy'])('retires an unstarted %s request before another execution with the same id', async format => {
+  const { enable, event, receipt, dispatch, ctx, rows } = fixture()
+  enable()
+  const call = { ...step, name: 'bash', callId: 'again' }
+  const message = { toolCallId: call.callId }
+  event('tool/call', call, 'worker', 1)
+  const recovery = { ...step, message: { ...message, isError: true }, error: { code: 'TOOL_NOT_STARTED' } }
+  if (format === 'legacy') event('tool/result', recovery, 'worker', 2)
+  else receipt(recovery, 2, 1)
+  const next = { ...call, turn: 4 }
+  event('tool/call', next, 'worker', 3)
+  const result = { isError: false, value: { kind: 'foreground', exitCode: 9 } }
+  await dispatch(call.callId, async () => result, call.name, { command: 'pnpm test' })
+  ctx.emit('tools/result', { agent: { id: 'worker' }, ...next } as never, result as never)
+  receipt({ ...next, message }, 4, 3)
+  expect(rows().filter(e => e.kind === 'tool.result')).toMatchObject([
+    { resultOrigin: 'unknown', recovery: true, requestRef: 'worker:1:tool.call' },
+    { resultOrigin: 'execution', exitCode: 9, status: 'failed', check: 'test' },
+  ])
+})
+
+it('SP-03: keeps cited local recovery after reopening without executing or admitting old reports', async () => {
+  const { info, event, receipt, dispatch, rows, enable, gate, observer } = fixture()
+  enable()
+  const call = { ...step, name: 'orchestrator_report', callId: 'report' }
+  const failed = { ...step, message: { toolCallId: call.callId, isError: true, content: 'secret' } }
+  const recovery = (code: string) => ({ ...failed, error: { code, reason: 'secret' } })
+  event('tool/call', call, 'worker', 1)
+  Object.assign(info, { afterClosure: true, segment: 'next' })
+  event('tool/call', call, 'worker', 2)
+  const done = vi.fn()
+  await dispatch(call.callId, async () => { observer.retainReport(info, done); return {} }, call.name)
+  receipt(recovery('TOOL_OUTCOME_UNKNOWN'), 3, 1)
+  receipt({ ...recovery('TOOL_NOT_STARTED'), turn: 1 }, 4, 2)
+  receipt(recovery('TOOL_OUTCOME_UNKNOWN'), 5, 2)
+  receipt(recovery('TOOL_NOT_STARTED'), 6, 2)
+  expect(done).not.toHaveBeenCalled()
+  const facts = rows().filter(row => row.kind === 'tool.result')
+  expect(facts.map(row => [row.id, row.resultOrigin, row.status])).toEqual([
+    ['worker:5:tool.result', 'unknown', 'failed'], ['worker:6:tool.result', 'unknown', 'failed'],
+  ])
+  for (const row of facts) expect(row).not.toHaveProperty('callEventId')
+  expect(JSON.stringify(rows())).not.toContain('secret')
+  rmSync(gate)
+  enable()
+  receipt(recovery('TOOL_OUTCOME_UNKNOWN'), 7, 2)
+  expect(rows().filter(row => row.kind === 'tool.result')).toEqual(facts)
+  expect(done).not.toHaveBeenCalled()
+})
+
+it('does not write an old report into a renewed grant or confuse fresh sequence numbers with replay', async () => {
+  const { info, observer, event, receipt, dispatch, rows, gate, enable } = fixture()
+  enable()
+  const call = { ...step, name: 'orchestrator_report', callId: 'report' }
+  const data = { ...step, message: { toolCallId: call.callId } }
+  const done = vi.fn()
+  event('tool/call', call, 'worker', 1)
+  await dispatch(call.callId, async () => {
+    observer.retainReport(info, done)
+    return {}
+  }, call.name)
+  const count = rows().length
+  rmSync(gate)
+  enable()
+  receipt(data, 2, 1)
+  expect(rows()).toHaveLength(count)
+  expect(done).not.toHaveBeenCalled()
+  event('tool/call', { ...call, name: 'read' }, 'worker', 3)
+  await dispatch(call.callId, async () => ({}))
+  receipt(data, 2, 1)
+  receipt(data, 4, 3)
+  expect(rows().find(row => row.kind === 'tool.result')).toMatchObject({ callEventId: 'worker:3:tool.call', resultOrigin: 'execution' })
 })
 
 it('links nested activations to the worker by run, never by a dispatch return', () => {
@@ -249,6 +603,33 @@ it('records wait budgets and outcomes separately from reads, only for observed j
     { callId: 'abort', reason: 'cancelled' },
   ])
   expect(data[2]).not.toHaveProperty('requestedMs')
+  expect(JSON.stringify(rows())).not.toContain('secret')
+})
+
+it('summarizes tools only on successful, classifiable messages and never saves content', () => {
+  const { enable, event, stream, rows } = fixture()
+  enable()
+  const tool = { type: 'tool-call', name: 'bash', arguments: 'secret', id: 'a' }
+  const settle = (content: unknown, interrupted = false) => {
+    event('step/start', step)
+    stream()
+    event('assistant/message', { ...step, interrupted, message: { content } })
+  }
+  settle([tool, { ...tool, id: 'b' }])
+  settle([tool, { type: 'reasoning', text: 'secret' }])
+  settle([{ type: 'text', text: 'secret' }])
+  settle([tool], true)
+  settle('secret')
+  settle([null])
+  const ends = rows().filter(row => row.kind === 'attempt.end')
+  expect(ends).toHaveLength(6)
+  expect(ends.slice(0, 3)).toMatchObject([
+    { onlyTools: true, toolCount: 2 }, { onlyTools: false, toolCount: 1 }, { onlyTools: false, toolCount: 0 },
+  ])
+  for (const row of ends.slice(3)) {
+    expect(row).not.toHaveProperty('onlyTools')
+    expect(row).not.toHaveProperty('toolCount')
+  }
   expect(JSON.stringify(rows())).not.toContain('secret')
 })
 

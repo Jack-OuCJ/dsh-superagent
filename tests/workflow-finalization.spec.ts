@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { feishu, startRuntime } from './fixtures/host.ts'
+import { KV } from '../src/kv.ts'
 
 // The companion collector is not a package dependency. Opt into the cross-repo suite
 // with an explicit trusted checkout, never a helper found in the accepted Workspace.
@@ -94,7 +95,10 @@ integration('B01/B06: pre-enabled, no notes: ready is enough even with the PR op
   expect(replay().segments).toEqual([first])
   const log = read('runtime.jsonl')
   const merged = await summary()
-  expect(merged).toMatchObject({ complete: 0, partial: 1, failed: 0, delivery: { count: 0, p50Ms: null, p90Ms: null } })
+  const elapsed = Date.parse(readyAt) - Date.parse(current().assignments[0]!.startedAt!)
+  expect(result.episode.confidence.delivery.state).toBe('verified')
+  expect(merged).toMatchObject({ complete: 0, partial: 1, failed: 0,
+    delivery: { count: 1, p50Ms: elapsed, p90Ms: elapsed }, review: { pass: 0, fail: 0, blocked: 0 } })
   expect(await summary()).toEqual(merged)
   expect(read('runtime.jsonl')).toBe(log)
 })
@@ -174,6 +178,46 @@ integration('summarizes the latest authorized segment once, only after the reope
   expect(latest).toMatchObject({ partial: false, firstReview: 'fail', deliveryMs: expect.any(Number) })
   expect(await summary()).toEqual({ complete: 1, partial: 0, missing: 0, failed: 0,
     delivery: { count: 1, p50Ms: latest.deliveryMs, p90Ms: latest.deliveryMs }, review: { pass: 0, fail: 1, blocked: 0 } })
+})
+
+integration('keeps distinct cited calls separate even when neither dispatch is identifiable', async () => {
+  const { h, sessionId, emit, replay } = await fixture()
+  const call = { turn: 1, step: 1, name: 'bash', callId: 'same' }
+  emit('tool/call', call)
+  emit('tool/call', call)
+  for (let i = 0; i < 2; i++) {
+    await h.ctx.waterfall('tools/execute', { agent: { id: sessionId }, ...call, arguments: {} } as never,
+      (async () => ({})) as never)
+  }
+  for (const seq of [1, 2]) {
+    h.ctx.emit('session/event', { id: sessionId } as never, { type: 'tool/result', time: Date.now(), seq: seq + 2,
+      surfaceOp: 'append', sourceEventSeqs: [seq], data: { ...call, message: { toolCallId: call.callId, isError: seq === 2 } } } as never)
+  }
+  const data = replay()
+  expect(data.segments[0].tools).toHaveLength(2)
+  expect(data.receipts).toHaveLength(2)
+  for (const item of data.receipts) expect(item).toMatchObject({ ambiguous: true, duplicate: false, conflict: false })
+})
+
+integration('does not join an unfinished assignment observed before the current grant', async () => {
+  const { h, current, ticket, dir, report, obs, metrics, replay } = await fixture()
+  const active = current(), start = active.assignments[0]!.createdAt
+  const at = (ms: number) => new Date(Date.parse(start) - ms).toISOString()
+  active.assignments.unshift({ id: 'old', state: 'ended', createdAt: at(4000), startedAt: at(3000),
+    endedAt: at(1000), endedReason: 'hostRestarted' })
+  h.runtime.store.tickets.save(active)
+  writeFileSync(join(dir, 'runtime.jsonl'), JSON.stringify({ v: 2, source: 'superagent', ticket: ticket.id,
+    id: 'old-start', grant: '1:2:3', segment: 'old', kind: 'ticket.started', at: at(3000), level: 'L4' }) + '\n')
+  await report('progress')
+  obs('start', 'feature')
+  obs('level', 'L2', 'module')
+  await report('ready')
+  const result = await metrics(active.assignments[1]!.id)
+  expect(replay().episodes).toHaveLength(2)
+  expect(result.episode).toMatchObject({ level: 'L2', segments: [active.assignments[1]!.id] })
+  expect(h.runtime.store.get(KV.workflow.capture(ticket.id, active.assignments[1]!.id))).toBe(result.episode.grant)
+  expect((await h.api('GET', 'retrospective')).body).toMatchObject({ failed: 0,
+    delivery: { count: 1, p50Ms: result.deliveryMs } })
 })
 
 integration('B05: a restart during the pending tail recovers only the committed observation', async () => {
@@ -455,6 +499,20 @@ it.runIf(source && process.getuid?.() !== 0)('B05: Python failing to open the en
   } finally { chmodSync(file, 0o600) }
   await h.restart()
   expect(await metrics()).toMatchObject({ readyAt: current().assignments[0]!.report!.at })
+})
+
+integration('rejects a linked replay helper before Python can import it', async () => {
+  const { h, report, dir } = await fixture()
+  const helper = join(realpathSync(h.directory), 'Projects/home-repo/.agents/skills/engineering-observability/scripts/episodes.py')
+  const copy = join(h.directory, 'copy.py')
+  cpSync(helper, copy)
+  expect(realpathSync(helper)).toBe(helper)
+  unlinkSync(helper)
+  symlinkSync(copy, helper)
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  await report('ready')
+  await vi.waitFor(() => expect(warning).toHaveBeenCalledWith(expect.stringContaining('workflow finalization pending')))
+  expect(existsSync(join(dir, 'metrics.json'))).toBe(false)
 })
 
 integration('B07: a new input can itself authorize Debug for ongoing work', async () => {
