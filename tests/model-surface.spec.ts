@@ -9,7 +9,8 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { latestAssignment } from '../src/core/index.ts'
-import { promptParts } from '../src/app/prompts.ts'
+import { environmentSection, promptParts } from '../src/app/prompts.ts'
+import { HEAVY_JOB_GUIDANCE } from '../src/executor/heavy-jobs.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { Runtime } from '../src/app/runtime.ts'
@@ -39,7 +40,7 @@ interface Skill { name: string; description: string; content: string }
  * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
  */
 // Include cross-repository routing and the worker's strict acceptance report schema.
-const BUDGET: Record<Role, number> = { orchestrator: 59_500, worker: 48_500 }
+const BUDGET: Record<Role, number> = { orchestrator: 36_000, worker: 26_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
@@ -51,15 +52,6 @@ const REPORT_WORDS = /^(ready|waiting|blocked|failed|progress|running|queued)$/
 /** Retired terminology superseded by `docs/001`. */
 const LEGACY: [word: string, pattern: RegExp][] = [['reopen', /reopen/i], ['event/', /(?<![\w-])event\//], ['task/', /(?<![\w-])task\//],
   ['member', /\bmembers?\b/i], ['topic', /\btopics?\b/i], ['admission_', /\badmission_/], ['guide/', /\bguide\//]]
-/** Disallowed phrases in generated or static model-facing text. */
-const BANNED: [rule: string, where: RegExp, phrase: RegExp][] = [
-  ['An out-of-scope proactive ticket ends as dropped', /^worker (prompt from the runtime|input assignment \(inferred\))$/, /report blocked/i],
-  ['A question goes back where the person who raised it wrote', /./, /always returns to the original|ask(?: promptly)? in the original ticket conversation/i],
-  ['The main Session has no tool that messages a worker', /./, /request the answer through the worker/i],
-  ['A stop goes through orchestrator_route, not through an assessment', /^assessment instructions$/, /decision=stop/i],
-]
-/** Known failures tolerated for now, by the file that owns the text; keep empty. */
-const KNOWN_FAILURES: [owner: string, failure: string][] = []
 
 const MEMBER = 'ou_alice', CHAT = 'oc_team'
 const feishu = (id: string, text: string, overrides: Record<string, unknown> = {}) => feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT,
@@ -299,7 +291,28 @@ beforeAll(async () => {
 afterAll(async () => { await host?.stop() })
 const toolsOf = (role: Role) => host.tools.get(role === 'orchestrator' ? host.runtime.masterId : sessions.workerA)!
 
-/** Check collected surfaces for unregistered tools, invalid enum options, legacy terms, banned phrases, and cross-role tool references. */
+// Runtime preview at 27d404f, same explicit Ticket and deployment as drive(). Include the worker's fixed appendices.
+const BASELINE = { orchestrator: 41_381, worker: 34_338 }
+it.each(['orchestrator', 'worker'] as const)('checks the %s preview against actual injection and the fixed budget', role => {
+  const { runtime } = host
+  const { revision, config } = runtime.prompts.current()
+  const preview = runtime.prompts.preview(config)
+  const worker = role === 'worker'
+  const injected = host.sections.get(worker ? sessions.workerA : runtime.masterId)!({})
+  const env = preview.parts[role].find(part => part.name === 'runtime/environment')!.text
+  const actualEnv = worker ? environmentSection(config, runtime.ticketEnvironment(runtime.store.tickets.get(sessions.a)!)) : env
+  const addon = worker ? preview.workerSuffix : ''
+  const prefix = `[dsh-superagent prompt revision ${revision}]\n`
+  expect(injected).toBe(prefix + preview[role].replace(env, () => actualEnv) + (addon || '\n'))
+  const fixed = preview.parts[role].filter(part => !['runtime/environment', 'runtime/policy'].includes(part.name))
+    .map(part => part.text).join('\n\n') + addon
+  const count = [...fixed.replace(/\r\n?/g, '\n')].length
+  expect(preview.lengths.fixed[role]).toBe(count)
+  expect(count).toBeLessThanOrEqual(worker ? BASELINE.worker / 2 : BASELINE.orchestrator)
+  if (worker) expect(injected.split(HEAVY_JOB_GUIDANCE)).toHaveLength(2)
+})
+
+/** Check collected surfaces for unregistered tools, invalid enum options, legacy terms and cross-role tool references. */
 function failures(): Map<string, string> {
   const found = new Map<string, string>()
   const options = new Map<string, Set<string>>()
@@ -320,7 +333,6 @@ function failures(): Map<string, string> {
       }
     }
     for (const [word, pattern] of LEGACY) if (pattern.test(text)) fail(`legacy word "${word}"`)
-    for (const [rule, scope, phrase] of BANNED) if (scope.test(where) && phrase.test(text)) fail(`breaks "${rule}"`)
     for (const [name] of text.matchAll(/\bDSH_SUPERAGENT_[A-Z][A-Z_]*[A-Z]\b/g)) if (!variables.has(name)) fail(`${name} is not a variable`)
     // A ticket's or worker's state is a card state; a report state is named with the word report.
     const states = [...text.matchAll(/\b([a-z]+(?:\/[a-z]+)*) (?:tickets?|workers?)\b/g), ...text.matchAll(/\b(?:tickets?|workers?) (?:is|are)(?: still)? ([a-z]+)\b/g)]
@@ -369,11 +381,7 @@ it('collects both roles\' tools, prompts, skills and inputs', () => {
 })
 
 it('names only registered tools, schema options, environment variables and glossary words, with the enforced word limits', () => {
-  const found = failures(), known = new Map(KNOWN_FAILURES.map(([owner, failure]) => [failure, owner]))
-  const drift = [...found].filter(([failure]) => !known.has(failure)).map(([failure, owner]) => `${owner}: ${failure}`)
-  const fixed = [...known].filter(([failure]) => !found.has(failure))
-    .map(([failure, owner]) => `${owner}: ${failure} (fixed: drop it from KNOWN_FAILURES)`)
-  expect([...drift, ...fixed], 'model-facing text differs from KNOWN_FAILURES; each line starts with the owner of the text').toEqual([])
+  expect([...failures()].map(([failure, owner]) => `${owner}: ${failure}`)).toEqual([])
 })
 
 it('enforces the word limits the text states', async () => {
@@ -398,12 +406,16 @@ it.each(['orchestrator', 'worker'] as const)('keeps the %s within its character 
   expect(prompt + tools, `${prompt} characters of prompt and ${tools} of tools`).toBeLessThanOrEqual(BUDGET[role])
 })
 
-it('keeps the routing rules in dispatch, which says the main Session may accept the rest of a stop message as new work', () => {
-  const route = toolsOf('orchestrator').get('orchestrator_route')!.description
-  const dispatch = surfaces.find(surface => surface.where === 'orchestrator prompt runtime/dispatch')!.text
-  expect(dispatch).toContain('you may accept the rest of the message as new work')
-  expect(dispatch).toContain('decide those whose card already settles them in one orchestrator_route call')
-  expect(route).not.toMatch(/needs a new ticket on another explicit instruction/)
+it.each(['orchestrator', 'worker'] as const)('makes Source protocols reachable on demand, not resident in the %s prompt', role => {
+  const id = role === 'worker' ? sessions.workerA : host.runtime.masterId
+  const prompt = host.sections.get(id)!({})
+  const preview = host.runtime.prompts.preview(host.runtime.prompts.current().config)
+  for (const name of ['github', 'feishu']) {
+    const skill = host.skills.get(id)!.find(entry => entry.name === `dsh-superagent-${name}`)!
+    expect(prompt).toContain(skill.name)
+    expect(skill.content).toBe(preview.skills[name])
+    expect(prompt).not.toContain(skill.content)
+  }
 })
 
 it('lists in the main Session\'s Policy section exactly the enabled rules, as the drive\'s save left them', () => {

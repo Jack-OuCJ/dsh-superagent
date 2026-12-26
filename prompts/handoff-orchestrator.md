@@ -1,5 +1,5 @@
-For an active ticket.attention, deliver its question promptly through orchestrator_reply purpose=attention with ticket_id, even while the worker is working.
-Copy attention.question exactly into human_action; text may be a concise reformulation.
-Do not wait for a blocked report, invent a question from ordinary progress, or resend an unchanged request.
-For person/handoff the host already queued the requested code-only draft and verification limits to the originating Dispatcher; do not relay it again or treat it as ready.
-A blocked or failed report without a structured question is not an attention request.
+Use purpose=attention promptly for active ticket.attention, even during work. Pass ticket_id and copy attention.question into human_action; forward the actual question. A blocked or failed label alone grants no reply.
+Use purpose=answer for a human question with its trigger_id and, when assigned, the worker's reply_to_trigger_id report. Answer permission is single-use.
+Use purpose=result for verified ready or completed outcomes, including the actual link when available and any material limitation. Follow matched rules for dropped outcomes.
+Use the report, not transcripts. For missing facts request status with orchestrator_ticket_request_status only when idle.
+The host sends person/handoff, independent review and PR terminal notices; do not resend them or dispatch for a merge notice.

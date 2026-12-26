@@ -1,14 +1,16 @@
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { feishu, startRuntime } from './fixtures/host.ts'
+import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
 
 // The companion collector is not a package dependency. Opt into the cross-repo suite
 // with an explicit trusted checkout, never a helper found in the accepted Workspace.
 const source = process.env.WORKFLOW_HOME_FIXTURE
 const integration = it.runIf(source)
+const delivery = '.agents/skills/pr-description/scripts/delivery.py'
 
 async function fixture() {
   const h = await startRuntime()
@@ -25,8 +27,14 @@ async function fixture() {
     cpSync(join(source, skill), scripts, { recursive: true })
     const workflow = '.agents/skills/engineering-workflow/SKILL.md'
     cpSync(join(source, workflow), join(home, workflow))
+    cpSync(join(source, delivery), join(home, delivery))
   }
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', 'private request'))
+  return workspace(h, '1')
+}
+
+async function workspace(h: Host, id: string) {
+  const scripts = join(realpathSync(h.directory), 'Projects/home-repo/.agents/skills/engineering-observability/scripts')
+  const { ticket, sessionId } = await h.acceptedTicket(feishu(id, 'private request'))
   const cwd = ticket.execution!.directory, dir = join(cwd, 'observability')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(cwd, 'TICKET.md'), `Ticket \`${ticket.id}\`，分支 \`fix/test\`\n`)
@@ -59,6 +67,49 @@ async function fixture() {
     { cwd, encoding: 'utf8', env: { PATH: process.env.PATH } })
   return { h, ticket, current, sessionId, emit, report, cwd, dir, gate, read, replay, metrics, obs }
 }
+
+integration('A16/A22/A24: only complete offline deliveries reach ready; self-checks never inflate first reviews', async () => {
+  const first = await fixture(), { h } = first
+  const workers = [first, await workspace(h, '2'), await workspace(h, '3')]
+  const env = { PATH: process.env.PATH }
+  // Same three simulated samples used by the companion pilot denominator and deduplication tests.
+  const examples = JSON.parse(execFileSync('python3', ['-B', join(source!, 'scripts/test-observability-goal.py'),
+    '--fixtures', ...workers.map(w => w.ticket.id)], { encoding: 'utf8', env }))
+  for (const [i, w] of workers.entries()) {
+    const { ticket, cwd } = w, { plan, check } = examples[i]
+    const header = `# Local\n\nTicket \`${ticket.id}\`，分支 \`fix/test\`。本文件是说明书，状态以 superagent 为准。\n\ndeliveryPolicyVersion: 2\n\n## 仓库\n`
+    writeFileSync(join(cwd, 'TICKET.md'), header)
+    writeFileSync(join(cwd, '.repos.tsv'), 'app\t本地分支\tapp\tfix/test\tmain\n')
+    mkdirSync(join(cwd, 'development'))
+    const manifest = join(cwd, 'development/delivery.json')
+    w.obs('start', 'docs')
+    w.obs('level', 'L1', 'copy')
+    const attempt = async (input: object) => {
+      writeFileSync(manifest, JSON.stringify(input))
+      const result = spawnSync('python3', ['-IBS', join(source!, delivery), manifest, '--summary'], { cwd, env, encoding: 'utf8' })
+      const receipt = JSON.parse(result.stdout)
+      // This is a Worker decision, not an extra report-tool permission or a host shell hook.
+      if (result.status === 0 && receipt.complete) await w.report('ready')
+      return { status: result.status, receipt }
+    }
+    if (!i) {
+      expect(await attempt({ ...plan, selfCheck: undefined })).toMatchObject({ status: 1, receipt: { complete: false } })
+      expect(w.current().assignments[0]?.report).toBeUndefined()
+      expect(h.relays(h.runtime.masterId).some(r => r.state === 'ready')).toBe(false)
+    }
+    expect(await attempt(plan)).toEqual({ status: 0, receipt: check })
+    expect(w.current().ended?.outcome).toBe('completed')
+    const message = { ticket_id: ticket.id, purpose: 'result', text: `Local result ${i}` }
+    for (let n = 0; n < 2; n++) await h.runTool(h.runtime.masterId, 'orchestrator_reply', message)
+    const sent = vi.mocked(Commands.prototype.lark).mock.calls.filter(([args]) => args.includes(message.text))
+    expect(sent).toEqual([[expect.arrayContaining([`om_${i + 1}`, message.text])]])
+    const { episode } = await w.metrics()
+    expect(episode).toMatchObject({ deliveryPolicyVersion: 2, reviewMode: check.reviewMode,
+      review: { first: [null, 'pass', 'fail'][i], rounds: i }, reviewFinal: i ? 'pass' : null })
+  }
+  expect((await h.api('GET', 'retrospective')).body).toMatchObject({ failed: 0, missing: 0,
+    selfChecks: { passed: 1, missing: 0 }, review: { pass: 1, fail: 1, blocked: 0 } })
+}, 20_000)
 
 it('stops collection after the committed report tail, not after a further worker step', async () => {
   const { report, emit, read } = await fixture()
@@ -501,9 +552,9 @@ it.runIf(source && process.getuid?.() !== 0)('B05: Python failing to open the en
   expect(await metrics()).toMatchObject({ readyAt: current().assignments[0]!.report!.at })
 })
 
-integration('rejects a linked replay helper before Python can import it', async () => {
-  const { h, report, dir } = await fixture()
-  const helper = join(realpathSync(h.directory), 'Projects/home-repo/.agents/skills/engineering-observability/scripts/episodes.py')
+integration.each(['.agents/skills/engineering-observability/scripts/episodes.py', delivery])('rejects a linked replay helper %s before Python can import it', async path => {
+  const { h, report, dir, current } = await fixture()
+  const helper = join(realpathSync(h.directory), 'Projects/home-repo', path)
   const copy = join(h.directory, 'copy.py')
   cpSync(helper, copy)
   expect(realpathSync(helper)).toBe(helper)
@@ -512,6 +563,7 @@ integration('rejects a linked replay helper before Python can import it', async 
   const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
   await report('ready')
   await vi.waitFor(() => expect(warning).toHaveBeenCalledWith(expect.stringContaining('workflow finalization pending')))
+  expect(current().ended?.outcome).toBe('completed')
   expect(existsSync(join(dir, 'metrics.json'))).toBe(false)
 })
 

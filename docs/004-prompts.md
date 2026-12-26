@@ -8,9 +8,9 @@ A team can edit three team sections, add skills, and override every built-in sys
 
 | Section | Holds |
 | --- | --- |
-| Communication | When to message people, how messages read, the line that begins every GitHub message (`This is by an automated agent, not a human` by default), how to handle reviews, and which ordinary accounts are review bots |
+| Communication | When to message people and what they need to know. Source skills supply channel formats and review protocols. |
 | Ticket scope | When a Ticket goes on and when it stops with a draft |
-| Delivery requirements | Evidence in pull requests, the auto-merge condition with its line threshold, and the commit author; without one, the Executor commits as the agent account's no-reply address |
+| Delivery requirements | Evidence, delivery limits and the commit author; without one, the Executor commits as the agent account's no-reply address |
 | Team skills | Knowledge the agents load when they need it, such as an `identities` skill that says which Feishu user is which GitHub account |
 
 The built-in text covers the roles, tool usage, host mechanics, authorization rules, and the GitHub and Feishu skills. It refers to the team sections by their headings instead of repeating them.
@@ -40,6 +40,10 @@ On an explicit human request, the main Session can also save overrides with `orc
 An override records which built-in text it was based on. Upgrades preserve the team's text. If the default changes, the panel marks the part **Default updated** and shows the difference beside the team's text. The team can keep its text, use the new default or edit it. Parts without overrides automatically follow new defaults.
 
 The main Session can read affected part names in `orchestrator_read prompts`, under `default_changed`.
+
+`POST prompts/preview` and `orchestrator_prompts_save` with `preview: true` do not write settings. Compare `lengths.fixed` with `lengths.defaults` for each role. These counts use Unicode code points after LF normalization, including headings, separators and the Worker's `workerSuffix`. They exclude environment data, Policy, Ticket inputs, the DSH prompt and on-demand skills. `lengths.custom` lists individual custom sections, overrides and skills.
+
+For team sections, `teamChanges` offers replacement text only for an exact match with a recorded former default. Otherwise it marks the difference as custom. Inspect the diff before saving with the current base revision. To roll back, preview a known safe revision and save it as a new revision. Do not restore retired merge or attribution instructions.
 
 ## Assembly and precedence
 

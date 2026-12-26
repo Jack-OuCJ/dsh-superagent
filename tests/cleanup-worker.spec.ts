@@ -568,7 +568,18 @@ it.runIf(process.env.SUPERAGENT_TEST_HOME_REPO).each(['completed', 'stopped', 'l
       hours = 168
       online = true
       const receipt = join(directory, '.cleanup.json')
-      if (scenario === 'unregistered') await unlink(receipt)
+      if (scenario === 'unregistered') {
+        await unlink(receipt)
+        // Losing a receipt does not turn a versioned workspace into a legacy one.
+        const ticketFile = join(directory, 'TICKET.md')
+        const text = await readFile(ticketFile, 'utf8')
+        const legacy = text.replace(/^deliveryPolicyVersion: [12]\n\n/m, '')
+        if (legacy !== text) {
+          expect((await preview()).rows[0]).toMatchObject({ action: 'skip', bytes: 0 })
+          expect(existsSync(cache)).toBe(true)
+          await writeFile(ticketFile, legacy)
+        }
+      }
       const materials = join(directory, 'development')
       await mkdir(materials)
       const plan = await preview()

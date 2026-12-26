@@ -203,7 +203,7 @@ it('writes a schema 10 database in its current shape once, so nothing reads an o
   expect(first).toMatchObject({ source: 'panel', settings: { sources: { feishu: { config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }] } } } } })
   expect(second).toMatchObject({ source: 'tool', settings: { sources: { 'github-issue': { enabled: true } } } })
   expect(store.get('prompt-version:1')).toMatchObject({ legacy: { config: { guides: { release: 'Use guide/github and dsh-tag-feishu.' } } },
-    config: { skills: { release: 'Use the github section and dsh-superagent-feishu.' } } })
+    config: { skills: { release: 'Use guide/github and dsh-tag-feishu.' } } })
   // An invalid historical prompt version keeps its raw value under legacy and falls back to the preceding version's config.
   expect(store.get('prompt-version:2')).toMatchObject({ legacy: { config: { communication: 1 } }, config: store.get<{ config: object }>('prompt-version:1')!.config })
   expect(store.get('settings-version:3')).toMatchObject({ source: 'panel', settings: { executor: { maxWorkers: 'many' } } })
@@ -331,16 +331,16 @@ const opened = (records: Record<string, unknown>) => {
   return new Store(path)
 }
 
-it('writes a prompt version saved before the team sections in them, keeping its skills and auto-merge threshold, and marks it', () => {
-  const store = opened({ ...legacyPrompts(3, { notes: 'Call orchestrator_create_task with event_id, read event/<id>, follow guide/work and guide/release, load dsh-tag-github, cd "$DSH_TAG_DIR".' }) })
+it('retains a legacy work threshold only in history, keeping team skills active', () => {
+  const notes = 'Historical example: orchestrator_create_task, event_id, event/<id>, guide/work, guide/release, dsh-tag-github, "$DSH_TAG_DIR".'
+  const store = opened(legacyPrompts(3, { notes }))
   const prompts = new Prompts(store, () => 100000, () => undefined, () => true)
   const { config } = prompts.version(3)
   expect(config.communication).toBe(defaultPrompts().communication)
-  expect(config.delivery).toContain('it changes fewer than 350 lines (additions plus deletions);')
-  expect(config.delivery).not.toContain('fewer than 200 lines')
-  // Guides that are now fixed or built-in are gone; the team's own skills stay, in current names.
-  expect(Object.keys(config.skills)).toEqual(['identities', 'notes'])
-  expect(config.skills.notes).toBe('Call orchestrator_route (kind accept) with trigger_id, read trigger/<id>, follow the work section and skill dsh-superagent-release, load dsh-superagent-github, cd "$DSH_SUPERAGENT_DIR".')
+  expect(config.delivery).toBe(defaultPrompts().delivery)
+  expect(prompts.version(3).legacy?.config).toMatchObject({ guides: { work: expect.stringContaining('350') } })
+  // Only the structure changes: team guides become skills without rewriting their contents.
+  expect(config.skills).toEqual({ identities: 'Alice is @alice.', notes })
   const prompt = composePrompt(config, 'orchestrator')
   expect(prompt).not.toContain('Legacy orchestrator')
   expect(prompt).toContain(masterPrompt)
@@ -350,38 +350,41 @@ it('writes a prompt version saved before the team sections in them, keeping its 
   store.close()
 })
 
-it('writes saved team sections and skills under current names: earlier project names, the tools that became reads and the routing tools', () => {
-  const config = { ...defaultPrompts(), delivery: 'Merge with --repo $DSH_FREELANCER_GITHUB_REPOSITORY.',
-    skills: { notes: 'Load dsh-freelancer-github; cd "$DSH_FREELANCER_DIR". List with orchestrator_tickets, then orchestrator_ticket_inspect.',
-      routing: 'Accept with orchestrator_ticket_accept; stop with orchestrator_ticket_stop, never orchestrator_trigger_ignore.' } }
-  const store = opened({ 'prompt-version:1': { revision: 1, previousRevision: 0, savedAt: '', source: 'web', config }, 'prompt-revision': 1, 'prompt-settings-text': 1 })
-  const { config: current } = new Prompts(store, () => 100000, () => undefined, () => true).current()
-  expect(current.delivery).toBe('Merge with --repo $DSH_SUPERAGENT_GITHUB_REPOSITORY.')
-  expect(current.skills.notes).toBe('Load dsh-superagent-github; cd "$DSH_SUPERAGENT_DIR". List with orchestrator_read tickets, then orchestrator_read ticket/<id>.')
-  // The four routing tools are one.
-  expect(current.skills.routing).toBe('Accept with orchestrator_route (kind accept); stop with orchestrator_route (kind stop), never orchestrator_route (kind ignore).')
+it.each(['web', 'orchestrator-tool'])('keeps schema 10 %s team sections and skills verbatim without overrides', source => {
+  const config = { communication: 'Do not use orchestrator_ticket_accept.', scope: 'Historical example: dsh-go-github.\r\n',
+    delivery: 'Keep "$DSH_FREELANCER_GITHUB_REPOSITORY" in old logs.',
+    skills: { notes: 'Previous tools: orchestrator_tickets, orchestrator_ticket_inspect and orchestrator_ticket_stop.', identities: '' } }
+  const version = { revision: 1, previousRevision: 0, savedAt: '', source, config }
+  const store = opened({ 'prompt-version:1': version, 'prompt-revision': 1, 'settings-before-9': {
+    policy: { autoMergeLineLimit: 350, members: [{ feishuId: 'ou_alice', github: 'alice' }] } } })
+  const prompts = new Prompts(store, () => 100000, () => undefined, () => true)
+  expect(prompts.version(1)).toEqual(version)
+  expect(prompts.current()).toEqual(version)
+  expect(store.get('prompt-legacy-line-limit')).toBe(350)
   store.close()
 })
 
-it('writes the removed auto-merge threshold and member identities into the prompts as one new version, unless an earlier version did', () => {
+it('migrates identities once, archiving thresholds without changing a team delivery policy or its overrides', () => {
   const before = { policy: { autoMergeLineLimit: 350, members: [{ name: 'Alice', feishuId: 'ou_alice', github: 'alice' }, { name: 'Bob', feishuId: 'ou_bob', github: '' }] } }
   const store = opened({ 'settings-before-9': before })
   const prompts = new Prompts(store, () => 100000, () => undefined, () => true)
   const migrated = prompts.current()
   expect(migrated).toMatchObject({ revision: 1, previousRevision: 0, source: 'settings-migration' })
-  expect(migrated.config.delivery).toContain('it changes fewer than 350 lines (additions plus deletions);')
+  expect(migrated.config.delivery).toBe(defaultPrompts().delivery)
   expect(migrated.config.skills.identities).toContain('- Alice (Feishu ou_alice) is @alice on GitHub')
   expect(migrated.config.skills.identities).not.toContain('Bob')
   expect(store.get('settings-before-9')).toBeUndefined()
   store.close()
-  // The default threshold and nobody with two identities change nothing; other delivery text gains the threshold as its own sentence.
+  // Neither a threshold nor a partial identity warrants a prompt revision.
   const unchanged = opened({ 'settings-before-9': { policy: { members: [{ name: 'Bob', feishuId: 'ou_bob', github: '' }] } } })
   expect(new Prompts(unchanged, () => 100000, () => undefined, () => true).current().revision).toBe(0)
   unchanged.close()
+  const config = { ...defaultPrompts(), delivery: 'Preserve dsh-go-github and $DSH_TAG_DIR verbatim.',
+    skills: { history: 'Earlier example: orchestrator_tickets.' }, overrides: { 'runtime/work': { text: 'Team work.', base: 'old' } } }
   const own = opened({ 'settings-before-9': { policy: { autoMergeLineLimit: 80 } }, 'prompt-revision': 1,
-    'prompt-version:1': { revision: 1, previousRevision: 0, savedAt: '', source: 'panel', config: { ...defaultPrompts(), delivery: 'Deliver PRs.' } } })
-  expect(new Prompts(own, () => 100000, () => undefined, () => true).current().config.delivery)
-    .toBe('Deliver PRs.\nEnable auto-merge only on a PR that changes fewer than 80 lines (additions plus deletions).')
+    'prompt-version:1': { revision: 1, previousRevision: 0, savedAt: '', source: 'panel', config } })
+  expect(new Prompts(own, () => 100000, () => undefined, () => true).current()).toMatchObject({ revision: 1, config })
+  expect(own.get('prompt-legacy-line-limit')).toBe(80)
   own.close()
   const done = opened({ 'settings-before-9': before, 'prompt-settings-text': 1 })
   expect(new Prompts(done, () => 100000, () => undefined, () => true).current().revision).toBe(0)

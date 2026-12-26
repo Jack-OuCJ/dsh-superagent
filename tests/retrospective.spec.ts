@@ -187,6 +187,44 @@ function episodeFor({ fact, summary }: ReturnType<Awaited<ReturnType<typeof fixt
     level: null, review: summary.checks.review, confidence }
 }
 
+it('counts only evidenced L1 self-checks separately; a missing or contradictory exemption never becomes a first pass', async () => {
+  const { settle, get } = await fixture()
+  const row = settle('self')
+  const episode = { ...episodeFor(row), deliveryPolicyVersion: 2, level: 'L1', reviewMode: 'self',
+    selfCheck: 'pass', selfCheckRef: '0123456789abcdef', reviewFinal: null }
+  const write = (fields: object) => writeFileSync(row.metrics, JSON.stringify({ ...row.summary, episode: { ...episode, ...fields } }))
+  write({})
+  expect((await get()).body).toMatchObject({ complete: 1, review: empty.review, selfChecks: { passed: 1, missing: 0 } })
+  for (const conflict of [{ level: 'L2' }, { deliveryPolicyVersion: undefined }, { selfCheckRef: null },
+    { review: { first: 'fail', rounds: 1, results: { fail: 1 } } }, { reviewFinal: 'pass' }]) {
+    write(conflict)
+    expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  }
+  write({ selfCheck: 'missing', selfCheckRef: null, confidence: { ...confidence, review: { state: 'unknown', reasons: ['missing'] } } })
+  expect((await get()).body).toMatchObject({ review: empty.review, selfChecks: { passed: 0, missing: 1 } })
+})
+
+it('rejects an independent v2 pass that hides the recorded first failure or claims self-check credit', async () => {
+  const { settle, get } = await fixture()
+  const row = settle('rechecked', 100, 'fail')
+  const episode = { ...episodeFor(row), deliveryPolicyVersion: 2, level: 'L1', reviewMode: 'single',
+    selfCheck: 'not_required', selfCheckRef: null, reviewFinal: 'pass',
+    review: { first: 'fail', rounds: 2, results: { fail: 1, pass: 1 } } }
+  const write = (fields: object) => writeFileSync(row.metrics, JSON.stringify({ ...row.summary, episode: { ...episode, ...fields } }))
+  write({})
+  expect((await get()).body).toMatchObject({ complete: 1, review: { pass: 0, fail: 1 } })
+  write({ confidence: { ...confidence, review: { state: 'partial', reasons: ['review_note_mismatch'] } } })
+  expect((await get()).body).toMatchObject({ complete: 0, partial: 1, delivery: { count: 1 }, review: empty.review })
+  const invalid = { ...episodeFor(row), confidence: { ...confidence, review: { state: 'unknown', reasons: ['review_policy'] } } }
+  writeFileSync(row.metrics, JSON.stringify({ ...row.summary, episode: invalid }))
+  expect((await get()).body).toMatchObject({ complete: 0, partial: 1, review: empty.review })
+  for (const conflict of [{ review: { first: 'pass', rounds: 1, results: { pass: 1 } } },
+    { review: row.summary.checks.review }, { selfCheck: 'pass' }]) {
+    write(conflict)
+    expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  }
+})
+
 async function restarted(grantAt = -1) {
   const { settle, get, store } = await fixture()
   const row = settle('restarted', 1400, null, grantAt)

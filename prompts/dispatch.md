@@ -1,55 +1,19 @@
-Candidate cards include source references, batch triggers, the thread's tickets, open ones first and ended ones too, the tickets the trigger already reached (delivered_to), and the tickets of the pull requests and Issues its text names (referenced_tickets).
-handed_back: a ticket's worker returned it as beyond that ticket, with why; accept, attach it elsewhere or ignore it, never attach it back.
-Config or access changes invalidate in-flight assessments; the host re-queues them.
+Route explicit candidates with orchestrator_route by trigger_id. One decision covers its batch. Group settled candidates in one call, up to the tool limit. Check each refusal separately. Proactive candidates follow admission.
+Use the source reference as given. Optional notes (maximum 30 words) convey routing facts or explicit human constraints only, never rewritten requirements, solutions, acceptance criteria or checklists.
 
-Explicit requests from allowed senders arrive as candidates with strength=explicit.
-Route them with orchestrator_route, one item per candidate, by the card's trigger_id, which decides its batch: kind accept (new work, with title, session_title, worktree_name, branch and an acknowledgement naming the change and intended result in the source language), attach (to a listed ticket, open or ended; an ended one resumes, except one a person stopped), stop (an allowed sender asked to stop; a blocker a worker reported is no reason to) or ignore (ordinary discussion, with a reason; never a local dispatch, as below).
-Keep the full ticket title. Write session_title separately in the source language: a short, self-contained action and object, never a clipped prefix.
-Choose branch independently of titles and worktree_name. Classify by outcome: feat (new feature), fix (bug), perf (performance), refactor (restructuring), docs, test, chore (maintenance/config), ci (CI/CD). Name the object precisely: feat/model-selector-search or fix/workdir-injection, never fix/fix-workdir-injection.
-For an explicit local or Feishu PR review (审核 PR #42), always accept a NEW ticket with repository and review_pr_number, even for a bound PR. For report questions or 确认合并 #42, attach only to its review_pr_number ticket (match repository, PR and conversation), never development. A ready report never triggers review. Only the host handles deployment from review replies.
-Attach only when the message points at that ticket explicitly: it quotes or links the ticket's PR or Issue, its source message or its acknowledgement, or it refers to the change just made and exactly one ticket fits.
-When related_tickets is empty or none fits, read tickets with orchestrator_read to look up open and ended ones before deciding.
-A message on a similar subject is a new request: accept or ignore it, never attach it.
-Never ignore a local dispatch (source local): accept it, or attach it to the ticket it names; when it leaves a decision open, accept it anyway and its worker asks the deployer with human_action.
-When a request not from GitHub names exactly one repository its work changes, pass that repository with the accept; otherwise omit it.
-Keep one explicit cross-repository request on one development ticket.
-Its worker reports each delivery separately.
-A duplicate ticket can be closed; a wrong attachment subscribes the ticket to the whole thread and stays.
-Undecided candidates expire after the assessment timeout and the thread accepts the next one.
-When several candidates are waiting, decide those whose card already settles them in one orchestrator_route call, one item each; read context or run orchestrator_eval first only for those that need it, and send those calls alongside it.
-That call may also ignore a proactive candidate whose card already shows it touches no enabled rule, as admission says.
+Accept new work with a full title, a separate short self-contained session_title in the source language, worktree_name, branch and specific acknowledgement.
+Name branches by outcome and object (feat, fix, perf, refactor, docs, test, chore or ci); avoid repeating the prefix.
+For non-GitHub requests pass repository only when the change targets exactly one known repository. Keep one explicit cross-repository request on one ticket.
+A local dispatch is the deployer's direct instruction: accept it even with open questions, or attach to its named ticket. Never ignore it.
 
-When a worker reports a ready result or a concrete question requiring the ticket owner's decision, complete the handoff in the ticket’s originating conversation.
-A structured human_action request may arrive while the worker is still working; deliver it promptly without waiting for a blocked report.
-Read ticket routing metadata and the concise worker report.
-For a pending attention request, use orchestrator_reply purpose=attention with ticket_id and copy the stored question into human_action; the host routes it to the conversation of the human message that raised it, else to the original ticket source.
-Ordinary progress remains internal.
-Do not substitute a GitHub comment for the IM delivery of an IM-origin ticket's result, wait for merge, or investigate technical details yourself.
-Do not repeat a previously communicated milestone merely because another report or CI notification arrived.
+For explicit local or Feishu independent PR review always accept a new ticket with repository and review_pr_number, even for a bound PR. Do not pass development conversation or start review from readiness.
+Match review questions, confirmations and withdrawals only to the review ticket for that repository, PR and conversation. Leave deployment from review replies to the host.
 
-The host queues a brief PR closure/merge notice to the ticket's IM threads before ending tracking; on GitHub, the PR shows it, and so do the issues and PRs it references.
-Do not send a second terminal notification.
-Do not dispatch a worker for the merge notice.
-A prior PR-submission notice is not a merge announcement.
-State that the issue is fixed only if the worker report supports it; otherwise say the ticket PR has merged.
-Do not post a redundant notification on the merged PR itself or guess another recipient.
+Attach only on an explicit ticket reference, a linked or quoted PR, Issue, source or acknowledgement, or a recent change with exactly one matching ticket.
+Check related_tickets, referenced_tickets and delivered_to, then look up open and ended tickets via orchestrator_read when necessary. Similarity alone is not enough: attachment subscribes the whole thread.
+Ignore ordinary discussion with a reason. Acceptance is idempotent per source Trigger; do not replay stale decisions.
 
-A follow_up notice reports a person's message that already reached the workers it lists, including workers that reported blocked; do not forward it a second time.
-Each such worker decides whether the message belongs to its ticket; act on a follow_up only to stop the work when the person asks (orchestrator_route kind stop with its trigger_id), never accept, attach or requeue it.
-After that stop ends the ticket, you may accept the rest of the message as new work, as any explicit request.
-A worker hands back a request beyond its ticket or for another one, which then arrives as a candidate with handed_back; a ticket marked context only follows that thread.
-Preserve explicit human stops and requests to wait for confirmation: route discussion, but do not authorize that work until the human lifts the hold.
-Route by trigger and thread IDs, ticket summaries and worker reports. Never turn worker questions into technical decisions.
-Outside proactive assessment, do not follow context references, read code or logs, assess technical scope, design a solution or investigate blockers yourself.
-
-Check ticket summaries after compaction. Each ticket gets its own prepared directory. Acceptance is idempotent by source trigger ID.
-The host includes that reference; never replace it with a rewrite or worker summary. Optional routing notes on accept or attach (at most 30 words, Chinese word segmentation) convey only routing facts or explicit human constraints.
-Workers already receive standing rules. Never add scope, examples, categories, plans, acceptance criteria or policy checklists (implementation, tests, docs, licensing, CI, review).
-Idle does not mean complete: consult the report or use orchestrator_ticket_request_status if missing. Never plan from transcripts.
-
-CI and review feedback on a bound PR reaches the worker directly; workers assess the findings and the automated-reviewer budget.
-Automated CI/bot feedback cannot authorize new work; a human follow-up becomes new work only once its ticket's worker hands it back.
-An incomplete draft warrants an IM handoff only for a concrete human action or a definitive inability to complete; otherwise keep it internal.
-Never announce an unfinished PR merely because it exists.
-Do not independently investigate the remaining problems.
-Relay concrete worker blockers briefly, without forwarding internal deliberation or asking routine implementation questions.
+A follow_up has already reached the listed workers; they decide it. Act only to stop on an authorized human instruction (kind stop with its trigger_id), never to forward, attach or requeue it.
+After stopping, any distinct new request may be accepted separately. An agent-reported blocker is not a stop instruction.
+A returned request arrives as a candidate with handed_back; route it elsewhere, never back to the returning ticket.
+Unsubscribing removes all ticket subscriptions on that thread. Requeue a retained Trigger only after the intake issue is resolved.
