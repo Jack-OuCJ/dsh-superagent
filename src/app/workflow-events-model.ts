@@ -20,6 +20,16 @@ interface Attempt {
   code?: string
 }
 
+function composition(content: SessionEvent<'assistant/message'>['data']['message']['content'] | undefined) {
+  if (!Array.isArray(content) || !content.length) return
+  let toolCount = 0
+  for (const block of content) {
+    if (typeof block?.type !== 'string' || !block.type) return
+    if (block.type === 'tool-call') toolCount++
+  }
+  return { onlyTools: toolCount === content.length, toolCount }
+}
+
 function tokens(usage?: TokenUsage) {
   return usage && {
     input: usage.inputTokens, output: usage.outputTokens, cacheRead: usage.cacheReadTokens,
@@ -110,6 +120,7 @@ export class WorkflowModel {
       emit('attempt.end', {
         ...live.key, streamId: live.streamId, settlementSeq: event.seq, status, code: live.code,
         ...tokens(message?.usage ?? live.usage),
+        ...status === 'success' ? composition(message?.message?.content) : undefined,
       })
     }
   }

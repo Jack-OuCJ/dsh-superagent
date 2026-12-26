@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { type JobWait, WorkflowTools } from './workflow-events-tools.ts'
+import { type JobWait, ToolHistory, WorkflowTools } from './workflow-events-tools.ts'
 import { WorkflowModel } from './workflow-events-model.ts'
 
 export interface WorkflowInfo {
@@ -61,16 +61,18 @@ interface Capture {
 
 /** The only path to disk. No history reads, directories or queues in Normal. */
 export function installWorkflowEvents(ctx: Context, lookup: (session: string) => WorkflowInfo | undefined,
-  validTail?: (info: WorkflowInfo) => boolean) {
+  validTail?: (info: WorkflowInfo) => boolean, captured?: (info: WorkflowInfo, grant: string) => void) {
   const clock = randomUUID()
   const captures = new Map<string, Capture>()
   const opened = new Set<string>()
   const streams = new Map<string, WorkflowModel>()
   const children = new Map<string, { root: string; runId: string }>()
   // Link a committed report to its own execution, even when other calls overlap.
-  const report = new AsyncLocalStorage<{ session: string; callId: string; tools: WorkflowTools }>()
-  const tails = new Map<string, { info: WorkflowInfo; remaining: Set<string>; done: () => void }>()
-  const tailKey = (session: string, callId: string) => JSON.stringify([session, callId])
+  const histories = new Map<string, { ticket: string; grant: string; history: ToolHistory }>()
+  interface Report { session: string; callEventId: string; tools: WorkflowTools }
+  const report = new AsyncLocalStorage<Report>()
+  const shellCall = new AsyncLocalStorage<string>()
+  const tails = new Map<string, Report & { info: WorkflowInfo; remaining: Set<string>; done: () => void }>()
   let disposed = false
   const now = () => ({ at: new Date().toISOString(), monoMs: performance.now(), clock, timeSource: 'received' })
 
@@ -82,7 +84,8 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
     let token
     try { token = grant(dir, info.ticket) } catch { /* Fail closed for live writes. */ }
     if (!token || (info.grant && info.grant !== token.id)) {
-      if (previous) previous.gap ??= { reason: 'inactive', fromAt: new Date().toISOString() }
+      // A stale pinned tail cannot invalidate the live capture of a newer grant.
+      if (previous && previous.grant !== token?.id) previous.gap ??= { reason: 'inactive', fromAt: new Date().toISOString() }
       return
     }
     if (previous?.grant === token.id && previous.gap?.reason !== 'inactive') return previous
@@ -116,6 +119,7 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
         const { dispatchedAt, startedAt, type, level, path: route, workflowVersion } = info
         const lifecycle = (kind: string, at: string) => row(kind, {
           id: `${ticket}:${segment}:${capture.grant}:${kind}`, timeSource: 'event', at, type, level, path: route, workflowVersion,
+          afterClosure: kind === 'ticket.started' && info.afterClosure ? true : undefined,
           clock: Date.parse(at) >= performance.timeOrigin ? clock : undefined,
         })
         let prefix = capture.gap ? row('gap', { ...start, ...capture.gap }) : ''
@@ -124,12 +128,16 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
         appendFileSync(fd, prefix + row('record.start', { ...start, runId }) + row(kind, data, source))
         appendFileSync(fd, row('record.end', { ...now(), runId }))
         opened.add(ticket)
+        // Recovery timestamps the interruption only on the next boot. Pin the
+        // actual grant once per capture, not on a lookup or on every event.
+        if (!capture.started && startedAt && info.grant === capture.grant) captured?.(info, capture.grant)
         capture.dispatched ??= dispatchedAt
         capture.started ??= startedAt
         capture.gap = undefined
       } finally { closeSync(fd) }
-      if ((kind === 'tool.end' || kind === 'tool.result') && 'session' in fields && 'callId' in fields) {
-        const key = tailKey(String(fields.session), String(fields.callId))
+      if ((kind === 'tool.end' || (kind === 'tool.result' && 'resultOrigin' in fields && fields.resultOrigin === 'execution'))
+        && 'callEventId' in fields) {
+        const key = String(fields.callEventId)
         const tail = tails.get(key)
         if (tail?.info === info && tail.remaining.delete(kind) && !tail.remaining.size) {
           tails.delete(key)
@@ -159,7 +167,15 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
       const capture = active(info)
       if (!capture) return
       let state = capture.sessions.get(session)
-      if (!state) capture.sessions.set(session, state = { tools: new WorkflowTools(info.afterClosure), model: new WorkflowModel() })
+      if (!state) {
+        let prior = histories.get(session)
+        if (prior?.ticket !== info.ticket || prior.grant !== capture.grant) {
+          prior = { ticket: info.ticket, grant: capture.grant, history: new ToolHistory() }
+          histories.set(session, prior)
+        }
+        state = { tools: new WorkflowTools(info.afterClosure, prior.history), model: new WorkflowModel() }
+        capture.sessions.set(session, state)
+      }
       return receive(state, (kind, data) => write(info, capture, 'dsh', kind, { session, main: !child, role: child ? 'child' : 'main', ...data }))
     } catch { console.warn('SuperAgent: workflow signal unavailable') }
   }
@@ -202,20 +218,30 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
       const modelEvent = ['step/start', 'step/end', 'assistant/message', 'assistant/attempt', 'llm/retry', 'llm/retry-started', 'turn/end'].includes(event.type)
       if (!modelEvent && !['tool/call', 'tool/result', 'job/registered', 'job/settled', 'user/message'].includes(event.type)) return
       if (event.type === 'step/end' || event.type.startsWith('assistant/')) streams.delete(session.id)
-      const key = event.type === 'tool/result' ? tailKey(session.id, event.data.message.toolCallId) : ''
-      const tail = tails.get(key)
+      let pinned: WorkflowInfo | undefined
+      if (event.type === 'tool/result') {
+        for (const tail of tails.values()) {
+          if (tail.session === session.id && tail.tools.pendingResult(session.id, event) === tail.callEventId) {
+            pinned = tail.info
+            break
+          }
+        }
+      }
       observe(session.id, ({ model, tools }, emit) => {
-        const commit = (kind: string, data: object) => emit(kind, {
-          id: `${session.id}:${event.seq}:${kind}`, at: new Date(event.time).toISOString(), ...data,
-        })
+        const commit = (kind: string, data: object) => {
+          const id = `${session.id}:${event.seq}:${kind}`
+          // Re-observing a commit is distinct evidence; don't shadow its original row.
+          const replay = 'sourceResultId' in data && data.sourceResultId === id
+          emit(kind, { id: replay ? randomUUID() : id, at: new Date(event.time).toISOString(), ...data })
+        }
         if (modelEvent) model.observe(event, commit)
-        else tools.observe(session.id, event, commit)
+        else tools.observe(session.id, event, commit, shellCall.getStore())
         if (event.type === 'turn/end') {
           const info = lookup(session.id)
           const capture = info && captures.get(`${info.ticket}:${info.segment}`)
           if (capture?.ended) capture.sessions.delete(session.id)
         }
-      }, tail?.info)
+      }, pinned)
     }),
     ctx.on('tools/result', (exec, result) => {
       if (['bash', 'pwsh', 'job_output'].includes(exec.name)) observe(exec.agent?.id, ({ tools }, emit) => tools.result(exec, result, emit))
@@ -228,11 +254,12 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
       if (!call) return next()
       const ended = () => observe(session, ({ tools }, emit) => {
         if (tools === start.tools) emit('tool.end', call)
-      }, session ? tails.get(tailKey(session, call.callId))?.info : undefined)
+      }, tails.get(call.callEventId)?.info)
       const execute = () => {
         try { return next().finally(ended) } catch (error) { ended(); throw error }
       }
-      return session && call.tool === 'orchestrator_report' ? report.run({ session, callId: call.callId, tools: start.tools }, execute) : execute()
+      if (call.tool === 'bash' || call.tool === 'pwsh') return shellCall.run(call.callEventId, execute)
+      return session && call.tool === 'orchestrator_report' ? report.run({ session, callEventId: call.callEventId, tools: start.tools }, execute) : execute()
     }),
   ]
   return {
@@ -240,15 +267,17 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
     retainReport(info: WorkflowInfo, done: () => void) {
       const current = report.getStore()
       const capture = captures.get(`${info.ticket}:${info.segment}`)
-      if (!current || capture?.sessions.get(current.session)?.tools !== current.tools) return
-      const key = tailKey(current.session, current.callId)
-      tails.set(key, { info, remaining: new Set(['tool.end', 'tool.result']), done })
-      return () => tails.delete(key)
+      if (!current || !capture || capture.sessions.get(current.session)?.tools !== current.tools) return
+      if (info.grant && info.grant !== capture.grant) return
+      const tail = { ...current, info: { ...info, grant: capture.grant }, remaining: new Set(['tool.end', 'tool.result']), done }
+      tails.set(current.callEventId, tail)
+      return () => tails.get(current.callEventId) === tail && tails.delete(current.callEventId)
     },
     dispose() {
       if (disposed) return
       disposed = true
       tails.clear()
+      histories.clear()
       captures.clear()
       streams.clear()
       children.clear()

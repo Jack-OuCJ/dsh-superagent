@@ -181,9 +181,14 @@ export class WorkflowFinalizer {
     try {
       if (!this.authorized(fact)) return this.store.delete(key)
       const scripts = join(this.home, '.agents/skills/engineering-observability/scripts')
-      for (const name of ['finalize.py', 'observe.py', 'aggregate.py']) {
+      // Legacy Home checkouts have only the three entry points. Check every
+      // companion present before allowing imports from the trusted directory.
+      const companions = ['episodes.py', 'receipts.py', 'review_facts.py']
+      for (const name of ['finalize.py', 'observe.py', 'aggregate.py', ...companions]) {
         const file = join(scripts, name)
-        if (realpathSync(file) !== file || !lstatSync(file).isFile()) throw new Error('Untrusted helper')
+        const stat = lstatSync(file, { throwIfNoEntry: false })
+        if (!stat && companions.includes(name)) continue
+        if (!stat?.isFile() || stat.nlink !== 1 || realpathSync(file) !== file) throw new Error('Untrusted helper')
       }
       const python = this.interpreter()
       execFile(python, ['-IBS', join(scripts, 'finalize.py'), JSON.stringify({ ticket, ...fields })], {

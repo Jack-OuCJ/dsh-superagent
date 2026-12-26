@@ -193,7 +193,9 @@ export class Runtime extends Service implements SourceHost {
       const workflow = installWorkflowEvents(ctx, session => {
         const id = ticketOfSession(delegationWorkerId(session) ?? session)
         return id ? info(store.tickets.get(id)) : undefined
-      }, target => finalizer.authorized(target))
+      }, target => finalizer.authorized(target), (target, grant) => {
+        store.set(KV.workflow.capture(target.ticket, target.segment), grant)
+      })
       this.disposers.push(() => workflow.dispose())
       const observed = (ticket: Ticket | undefined, kind: string, fields: Record<string, string | number | boolean> = {}) => {
         const target = info(ticket)

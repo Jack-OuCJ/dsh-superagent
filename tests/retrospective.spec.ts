@@ -5,8 +5,9 @@ import type { Ticket } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { startRuntime } from './fixtures/host.ts'
 
-const startedAt = '2026-01-01T00:00:00.000Z'
-const at = (ms: number) => new Date(Date.parse(startedAt) + ms).toISOString()
+const origin = Date.parse('2026-01-01T00:00:00.000Z')
+const clock = (start: number) => (ms: number) => new Date(start + ms).toISOString()
+const at = clock(origin)
 
 async function fixture() {
   const h = await startRuntime()
@@ -15,7 +16,7 @@ async function fixture() {
   vi.stubEnv('HOME', base)
   const { store } = h.runtime
   // Host records plus the two projections produced by finalize.py. No worker or raw events required.
-  function settle(id: string, deliveryMs: number | null = 100, firstReview: string | null = null) {
+  function settle(id: string, deliveryMs: number | null = 100, firstReview: string | null = null, grantAt?: number) {
     const directory = join(root, '20260101', id), out = join(directory, 'observability')
     mkdirSync(out, { recursive: true })
     writeFileSync(join(directory, 'TICKET.md'), `Ticket \`${id}\`，分支 \`private\`\n`)
@@ -23,6 +24,8 @@ async function fixture() {
     const gate = join(out, 'active-v2.json'), metrics = join(out, 'metrics.json'), finals = join(out, 'finalizations.jsonl')
     writeFileSync(gate, JSON.stringify({ ticket: id }))
     const stat = statSync(gate, { bigint: true }), grant = `${stat.dev}:${stat.ino}:${stat.ctimeNs}`
+    // Position the real grant on the simulated restart timeline without sleeping or mocking file metadata.
+    const at = clock(grantAt === undefined ? origin : Number(stat.ctimeMs) - grantAt), startedAt = at(0)
     const segment = `assignment-${id}`, readyAt = deliveryMs === null ? null : at(deliveryMs)
     const outcome = readyAt ? 'completed' : 'merged', endedAt = readyAt ?? at(500)
     const ticket: Ticket = {
@@ -41,7 +44,7 @@ async function fixture() {
       partial: false, issues: [] }
     writeFileSync(finals, JSON.stringify(fact) + '\n')
     writeFileSync(metrics, JSON.stringify(summary))
-    return { ticket, directory, out, gate, metrics, finals, fact, summary }
+    return { ticket, directory, out, gate, metrics, finals, fact, summary, at }
   }
   return { settle, store, get: () => h.api('GET', 'retrospective') }
 }
@@ -117,6 +120,10 @@ it('uses only the latest delivered segment within an assignment even if its tail
   expect((await get()).body).toEqual({ ...empty, missing: 1 })
   writeFileSync(metrics, JSON.stringify({ ...summary, ...segment, endedAt: null, outcome: null, deliveryMs: 400 }))
   expect((await get()).body).toMatchObject({ complete: 1, delivery: { count: 1, p50Ms: 400 } })
+  const episode = { grant: fact.grant, segments: [segment.segment], level: null, startedAt: segment.startedAt,
+    readyAt: segment.readyAt, deliveryMs: 400, review: summary.checks.review, confidence }
+  writeFileSync(metrics, JSON.stringify({ ...summary, ...segment, endedAt: null, outcome: null, deliveryMs: 400, episode }))
+  expect((await get()).body).toMatchObject({ complete: 1, delivery: { count: 1, p50Ms: 400 } })
 })
 
 it('does not fall back to the prior ready if a pending segment began in the same millisecond', async () => {
@@ -154,6 +161,233 @@ it('distinguishes missing summaries, partial observations and failures while kee
   settle('valid', 950, 'fail')
   expect((await get()).body).toEqual({ complete: 1, missing: 2, partial: 1, failed: 1,
     delivery: { count: 1, p50Ms: 950, p90Ms: 950 }, review: { pass: 0, fail: 1, blocked: 0 } })
+})
+
+it('keeps legacy observations partial but counts results unaffected by recording overlap alone', async () => {
+  const { settle, get } = await fixture()
+  for (const [id, issues] of Object.entries({ overlap: ['record_overlap'], gap: ['record_overlap', 'gap'], unknown: ['new_issue'] })) {
+    const { metrics, summary } = settle(id, 250, 'blocked')
+    writeFileSync(metrics, JSON.stringify({ ...summary, partial: true, issues }))
+  }
+  expect((await get()).body).toEqual({ ...empty, partial: 3,
+    delivery: { count: 1, p50Ms: 250, p90Ms: 250 }, review: { pass: 0, fail: 0, blocked: 1 } })
+})
+
+it('keeps host-confirmed legacy timing but no review when only manual notes are missing', async () => {
+  const { settle, get } = await fixture()
+  const { summary, metrics } = settle('no-notes', 0)
+  writeFileSync(metrics, JSON.stringify({ ...summary, partial: true, checks: null, issues: ['missing_manual'] }))
+  expect((await get()).body).toEqual({ ...empty, partial: 1, delivery: { count: 1, p50Ms: 0, p90Ms: 0 } })
+})
+
+const verified = { state: 'verified', reasons: [] }
+const confidence = { delivery: verified, stages: verified, review: verified, agents: verified, overhead: verified }
+function episodeFor({ fact, summary }: ReturnType<Awaited<ReturnType<typeof fixture>>['settle']>) {
+  return { grant: fact.grant, segments: [fact.segment], startedAt: summary.startedAt, readyAt: summary.readyAt, deliveryMs: summary.deliveryMs,
+    level: null, review: summary.checks.review, confidence }
+}
+
+async function restarted(grantAt = -1) {
+  const { settle, get, store } = await fixture()
+  const row = settle('restarted', 1400, null, grantAt)
+  const { ticket, metrics, finals, at } = row, startedAt = at(0)
+  const tail = ticket.assignments[0]!
+  tail.createdAt = at(400)
+  tail.startedAt = at(900)
+  ticket.assignments.unshift(
+    { id: 'first', state: 'ended', createdAt: startedAt, startedAt, endedAt: at(100), endedReason: 'hostRestarted' },
+    { id: 'middle', state: 'ended', createdAt: at(100), startedAt: at(300), endedAt: at(400), endedReason: 'hostRestarted' },
+  )
+  store.tickets.save(ticket)
+  const fact = { ...row.fact, dispatchedAt: tail.createdAt, startedAt: tail.startedAt }
+  const summary = { ...row.summary, startedAt: tail.startedAt, deliveryMs: 500, checks: null, partial: true, issues: ['gap', 'missing_manual'] }
+  const episode = { ...episodeFor(row), segments: ['first', 'middle', tail.id], level: 'L3',
+    review: { first: 'fail', rounds: 2, results: { fail: 1, pass: 1 } },
+    confidence: { ...confidence, overhead: { state: 'unknown', reasons: ['gap'] } } }
+  writeFileSync(finals, JSON.stringify(fact))
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode }))
+  return { get, store, ticket, metrics, finals, fact, summary, episode, startedAt, at }
+}
+
+it('starts a fresh episode after a grant change between restart and launch and rejects a splice across grants', async () => {
+  // Both predecessors ended before the new grant (at 600); neither produced a finalization.
+  const { get, metrics, fact, summary, episode } = await restarted(600)
+  const fresh = { ...episode, segments: [fact.segment], startedAt: fact.startedAt, deliveryMs: 500 }
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode: fresh }))
+  expect((await get()).body).toEqual({ ...empty, partial: 1, delivery: { count: 1, p50Ms: 500, p90Ms: 500 },
+    review: { pass: 0, fail: 1, blocked: 0 } })
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode }))
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+})
+
+it('distinguishes permission renewal during downtime from a capture resumed under that grant', async () => {
+  const { get, metrics, store, ticket, fact, summary, episode, at } = await restarted(350)
+  const key = KV.workflow.capture(ticket.id, 'middle')
+  store.set(key, '1:2:3')
+  const fresh = { ...episode, segments: [fact.segment], startedAt: fact.startedAt, deliveryMs: 500 }
+  const resumed = { ...episode, segments: ['middle', fact.segment], startedAt: at(300), deliveryMs: 1100 }
+  const project = (value: typeof episode) => writeFileSync(metrics, JSON.stringify({ ...summary, episode: value }))
+  project(fresh)
+  expect((await get()).body).toMatchObject({ failed: 0, delivery: { count: 1, p50Ms: 500 } })
+  project(resumed)
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  store.set(key, fact.grant)
+  expect((await get()).body).toMatchObject({ failed: 0, delivery: { count: 1, p50Ms: 1100 } })
+  project(fresh)
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+})
+
+it('counts the full wall time and first review across host restarts even when the tail has no notes', async () => {
+  const { get } = await restarted()
+  expect((await get()).body).toEqual({ ...empty, partial: 1,
+    delivery: { count: 1, p50Ms: 1400, p90Ms: 1400 }, review: { pass: 0, fail: 1, blocked: 0 } })
+})
+
+it('anchors a restarted follow-up at the first read after the preceding ready, not the original dispatch', async () => {
+  const { get, ticket, store, metrics, finals, fact, summary, episode, startedAt, at } = await restarted()
+  ticket.inputs.push({ id: 'more', kind: 'trigger', triggerId: 'more', deliveredTo: 'first', at: at(45), readAt: at(50) },
+    { id: 'later', kind: 'trigger', triggerId: 'later', deliveredTo: 'first', at: at(65), readAt: at(70) })
+  store.tickets.save(ticket)
+  const prior = { ticket: ticket.id, segment: 'first', grant: fact.grant, startedAt, readyAt: at(40), missingTail: false }
+  writeFileSync(finals, [JSON.stringify(prior), JSON.stringify(fact)].join('\n'))
+  const save = (id: string, ms: number) => writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode,
+    segments: [id, 'middle', fact.segment], startedAt: at(ms), deliveryMs: 1400 - ms } }))
+  save('first-more', 50)
+  expect((await get()).body).toMatchObject({ partial: 1, delivery: { count: 1, p50Ms: 1350 } })
+  save('first-later', 70)
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode,
+    segments: ['middle', fact.segment], startedAt: at(300), deliveryMs: 1100 } }))
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+})
+
+it('does not join through a committed or pending follow-up and resumes only after the last confirmed ready', async () => {
+  const { get, ticket, store, metrics, finals, fact, summary, episode, startedAt, at } = await restarted()
+  ticket.inputs.push({ id: 'one', kind: 'trigger', triggerId: 'one', deliveredTo: 'first', at: at(45), readAt: at(50) },
+    { id: 'two', kind: 'trigger', triggerId: 'two', deliveredTo: 'first', at: at(65), readAt: at(70) })
+  store.tickets.save(ticket)
+  const prior = { ticket: ticket.id, segment: 'first', grant: fact.grant, startedAt, readyAt: at(40), missingTail: false }
+  const one = { ...prior, segment: 'first-one', startedAt: at(50), readyAt: at(60) }
+  const pending = KV.workflow.pending(`${ticket.id}:${one.segment}:${fact.grant}`)
+  store.set(pending, { ...one, directory: ticket.execution!.directory })
+  writeFileSync(finals, [JSON.stringify(prior), JSON.stringify(fact)].join('\n'))
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode,
+    segments: ['first-one', 'middle', fact.segment], startedAt: at(50), deliveryMs: 1350 } }))
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  // A read after the pending ready means that simply dropping this Assignment would also be unsafe.
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode,
+    segments: ['middle', fact.segment], startedAt: at(300), deliveryMs: 1100 } }))
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  store.delete(pending)
+  writeFileSync(finals, [JSON.stringify(one), JSON.stringify(fact), JSON.stringify(prior)].join('\n'))
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode,
+    segments: ['first-one', 'middle', fact.segment], startedAt: at(50), deliveryMs: 1350 } }))
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode,
+    segments: ['first-two', 'middle', fact.segment], startedAt: at(70), deliveryMs: 1330 } }))
+  expect((await get()).body).toMatchObject({ partial: 1, delivery: { count: 1, p50Ms: 1330 } })
+})
+
+it('requires a real preceding ready and no later closure before joining interrupted follow-up work', async () => {
+  const { get, ticket, store, metrics, finals, fact, summary, episode, startedAt, at } = await restarted()
+  ticket.inputs.push({ id: 'more', kind: 'trigger', triggerId: 'more', deliveredTo: 'first', at: at(45), readAt: at(50) })
+  store.tickets.save(ticket)
+  const prior = { ticket: ticket.id, segment: 'first', grant: fact.grant, startedAt, readyAt: at(40), missingTail: false }
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode,
+    segments: ['first-more', 'middle', fact.segment], startedAt: at(50), deliveryMs: 1350 } }))
+  for (const patch of [{ provisional: true }, { startedAt: at(10) }, { endedAt: at(40), outcome: 'completed' }]) {
+    writeFileSync(finals, [JSON.stringify({ ...prior, ...patch }), JSON.stringify(fact)].join('\n'))
+    expect((await get()).body, JSON.stringify(patch)).toEqual({ ...empty, failed: 1 })
+  }
+  const foreign = { ...prior, segment: 'first-more', grant: '1:2:3', startedAt: at(50), readyAt: at(80) }
+  writeFileSync(finals, [prior, foreign, fact].map(row => JSON.stringify(row)).join('\n'))
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  writeFileSync(finals, [JSON.stringify(prior), JSON.stringify(fact)].join('\n'))
+  ticket.assignments[0]!.report = { state: 'ready', at: at(80), summary: 'private' }
+  store.tickets.save(ticket)
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+})
+
+it('keeps a verified review when the first segment has no observed start, without falling back to tail timing', async () => {
+  const { get, metrics, summary, episode } = await restarted()
+  writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode, startedAt: null, deliveryMs: null,
+    confidence: { ...episode.confidence, delivery: { state: 'unknown', reasons: ['missing_start'] } } } }))
+  expect((await get()).body).toEqual({ ...empty, partial: 1, review: { pass: 0, fail: 1, blocked: 0 } })
+})
+
+it('refuses a fabricated start, truncated restart chain or invalid episode evidence', async () => {
+  const { get, metrics, summary, episode, fact, at } = await restarted()
+  for (const patch of [
+    { grant: '1:2:3' }, { segments: [] }, { segments: ['first', fact.segment] },
+    { segments: ['middle', 'first', fact.segment] }, { segments: ['first', 'middle', 'another'] },
+    { startedAt: at(10), deliveryMs: 1390 }, { readyAt: at(1300), deliveryMs: 1300 }, { deliveryMs: 500 },
+    { review: { first: 'fail', rounds: 2, results: { pass: 2 } } }, { level: 'other' }, { simulated: true },
+    { confidence: { ...confidence, agents: undefined } }, { confidence: { ...confidence, extra: verified } },
+    { confidence: { ...confidence, review: { state: 'partial', reasons: [] } } },
+    { confidence: { ...confidence, delivery: { state: 'verified', reasons: ['gap'] } } },
+    { segments: ['middle', fact.segment], startedAt: at(300), deliveryMs: 1100 },
+    { segments: [fact.segment], startedAt: at(900), deliveryMs: 500 },
+  ]) {
+    writeFileSync(metrics, JSON.stringify({ ...summary, episode: { ...episode, ...patch } }))
+    expect((await get()).body, JSON.stringify(patch)).toEqual({ ...empty, failed: 1 })
+  }
+})
+
+it('never crosses a reopened assignment, previous ready or still-pending finalization', async () => {
+  const { get, ticket, fact, finals, store, startedAt, at } = await restarted()
+  const first = ticket.assignments[0]!
+  for (const change of [{ endedReason: undefined }, { endedReason: 'retried' }, { endedAt: at(310) }, { createdAt: at(50) },
+    { report: { state: 'ready' as const, at: at(80), summary: 'private' } }]) {
+    store.tickets.save({ ...ticket, assignments: [{ ...first, ...change }, ...ticket.assignments.slice(1)] })
+    expect((await get()).body, JSON.stringify(change)).toEqual({ ...empty, failed: 1 })
+  }
+  store.tickets.save(ticket)
+  const prior = { ticket: ticket.id, segment: first.id, grant: fact.grant, startedAt, readyAt: at(80), missingTail: true }
+  for (const grant of [fact.grant, '1:2:3']) {
+    writeFileSync(finals, [JSON.stringify(fact), JSON.stringify({ ...prior, grant })].join('\n'))
+    expect((await get()).body).toEqual({ ...empty, failed: 1 })
+  }
+  writeFileSync(finals, JSON.stringify(fact))
+  store.set(KV.workflow.pending(`${ticket.id}:${first.id}:${fact.grant}`), { ...prior, directory: ticket.execution!.directory })
+  expect((await get()).body).toEqual({ ...empty, failed: 1 })
+})
+
+it('does not count an old tail as a whole episode if the host still shows an unfinished restart', async () => {
+  const { get, summary, metrics } = await restarted()
+  writeFileSync(metrics, JSON.stringify({ ...summary, issues: ['record_overlap'], firstReview: 'pass',
+    checks: { review: { first: 'pass', rounds: 1, results: { pass: 1 } } } }))
+  expect((await get()).body).toEqual({ ...empty, partial: 1 })
+})
+
+it('counts verified episode metrics independently, including reconciled reviews instead of manual verdicts', async () => {
+  const { settle, get } = await fixture()
+  const noNotes = settle('no-notes', 120)
+  writeFileSync(noNotes.metrics, JSON.stringify({ ...noNotes.summary, checks: null, partial: true, issues: ['missing_manual'],
+    episode: { ...episodeFor(noNotes), confidence: { ...confidence, review: { state: 'unknown', reasons: ['missing_manual'] } } } }))
+  const corrected = settle('corrected', 200, 'pass')
+  writeFileSync(corrected.metrics, JSON.stringify({ ...corrected.summary, partial: true, issues: ['gap'],
+    episode: { ...episodeFor(corrected), review: { first: 'blocked', rounds: 2, results: { blocked: 1, pass: 1 } },
+      confidence: { ...confidence, delivery: { state: 'partial', reasons: ['gap'] } } } }))
+  const uncertain = settle('uncertain', 300, 'fail')
+  writeFileSync(uncertain.metrics, JSON.stringify({ ...uncertain.summary, episode: { ...episodeFor(uncertain),
+    confidence: { ...confidence, review: { state: 'partial', reasons: ['conflict'] } } } }))
+  expect((await get()).body).toEqual({ ...empty, complete: 1, partial: 2,
+    delivery: { count: 2, p50Ms: 120, p90Ms: 300 }, review: { pass: 0, fail: 0, blocked: 1 } })
+})
+
+it('validates single-segment timing and level against the raw projection, including a merge without ready', async () => {
+  const { settle, get } = await fixture()
+  const row = settle('merge', null, 'pass')
+  const summary = { ...row.summary, level: 'L2' }
+  const episode = { ...episodeFor(row), level: 'L2',
+    confidence: { ...confidence, delivery: { state: 'unknown', reasons: ['missing_ready'] } } }
+  writeFileSync(row.metrics, JSON.stringify({ ...summary, episode }))
+  expect((await get()).body).toEqual({ ...empty, complete: 1, review: { pass: 1, fail: 0, blocked: 0 } })
+  for (const patch of [{ readyAt: summary.endedAt, deliveryMs: 500, confidence }, { level: 'L3' }]) {
+    writeFileSync(row.metrics, JSON.stringify({ ...summary, episode: { ...episode, ...patch } }))
+    expect((await get()).body, JSON.stringify(patch)).toEqual({ ...empty, failed: 1 })
+  }
 })
 
 it('requires the original live grant and registration before reading any metrics, including after renewal', async () => {
