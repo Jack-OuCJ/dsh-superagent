@@ -107,6 +107,10 @@ it('tells a dsh-superagent that is starting from a browser that cannot write on 
   expect(limit().disabled).toBe(false)
   await act(async () => { publish({ mode: 'memory', status: 'unavailable', writable: false }) })
   expect(text()).toContain(zh.deploymentReadOnly)
+  // RC snapshots no longer identify a memory mode. A ready read-only form still cannot mutate.
+  await act(async () => { publish({ mode: undefined, status: 'ready', writable: false }) })
+  expect(text()).toContain(zh.deploymentReadOnly)
+  expect(limit().disabled).toBe(true)
 })
 
 it('reads the state every second after a setup check, until dsh-superagent stopped answering and answers again', async () => {

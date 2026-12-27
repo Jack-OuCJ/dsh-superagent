@@ -27,7 +27,7 @@ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSess
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
-import { delegationWorkerId } from '../delegation-id.ts'
+import { delegationSessionId, delegationWorkerId } from '../delegation-id.ts'
 import { Releases } from './releases.ts'
 import { installWorkflowEvents } from './workflow-events.ts'
 import { WorkflowFinalizer } from './workflow-finalization.ts'
@@ -71,6 +71,13 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 
+// Hosts before permanent deletion have only the unrelated execution guard.
+type DeletionRegistry = {
+  registerSessionDeletionGuard?(guard: (id: SessionId) => boolean): () => void | Promise<void>
+  setSessionDeletionProtection?(owner: string, ids: readonly SessionId[]): Promise<void>
+  isSessionDeleting?(id: SessionId): boolean
+}
+
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
  * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
@@ -99,10 +106,13 @@ export class Runtime extends Service implements SourceHost {
   private activeMasterId: string
   private adoptedMaster: boolean
   private rebinding: Promise<MasterRebindResult> | undefined
+  private adoptingId?: string
   get masterId(): string { return this.activeMasterId }
   private readonly sourceLinks = new TextCache(200_000)
   private readonly stopped = new AbortController()
   private readonly disposers: (() => void)[] = []
+  private readonly releaseDeletionGuard?: () => void | Promise<void>
+  private readonly deletionRegistry: DeletionRegistry
   private readonly releaseExecution: () => Promise<void>
   private releaseLock?: () => Promise<void>
   private closingFlag = false
@@ -157,6 +167,10 @@ export class Runtime extends Service implements SourceHost {
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
       this.activeMasterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       this.adoptedMaster = store.get(KV.runtime.masterAdopted) ?? false
+      const registry = this.deletionRegistry = ctx.workspaceRegistry as typeof ctx.workspaceRegistry & DeletionRegistry
+      if (registry?.isSessionDeleting && this.boundSessions().some(id => registry.isSessionDeleting?.(id))) {
+        throw new Error('Cannot restore a SuperAgent binding during permanent session deletion')
+      }
       store.set(KV.runtime.masterId, this.masterId)
       const commands = this.commands = new Commands(() => setup.deployment, () => setup.commandEnvironment, this.lifetime)
       const board = this.board
@@ -372,12 +386,37 @@ export class Runtime extends Service implements SourceHost {
       this.disposers.push(worker.install())
       this.releaseExecution = sessions.protectWorkers()
       this.workspaceNumbering = alignWorkspaceTitles(ctx, store, WORKER_PRESET, this.lifetime)
+      this.releaseDeletionGuard = registry?.registerSessionDeletionGuard?.(session => {
+        if (session === this.masterId || session === this.adoptingId) return true
+        const id = ticketOfSession(delegationWorkerId(session) ?? session)
+        const ticket = id ? store.tickets.get(id) : undefined
+        return !!ticket?.execution && !ticket.releaseId && (this.recoverable(ticket)
+          || this.executor.isCleaning(ticket.id) || this.executor.cleanupBusy(ticket.id))
+      })
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
       try { opened?.close() } finally { release() }
       throw error
     }
+  }
+  private recoverable(ticket: Ticket): boolean {
+    // A follow-up can wake a completed ticket until removal and cleanup match that exact end.
+    const end = ticket.ended
+    return !end || end.by !== 'human' && (this.store.get(KV.cleanup.removed(ticket.id)) !== end.at
+      || this.store.get(KV.cleanup.cleared(ticket.id)) !== end.at)
+  }
+  private boundSessions(): SessionId[] {
+    const ids = [this.masterId as SessionId]
+    for (const ticket of this.store.tickets.list()) {
+      if (!ticket.execution || ticket.releaseId || !this.recoverable(ticket)) continue
+      const worker = workerSessionId(ticket.id)
+      ids.push(worker as SessionId, delegationSessionId(worker) as SessionId)
+    }
+    return ids
+  }
+  private protectOffline(ids: readonly SessionId[]): Promise<void> | undefined {
+    return this.deletionRegistry?.setSessionDeletionProtection?.(`dsh-superagent:${key(this.machine.stateDir)}`, ids)
   }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
@@ -412,6 +451,9 @@ export class Runtime extends Service implements SourceHost {
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
+    // The live guard must own every recovered binding before clearing the offline list.
+    if (this.releaseDeletionGuard) await this.protectOffline([])
+    if (this.lifetime.aborted) return
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     dispatchToken(this.machine.stateDir)
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
@@ -483,11 +525,18 @@ export class Runtime extends Service implements SourceHost {
     if (this.rebinding || expectedMasterId !== this.masterId) return Promise.reject(new MasterRebindError(409, '主会话正在切换或已变更，请重试。'))
     const previous = this.masterId
     if (sessionId === previous) return Promise.resolve({ masterId: previous, previousMasterId: previous, changed: false })
-    return this.rebinding = this.switchMaster(sessionId, previous, command).finally(() => { this.rebinding = undefined })
+    return this.rebinding = this.switchMaster(sessionId, previous, command).finally(() => {
+      this.adoptingId = undefined
+      this.rebinding = undefined
+    })
   }
   private async switchMaster(sessionId: string, previous: string, command?: { agent: Agent; signal: AbortSignal }): Promise<MasterRebindResult> {
     if (!this.configured() || this.closing()) throw new MasterRebindError(409, 'SuperAgent 未就绪。')
     if (ticketOfSession(sessionId) !== undefined) throw new MasterRebindError(400, '不能使用工单执行会话作为主会话。')
+    // Pair the registry's synchronous deletion admission with ours before resolving either Agent.
+    const registry = this.ctx.workspaceRegistry as typeof this.ctx.workspaceRegistry & DeletionRegistry
+    if (registry?.isSessionDeleting?.(sessionId as SessionId)) throw new MasterRebindError(409, '目标会话正在删除。')
+    this.adoptingId = sessionId
     const resumeDelivery = this.effects.hold(MASTER_EFFECTS)
     let resumeOnIdle = false
     try {
@@ -536,6 +585,13 @@ export class Runtime extends Service implements SourceHost {
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
+    // Fiber teardown can dispose the live guard concurrently. Publish the handoff before yielding.
+    const initial = this.releaseDeletionGuard ? this.boundSessions() : []
+    if (this.adoptingId) initial.push(this.adoptingId as SessionId)
+    const handoff = this.releaseDeletionGuard && this.protectOffline(initial)?.catch((error: unknown) => {
+      this.ctx.logger.warn('Retrying SuperAgent deletion protection after shutdown: %s', String(error))
+      return false
+    })
     try {
       this.assessor.stop()
       await this.cleanup.stop()
@@ -555,7 +611,17 @@ export class Runtime extends Service implements SourceHost {
       try {
         const results = await Promise.allSettled([this.setup.drainWrites(), this.releaseExecution(), this.workspaceNumbering])
         for (const result of results) if (result.status === 'rejected') this.ctx.logger.warn('SuperAgent execution environment cleanup failed')
-        this.store.close()
+        try {
+          if (handoff) {
+            const written = await handoff
+            const current = this.boundSessions()
+            if (written === false || current.length !== initial.length || current.some((id, i) => id !== initial[i])) {
+              await this.protectOffline(current)
+            }
+          }
+        } finally {
+          try { await this.releaseDeletionGuard?.() } finally { this.store.close() }
+        }
       } finally {
         const unreleased = (error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release its state directory lock: %s',
           String(error)) }

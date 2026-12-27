@@ -1,6 +1,6 @@
 /** A failed request can retry in its open step; a terminal turn can only resume via its Session. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmAttemptId, LlmError, type FinishReason } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { latestAssignment } from '../src/core/index.ts'
 import * as heartbeat from '../src/watchdog/heartbeat.ts'
@@ -19,14 +19,14 @@ it('only accepts explicit temporary socket closures and respects terminal provid
   for (const code of [1000, 1002, 1008, 1009, 1010, 10120, 4001]) {
     expect(transient(new Error(`WebSocket closed ${code}: rate limit`))).toBe(false)
   }
-  for (const code of ['AUTH', 'ABORTED', 'INVALID_CREDENTIAL', 'QUOTA']) {
+  for (const code of ['AUTH', 'ABORTED', 'INVALID_CREDENTIAL', 'QUOTA'] as const) {
     expect(transient(new LlmError('WebSocket closed 1012', code))).toBe(false)
   }
   expect(transient(new LlmError('WebSocket closed 1012', 'UNKNOWN', { status: 401 }))).toBe(false)
   expect(transient(new DOMException('WebSocket closed 1012', 'AbortError'))).toBe(false)
 })
 
-const failure = { code: 'PI_AI_ERROR', message: 'WebSocket closed 1012: private detail' }
+const failure = { code: 'PI_AI_ERROR', message: 'WebSocket closed 1012: private detail' } as const
 async function worker() {
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一'))
   const agent = h.agents.get(sessionId)!
@@ -74,6 +74,32 @@ it('defers to host recovery and leaves other agents, classified failures and aut
     await vi.advanceTimersByTimeAsync(60_000)
     expect(await result).toBeUndefined()
   }
+  expect(deliveries()).toHaveLength(1)
+})
+
+it('handles RC request finishes without replaying successes or replacing a host retry', async () => {
+  const { agent, deliveries } = await worker()
+  const finish = (reason: FinishReason, signal = new AbortController().signal) => h.ctx.waterfall('agent/request-finish', {
+    agent: h.ctx.agents.get(SessionId(agent.id))!, turn: 1, step: 2, config: { provider: 'test', model: 'test' },
+    attemptId: LlmAttemptId('attempt'), startTime: 1, endTime: 2, retryPolicy: undefined, reason, signal,
+  }, async () => undefined)
+  const retry = { kind: 'retry' as const, beforeResend: vi.fn(async () => {}) }
+  const handled = vi.fn(async () => retry)
+  const remove = h.ctx.on('agent/request-finish', handled)
+  expect(await finish({ kind: 'error', failure })).toBe(retry)
+  expect(handled).toHaveBeenCalledOnce()
+  expect(retry.beforeResend).not.toHaveBeenCalled()
+  remove()
+  for (const kind of ['stop', 'tool-calls', 'max-tokens'] as const) expect(await finish({ kind })).toBeUndefined()
+  expect(await finish({ kind: 'aborted', failure: { ...failure, code: 'ABORTED' } })).toBeUndefined()
+  expect(await finish({ kind: 'error', failure }, AbortSignal.abort())).toBeUndefined()
+  const result = vi.fn()
+  const decision = finish({ kind: 'error', failure }).then(result)
+  await vi.advanceTimersByTimeAsync(14_999)
+  expect(result).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  await decision
+  expect(result).toHaveBeenCalledExactlyOnceWith({ kind: 'retry' })
   expect(deliveries()).toHaveLength(1)
 })
 

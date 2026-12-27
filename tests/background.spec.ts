@@ -1,5 +1,5 @@
 /** A worker's background work in DSH: waiting for its shell jobs and subagents, and stopping them. */
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { expect, it, vi } from 'vitest'
 import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
@@ -7,6 +7,13 @@ import { WorkerDelegation, workerErrorDetail } from '../src/executor/delegation.
 import { delegationSessionId } from '../src/delegation-id.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { toolNames, workerPermissions } from '../src/app/worker-permissions.ts'
+
+it('reads a definitions-only tool catalogue without exposing prefixed aliases', () => {
+  const scope = {}
+  const native = { name: 'read' }
+  const getAll = (target?: object) => target === scope ? [native, { name: 'host_read', origin: native }] : []
+  expect(toolNames({ getAll }, scope)).toEqual(['read'])
+})
 
 it('reads legacy schemas and keeps the inherited mask closed if a local delegation proxy conflicts', () => {
   const definitions = [{ name: 'subagent' }, { name: 'list_agents' }, { name: 'read' }]
@@ -107,16 +114,20 @@ it('closes the delegation tree before reusing its Session and keeps the Worker j
   const agents = new Map<string, Agent>()
   const native = { name: 'subagent', execute: vi.fn(async (_args: unknown, exec: { agent: Agent }) => exec.agent) }
   let visible = true
+  const route = { provider: 'role', model: 'worker' }
+  let speed = 'fast'
+  const select = vi.fn()
   let proxy!: typeof native & { origin: typeof native }
   const worker = { id: workerId, status: 'idle', session: { header: { cwd: '/workspace' } }, options: { reasoningEffort: 'high' },
-    model: { current: () => ({ provider: 'role', model: 'worker' }) },
+    model: { current: () => ({ ...route, speed }) },
     ctx: { get: () => undefined, tools: { get: (name: string) => visible && name === 'subagent' ? native : undefined,
       register: (tool: typeof proxy) => { proxy = tool; return () => {} } } } } as unknown as Agent
   agents.set(workerId, worker)
   const create = async ({ agentOptions }: { agentOptions: { reasoningEffort?: string } }) => {
     expect(agentOptions).toMatchObject({ provider: 'role', model: 'worker' })
     expect(agentOptions.reasoningEffort).toBeUndefined()
-    const agent = { id: rootId, ctx: { on: () => {}, get: () => undefined }, session: {}, runMaintenance: async () => {} } as unknown as Agent
+    const agent = { id: rootId, ctx: { on: () => {}, get: () => undefined }, session: {}, runMaintenance: async () => {},
+      model: { current: () => route, select } } as unknown as Agent
     agents.set(rootId, agent)
     return { agent, dispose: async () => { agents.delete(rootId) } }
   }
@@ -124,10 +135,12 @@ it('closes the delegation tree before reusing its Session and keeps the Worker j
   const trees = { waitForTreeWork: async () => false, drainDescendants: async ([root]: Agent[]) => {
     if (root?.id === rootId) await cleanup.promise
   } }
-  const ctx = { get: (name: string) => name === 'subagents' ? trees : name === 'jobs' ? jobs.service : undefined,
-    agents: { get: (id: string) => agents.get(id), create, resume },
-    sessionPersistence: { stat: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ header: { parentSession: workerId } }) },
-    permissionPresets: { current: () => 'danger-full-access' } } as unknown as Context
+  const ctx = new Context()
+  ctx.reflect.provide('subagents', trees)
+  ctx.reflect.provide('jobs', jobs.service)
+  ctx.reflect.provide('agents', { get: (id: string) => agents.get(id), create, resume })
+  ctx.reflect.provide('sessionPersistence', { stat: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ header: { parentSession: workerId } }) })
+  ctx.reflect.provide('permissionPresets', { current: () => 'danger-full-access' })
   const lifetime = new AbortController().signal
   const delegation = new WorkerDelegation(ctx, lifetime, () => true)
   delegation.install(worker, worker.ctx.tools.get('subagent')!)
@@ -138,7 +151,9 @@ it('closes the delegation tree before reusing its Session and keeps the Worker j
   const original = await run()
   expect(native.execute.mock.calls[0]![0]).toBe(args)
   expect(original.id).toBe(rootId)
+  expect(select).toHaveBeenCalledWith({ ...route, speed: 'fast' })
   const handoff = stopSubagents(ctx, worker, true, delegation)
+  speed = 'standard'
   const next = run()
   await Promise.resolve()
   expect(resume).not.toHaveBeenCalled()
@@ -151,6 +166,18 @@ it('closes the delegation tree before reusing its Session and keeps the Worker j
   visible = false
   await expect(run()).rejects.toThrow('delegation tool subagent changed')
   expect(native.execute).toHaveBeenCalledTimes(2)
+  expect(select).toHaveBeenLastCalledWith({ ...route, speed: 'standard' })
+  // Force-archive releases only handles owned by this plugin. RC sends a set, older hosts one id.
+  await ctx.parallel('workspace/session-stop', { sessionIds: ['worker-other'] } as never)
+  expect(agents.has(rootId)).toBe(true)
+  await ctx.parallel('workspace/session-stop', { sessionIds: ['worker-other', rootId] } as never)
+  expect(agents.has(rootId)).toBe(false)
+  expect(agents.get(workerId)).toBe(worker)
+  visible = true
+  await run()
+  await ctx.parallel('workspace/session-stop', { sessionId: workerId } as never)
+  expect(agents.has(rootId)).toBe(false)
+  expect(agents.get(workerId)).toBe(worker)
   await delegation.shutdown()
 })
 

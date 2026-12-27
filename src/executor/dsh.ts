@@ -2,6 +2,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { FinishReason, LlmAttemptId, LlmCallConfig, LlmFailure, ResolvedRetryPolicy, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { Scoped } from '@deepseek-ai/dsh-scope'
 import { readdirSync, statSync } from 'node:fs'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { STATUS_CODES } from 'node:http'
@@ -25,6 +27,19 @@ import { currentPullCi, matchesGithubRepository, type GithubRepositoryNames } fr
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 import { workerErrorDetail } from './delegation.ts'
+
+// Each SDK declares only one of these waterfalls. Hosts dispatch one, never both.
+type RequestStep = { agent: Agent; turn: number; step: number; signal: AbortSignal; retryPolicy: ResolvedRetryPolicy | undefined }
+type Retry = { kind: 'retry'; beforeResend?: () => Promise<void> } | undefined
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'agent/request-error'(this: Scoped<Agent>, payload: RequestStep & { provider: string; failure: LlmFailure },
+      next: () => Promise<{ kind: 'retry' } | undefined>): Promise<{ kind: 'retry' } | undefined>
+    'agent/request-finish'(this: Scoped<Agent>, payload: RequestStep & {
+      reason: FinishReason; config: Readonly<LlmCallConfig>; attemptId: LlmAttemptId; startTime: number; endTime: number; usage?: Readonly<TokenUsage>
+    }, next: () => Promise<Retry>): Promise<Retry>
+  }
+}
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -824,7 +839,7 @@ export class DshExecutor implements Executor {
         if (read.length) this.host.engine.inputsRead(ticketId, read)
       }))
     }))
-    this.disposers.push(ctx.on('agent/request-error', async ({ agent, turn, step, failure, signal }, next) => {
+    const retryFailure = async ({ agent, turn, step, signal }: RequestStep, failure: LlmFailure, next: () => Promise<Retry>): Promise<Retry> => {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       const decision = await next()
@@ -839,9 +854,15 @@ export class DshExecutor implements Executor {
       const stop = AbortSignal.any([signal, recovery.stop.signal, this.host.lifetime])
       await delay(recovery.plannedMs, stop)
       while (!stop.aborted && this.current(recovery) && this.host.paused()) await delay(SLOT_WAIT_MS, stop)
-      if (stop.aborted || !this.current(recovery)) return this.finish(recovery, 'cancelled')
+      if (stop.aborted || !this.current(recovery)) { this.finish(recovery, 'cancelled'); return }
       recovery.pending = false
       return { kind: 'retry' }
+    }
+    this.disposers.push(ctx.on('agent/request-error', (request, next) => retryFailure(request, request.failure, next), { prepend: true }))
+    this.disposers.push(ctx.on('agent/request-finish', (request, next) => {
+      const { reason } = request
+      if (reason.kind !== 'error' && reason.kind !== 'aborted') return next()
+      return retryFailure(request, reason.failure, next)
     }, { prepend: true }))
     this.disposers.push(ctx.on('agent/error', ({ agent, turn, step, error }) => {
       const ticket = this.ticketOf(agent)

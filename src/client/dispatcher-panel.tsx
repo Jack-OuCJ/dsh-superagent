@@ -38,7 +38,8 @@ function Tickets({ sessionId, t, ctx, useSessions }: Props) {
   useLayoutEffect(() => () => pending.current?.abort(), [host])
   const open = !!host
   const listed = useSessions(state => open && state.phase === 'ready' ? state.byId : undefined)
-  const workspaces = ctx.get('workspaces').list
+  // Our required uiWorkspace service itself requires workspaces for its entire lifetime.
+  const workspaces = ctx.get('workspaces')!.list
   const subscribe = useCallback((notify: () => void) => workspaces.subscribe(notify), [workspaces])
   const archived = useSyncExternalStore(subscribe, () => open ? workspaces.getSnapshot().archivedSessionIds : undefined)
   const detail = !open ? '0' : expansion.history ? '1' : 'open'

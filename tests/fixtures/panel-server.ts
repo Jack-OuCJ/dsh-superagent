@@ -506,10 +506,11 @@ export function usePanelServer(cleanup: () => void) {
 }
 
 type Ops = Parameters<ConfigForm<Record<string, unknown>>['mutate']>[0]
+type Snapshot = ConfigFormSnapshot<Record<string, unknown>> & { mode?: 'host' | 'memory' }
 /** Fake DSH host configuration form that records mutations and optionally applies them to its snapshot. */
 export function fakeForm(writable = true, accept = true) {
   const listeners = new Set<() => void>()
-  let snapshot: ConfigFormSnapshot<Record<string, unknown>> = { status: 'ready', value: { ...MACHINE }, base: undefined, user: undefined,
+  let snapshot: Snapshot = { status: 'ready', value: { ...MACHINE }, base: undefined, user: undefined,
     revision: 1, writable,
     mode: 'host' }
   const notify = () => { for (const listener of listeners) listener() }
@@ -528,6 +529,6 @@ export function fakeForm(writable = true, accept = true) {
     },
     set: async () => false, unset: async () => false,
   }
-  const publish = (patch: Partial<ConfigFormSnapshot<Record<string, unknown>>>) => { snapshot = { ...snapshot, ...patch }; notify() }
+  const publish = (patch: Partial<Snapshot>) => { snapshot = { ...snapshot, ...patch }; notify() }
   return { form, mutations, publish }
 }

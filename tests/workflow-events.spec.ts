@@ -7,6 +7,12 @@ import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { installWorkflowEvents } from '../src/app/workflow-events.ts'
 
+// The optional session-title-llm plugin owns this entry on newer hosts. Reproduce its declaration
+// alongside the auxiliary request in this fixture, without making it a production dependency.
+declare module '@deepseek-ai/dsh-llm/types' {
+  interface LlmRequestPurposeMap { 'session-title': true }
+}
+
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'workflow-events-'))
   const info = { directory, ticket: 'ticket1', segment: 'development1' }
