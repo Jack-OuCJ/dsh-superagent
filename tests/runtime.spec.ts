@@ -14,7 +14,6 @@ import { localSubprocess } from './fixtures/local-subprocess.ts'
 import { execFileSync } from 'node:child_process'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions, ticketDateSegment } from '../src/executor/dsh.ts'
-import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
 import { SCHEMA_VERSION, Store } from '../src/app/store.ts'
@@ -24,6 +23,7 @@ import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/polic
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
+import { apply as applyLocal, localTrigger } from '../src/sources/local.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
@@ -1251,16 +1251,29 @@ it('passes team text with template braces to every Session literally, without re
   }
 })
 
-it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and the line threshold', async () => {
-  const { ticket } = await acceptedTicket()
+it('previews local work without injecting Source skill bodies, and applies custom text only on save', async () => {
+  applyLocal({ orchestrator: runtime, effect: (effect: () => unknown) => { effect() } } as never)
+  await vi.waitFor(() => expect(runtime.store.settings().policy.sources.local?.allowed).toContainEqual({ id: 'owner' }))
+  const { sessionId } = await acceptedTicket(localTrigger({ title: '修复回归', body: '仅本地交付，不开 PR。' }, 'local-only', new Date().toISOString()))
+  const request = () => sections.get(sessionId)!.text({ signal: new AbortController().signal })
+  const { config, revision } = runtime.prompts.current()
+  const draft = { ...config, scope: '🧪本地', overrides: { 'skill/github': { text: 'Custom GitHub protocol.' } } }
+  const preview = await runTool(runtime.masterId, 'orchestrator_prompts_save', { config: draft, preview: true })
+  expect(preview).toMatchObject({ teamChanges: [{ part: 'scope', kind: 'custom' }],
+    lengths: { custom: { scope: 3, 'skill/github': 23 } } })
+  expect(request()).not.toContain(draft.scope)
+  await runTool(runtime.masterId, 'orchestrator_prompts_save', { config: draft, baseRevision: revision })
+  const injected = request()
+  expect(injected).toContain(draft.scope)
+  expect(injected.endsWith(String(preview.workerSuffix))).toBe(true)
+  for (const [, body] of runtime.prompts.skills(draft)) expect(injected).not.toContain(body)
+})
+
+it('provides no separate merge account, line threshold or review-only merge tool on development tickets', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
   expect(runtime.ticketEnvironment(ticket).map(variable => variable.key)).not.toContain('DSH_SUPERAGENT_GITHUB_MERGE_ACCOUNT')
   expect(ticket.mandate).not.toHaveProperty('autoMergeLineLimit')
-  const delivery = runtime.prompts.current().config.delivery
-  expect(delivery).toContain('it changes fewer than 200 lines (additions plus deletions);')
-  // Auto-merge is never enabled as the agent account; only a merge CLI the section names enables it.
-  expect(delivery).toContain('Never enable auto-merge as the agent account')
-  expect(delivery).toContain('<merge CLI> pr merge <number> --auto --merge --match-head-commit <sha>')
-  expect(runtime.prompts.preview(runtime.prompts.current().config).worker).not.toContain('gh-merge')
+  expect(tools.get(sessionId)!.has('orchestrator_review_merge')).toBe(false)
 })
 
 it('keeps refusing a repository credential override when an existing workspace is retried', async () => {
@@ -1565,15 +1578,6 @@ it('runs a GitHub-only deployment: the GitHub part of the Policy decides alone, 
   expect(next.health).not.toHaveProperty('github')
 })
 
-
-it('credits each human reviewer once in the default delivery requirements on every commit of the PR, never with an empty commit', async () => {
-  const delivery = runtime.prompts.current().config.delivery
-  expect(delivery).toContain('Co-authored-by: <name or login> <id+login@users.noreply.github.com>')
-  expect(delivery).toContain('on every commit of the PR branch')
-  expect(delivery).toContain('git filter-branch -f --msg-filter')
-  expect(delivery).toContain('Never push an empty commit to credit a reviewer.')
-  expect(delivery).toContain('Do not credit bots')
-})
 
 it('shows a failed reply as a problem with its attempts, an error of the reply effects after three, until it is withdrawn', async () => {
   const { trigger } = await acceptedTicket()
@@ -1984,8 +1988,6 @@ it('refuses the main Session a bash command that runs sleep and a long job wait,
   // A worker waits for its own work as it needs.
   const { sessionId } = await acceptedTicket()
   expect(guards.get(sessionId)!(bash('sleep 60'))).toBeUndefined()
-  // The main Session's role says so.
-  expect(masterPrompt).toContain('Worker reports, follow_up notices, new candidates and a background job\'s end, with its output, arrive by themselves as messages')
 })
 
 it('reads the main Session\'s preset from a registry with or without presetForSession, and takes standard\'s caps when it cannot', async () => {
@@ -2351,11 +2353,8 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   const policy = () => { const text = prompt(), at = text.indexOf('## Policy'); return text.slice(at, text.indexOf('\n\n', at)) }
   const settings = runtime.store.settings()
   const line = (rule: { id: string; name: string; instruction: string }) => `- ${rule.name} (${rule.id}): ${rule.instruction}`
-  expect(prompt().indexOf('## Policy')).toBeGreaterThan(prompt().indexOf('Assess proactive candidates yourself'))
   expect(policy().split('\n').filter(item => item.startsWith('- '))).toEqual(settings.policy.rules.filter(rule => rule.enabled).map(line))
-  expect(policy()).toContain(`Policy version ${policyVersion(settings)}; accept mode ${settings.eval.mode}.`)
-  // The rules govern proactive candidates only; read beside an explicit request, they must not be taken to refuse it.
-  expect(policy()).toContain('The accept mode and the rules decide proactive candidates only: an explicit request is routed as dispatch says, in any mode and whatever the rules.')
+  expect(policy()).toContain(policyVersion(settings))
   // A save changes it from the next request: one rule disabled, the other's instruction changed.
   const rules = settings.policy.rules.map(rule => rule.id === 'copy' ? { ...rule, instruction: `${rule.instruction} Keep it short.` } : { ...rule, enabled: false })
   await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
@@ -2364,6 +2363,5 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy().split('\n').filter(item => item.startsWith('- '))).toEqual(rules.filter(rule => rule.enabled).map(line))
   // With no rule enabled, a proactive candidate can only be ignored.
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
-  expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
-  expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+  expect(policy().split('\n').filter(item => item.startsWith('- '))).toEqual([])
 })

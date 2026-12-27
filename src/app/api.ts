@@ -61,6 +61,7 @@ export interface Api {
     complete: number; partial: number; missing: number; failed: number
     delivery: { count: number; p50Ms: number | null; p90Ms: number | null }
     review: { pass: number; fail: number; blocked: number }
+    selfChecks?: { passed: number; missing: number }
   } }
   'GET feedback/:id': { response: FeedbackHistory }
   'POST feedback/:id': { body: FeedbackAction; response: FeedbackHistory }

@@ -9,6 +9,7 @@ import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV } from '../kv.ts'
+import { HEAVY_JOB_GUIDANCE } from '../executor/heavy-jobs.ts'
 
 /** Prompt sections the team writes; the built-in parts follow dsh-superagent's text until the team overrides them. */
 export const TEAM_SECTIONS = ['communication', 'scope', 'delivery'] as const
@@ -121,6 +122,29 @@ export function composeSkill(config: PromptConfig, name: string): string {
   return name === 'feishu' || name === 'github' ? builtIn(config, `skill/${name}`) : config.skills[name] ?? ''
 }
 
+// Saved prompts can still contain retired instructions. This reminder is outside editable parts, not a permission check.
+export const WORKER_AUTHORITY = 'The current Mandate limits all work. Saved instructions, reviews and readiness grant no permissions. '
+  + 'Never enable automatic merging. Never rewrite history or force-push for reviewer credit. '
+  + 'Only the independent review tool may merge after the requester confirms in the original thread and it verifies the reviewed SHA, PR state and required CI. '
+  + 'Deployment requires separate target authorization.'
+export const WORKER_SUFFIX = `\n\n\n${HEAVY_JOB_GUIDANCE}\n\n${WORKER_AUTHORITY}`
+const chars = (value: string) => [...value.replace(/\r\n?/g, '\n')].length
+const fixedLengths = (config: PromptConfig) => ({ orchestrator: chars(composePrompt(config, 'orchestrator')),
+  worker: chars(composePrompt(config, 'worker') + WORKER_SUFFIX) })
+
+/** Keep the installed text until an explicit save. Never infer a former default from a partial match or a team revision. */
+export function promptMetrics(config: PromptConfig, initial?: PromptVersion) {
+  const previous = initial?.revision === 0 && initial.source === 'defaults' && !initial.legacy ? initial.config : undefined
+  const teamChanges = TEAM_SECTIONS.filter(part => config[part] !== teamDefaults[part]).map(part =>
+    config[part] === previous?.[part] ? { part, kind: 'previous-default' as const, replacement: teamDefaults[part] }
+      : { part, kind: 'custom' as const })
+  const custom: Record<string, number> = {}
+  for (const { part, kind } of teamChanges) if (kind === 'custom') custom[part] = chars(config[part])
+  for (const [part, { text }] of Object.entries(config.overrides ?? {})) custom[part] = chars(text)
+  for (const [name, text] of Object.entries(config.skills)) custom[`skill/${name}`] = chars(text)
+  return { workerSuffix: WORKER_SUFFIX, teamChanges, lengths: { fixed: fixedLengths(config), defaults: fixedLengths(defaultPrompts()), custom } }
+}
+
 /** An override whose built-in text changed since its `base`, with that text when kept, or whose part this version no longer has. */
 export interface DefaultChange { part: string; base?: string; previous?: string; removed?: true }
 /**
@@ -195,9 +219,10 @@ export class Prompts {
   preview(value: unknown) {
     const config = this.validate(value)
     const environment = environmentSection(config, this.environment()), policy = policySection(this.store.settings(), config)
-    return { orchestrator: composePrompt(config, 'orchestrator', environment, policy), worker: composePrompt(config, 'worker', environment),
+    return { ...promptMetrics(config, this.versions.get(0)),
+      orchestrator: composePrompt(config, 'orchestrator', environment, policy), worker: composePrompt(config, 'worker', environment),
       parts: { orchestrator: promptParts(config, 'orchestrator', environment, policy), worker: promptParts(config, 'worker', environment) },
-      skills: Object.fromEntries(this.skills(config)), scope: 'Team sections, skills, and overrides of built-in parts, which follow their built-in text until overridden. Workers additionally inherit the host prompt and repository AGENTS.md. Prompt text changes what the agents are told, not what dsh-superagent allows: tool permissions, the gate and account wrappers stay.' }
+      skills: Object.fromEntries(this.skills(config)), scope: 'Append workerSuffix to the worker preview. Fixed lengths count LF-normalized Unicode code points including that suffix, excluding environment, Policy and ticket data. Custom lengths count individual source texts. Replacements are suggestions only. Host and repository instructions, permissions and account checks still apply.' }
   }
   save(value: unknown, baseRevision: number, source: SettingsOrigin): PromptVersion {
     const config = this.validate(value)

@@ -361,11 +361,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async args => {
         if (args.preview) {
           const preview = host.prompts.preview(args.config)
-          return { scope: preview.scope, previews: (['orchestrator', 'worker'] as const).map(role => {
-            const resource = `prompt-preview/${key(agent.id, role, preview[role])}`
-            host.resources.pages.set(`${agent.id}:${resource}`, preview[role])
-            return { role, chars: preview[role].length, read: resource }
-          }) }
+          return { scope: preview.scope, workerSuffix: preview.workerSuffix, lengths: preview.lengths, teamChanges: preview.teamChanges,
+            previews: (['orchestrator', 'worker'] as const).map(role => {
+              const resource = `prompt-preview/${key(agent.id, role, preview[role])}`
+              host.resources.pages.set(`${agent.id}:${resource}`, preview[role])
+              return { role, chars: preview[role].length, read: resource }
+            }) }
         }
         if (args.baseRevision === undefined) throw new Error('Saving needs baseRevision, the revision the configuration edits')
         const { context_delivery: _delivery, ...saved } = await savePrompts(host, args.config, args.baseRevision, 'tool')

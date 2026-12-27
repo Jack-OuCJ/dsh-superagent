@@ -186,7 +186,7 @@ Overview lists setup requirements and links to their settings. Changing a reposi
    If GitHub renames a repository, update the clone mapping and its `origin` to match the new `owner/name` that setup reports to the worker.
 
    List personal CLIs, such as one signed in to your own account, as blocked commands.
-4. **Prompts.** Set the team sections: the GitHub disclosure line, review bots, the commit author and the auto-merge condition.
+4. **Prompts.** Review the team sections, commit identity and Source skills. On upgrade, inspect saved overrides for obsolete merge or history-rewrite instructions. Keep custom text unless the operator approves a change.
 
 ### Change the main Session
 

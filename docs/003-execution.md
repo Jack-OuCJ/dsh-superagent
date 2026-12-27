@@ -128,13 +128,7 @@ A reply can separately authorize deployment, for example `确认合并 #42 并�
 
 ### Development Tickets
 
-Auto-merge is governed by the **Delivery requirements** prompt.
-
-By default, the Executor never enables auto-merge as the agent account: GitHub attributes the merge to whoever enabled it. Delivery requirements must name another account's CLI for merging. Without one, people merge the pull request.
-
-The default instructions allow auto-merge only for a pull request opened for the Ticket, when it is ready, the required approvals cover the head commit, and additions plus deletions total fewer than 200 lines. Before pushing another revision, the Executor withdraws auto-merge.
-
-Reviews without a body, such as approvals, also arrive as Triggers and can wake an Executor waiting for review. These instructions govern the agent, not GitHub's merge rules. To enforce approvals, require them in branch protection and dismiss stale approvals. Omit the merge CLI or remove the auto-merge paragraph to require manual merging.
+Development ends at the agreed local result, commit or pull request. `ready` does not request an independent PR review, enable auto-merge or authorize deployment. Reviews, including approvals without a body, can wake the Executor but do not authorize rewriting history for attribution. Neither change size nor a saved prompt grants permission to merge. Use branch protection to enforce required approvals and dismiss stale approvals.
 
 ## How a Ticket ends
 

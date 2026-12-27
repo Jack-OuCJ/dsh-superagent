@@ -485,6 +485,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/host-reads.spec.ts` | Authorization before host reads, fallback to legacy APIs only when current APIs are absent, and raw event offsets in filtered transcripts |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
+| `tests/goal-runtime.spec.ts` | Simulated requests, holds, replies, multi-repository evidence, handoff and limits on proactive work |
 | `tests/cleanup.spec.ts`, `cleanup-worker.spec.ts`, `cleanup-wake.spec.ts` | Scan timing, confirmation scope, worktree removal, recovery, archive and follow-up delivery |
 | `tests/panel-cleanup.spec.tsx` | Preview and confirmation controls, retention validation and read-only access to archived Workers |
 | `tests/master-rebind.spec.ts` | Changes the main Session without disturbing Feishu, active Tickets, or queued deliveries |
@@ -504,6 +505,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/workspace-titles.spec.ts` | Numbered workspace registration, protection of custom and shared workspaces, and retries after failure or shutdown |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/pr-review.spec.ts` | Manual independent review, consent, pinned squash, PR ownership and terminal delivery to Dispatcher and Feishu |
+| `tests/review-authority.spec.ts` | Separation of development, review, pinned merge confirmation and deployment permissions |
 | `tests/review-intent.spec.ts`, `release-flow.spec.ts`, `release-ledger.spec.ts` | Independent grants, revocation, merge timing, launch handshake and restart recovery |
 | `tests/workflow-finalization.spec.ts` | Report tails, revocation and workspace ownership checks at finalization |
 | `tests/workflow-events.spec.ts`, `workflow-lifecycle.spec.ts` | Debug consent, dispatch and settlement, retry timing, subagents and committed reports |

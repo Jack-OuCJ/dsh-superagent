@@ -25,7 +25,7 @@ import { registerRepositoryContext, sharedSkills } from './repository-context.ts
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
-import { environmentSection, SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import { environmentSection, SKILL_PREFIX, WORKER_AUTHORITY, WORKER_SUFFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { toolNames, workerPermissions } from './worker-permissions.ts'
 import { selectableWorkerTool } from '../worker-tools.ts'
@@ -418,7 +418,8 @@ export class Sessions {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? `\n\n${HEAVY_JOB_GUIDANCE}${mandateInstructions(current.mandate)}` : ''}`
+      const mandate = current && mandateInstructions(current.mandate)
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${master ? '\n' : WORKER_SUFFIX}${mandate ? `\n\n${mandate}` : ''}`
     }, ...(master ? { complete: true } : {}) }))
     const workspace = ticket?.execution?.directory
     await this.installSkills(agent, binding, workspace)
@@ -524,7 +525,7 @@ export class Sessions {
         const { config } = this.promptFor(agent, context.signal !== undefined)
         const variables = this.host.environment(current).filter(item => item.owner === 'executor'
           && (repo.branch || item.key !== 'DSH_SUPERAGENT_BRANCH'))
-        return [config.scope, config.delivery, mandateInstructions(current.mandate), environmentSection(config, variables),
+        return [config.scope, config.delivery, WORKER_AUTHORITY, mandateInstructions(current.mandate), environmentSection(config, variables),
           `Your project directory is ${JSON.stringify(repo.cwd)}. Delivery: ${repo.delivery}.`,
           'Work only on the delegated task. Return results to the Worker. Do not push, open PRs, merge or report on its behalf.'].join('\n\n')
       } }))

@@ -19,13 +19,18 @@ const confidence = z.strictObject({
   state: z.enum(['verified', 'partial', 'unknown']), reasons: z.array(z.string().trim().min(1)),
 }).refine(({ state, reasons }) => (state === 'verified') === (reasons.length === 0))
 const grantId = z.string().regex(/^\d+:\d+:\d+$/), segmentId = z.string().regex(/^[\w.:-]{1,128}$/)
-const Episode = z.strictObject({
+const legacyEpisode = z.strictObject({
   grant: grantId, segments: z.array(segmentId).min(1), level: z.enum(['L0', 'L1', 'L2', 'L3', 'L4']).nullable(),
   startedAt: timestamp.nullable(), readyAt: timestamp.nullable(), deliveryMs: z.number().nonnegative().nullable(),
   review: review.strict(), confidence: z.strictObject({
     delivery: confidence, stages: confidence, review: confidence, agents: confidence, overhead: confidence,
   }),
 })
+const Episode = z.union([legacyEpisode, legacyEpisode.extend({
+  deliveryPolicyVersion: z.literal(2), reviewMode: z.enum(['self', 'single', 'dual']),
+  selfCheck: z.enum(['pass', 'missing', 'fail', 'blocked', 'not_required']),
+  selfCheckRef: z.string().regex(/^[a-f0-9]{16}$/).nullish(), reviewFinal: verdict.nullable(),
+})])
 const seconds = z.number().nullish()
 const Metrics = z.strictObject({
   episode: Episode.optional(),
@@ -166,15 +171,28 @@ function projection(store: Store, ticket: Ticket, { id: grant, at: grantAt }: No
     (episode.deliveryMs !== null && (!first || !latest.readyAt || episode.deliveryMs !== Date.parse(latest.readyAt) - Date.parse(first)))) {
     throw new Error('Inconsistent episode')
   }
-  // Episode reviews reconcile both delivery checks; the raw segment retains the manual verdict.
-  return { partial,
-    deliveryMs: episode.confidence.delivery.state === 'verified' ? episode.deliveryMs : null,
-    firstReview: episode.confidence.review.state === 'verified' ? episode.review.first : null,
+  // The collector reconciles the manifest. Never turn a self-check into an independent vote.
+  const verified = episode.confidence.review.state === 'verified'
+  const deliveryMs = episode.confidence.delivery.state === 'verified' ? episode.deliveryMs : null
+  if ('reviewMode' in episode && episode.reviewMode === 'self') {
+    if (episode.level !== 'L1' || episode.review.rounds || episode.reviewFinal || summary.checks?.review.rounds ||
+      (verified && (episode.selfCheck !== 'pass' || !episode.selfCheckRef))) throw new Error('Inconsistent self-check')
+    return { partial: partial || !verified, firstReview: null, selfChecked: verified, deliveryMs }
   }
+  if ('reviewMode' in episode && verified) {
+    const { review, reviewFinal } = episode
+    // Only a single segment's manual first vote can be compared to the episode's first.
+    if (episode.selfCheck !== 'not_required' || episode.selfCheckRef || !reviewFinal || !review.results[reviewFinal] ||
+      (chain.length === 1 && summary.firstReview && summary.firstReview !== review.first)) throw new Error('Inconsistent review')
+  }
+  // An unreadable policy has no trusted mode. Keep confirmed timing, but not a complete review sample.
+  const reviewGap = !verified && ('reviewMode' in episode || episode.confidence.review.reasons.includes('review_policy'))
+  return { partial: partial || reviewGap, deliveryMs, firstReview: verified ? episode.review.first : null }
 }
 
 export async function retrospective(store: Store): Promise<ApiResponse<'GET retrospective'>> {
   const review = { pass: 0, fail: 0, blocked: 0 }, times: number[] = []
+  const selfChecks = { passed: 0, missing: 0 }
   let complete = 0, partial = 0, missing = 0, failed = 0, visited = 0
   for (const { id, directory } of store.read.retrospectiveTickets()) {
     if (visited++ % 16 === 15) await setImmediate()
@@ -193,6 +211,7 @@ export async function retrospective(store: Store): Promise<ApiResponse<'GET retr
       if (summary.partial) partial++
       else complete++
       if (summary.deliveryMs !== null) times.push(summary.deliveryMs)
+      if ('selfChecked' in summary) selfChecks[summary.selfChecked ? 'passed' : 'missing']++
       const first = summary.firstReview
       if (first === 'pass' || first === 'fail' || first === 'blocked') review[first]++
     } catch (error) {
@@ -202,5 +221,6 @@ export async function retrospective(store: Store): Promise<ApiResponse<'GET retr
   }
   times.sort((a, b) => a - b)
   const rank = (p: number) => times[Math.ceil(times.length * p) - 1] ?? null
-  return { complete, partial, missing, failed, delivery: { count: times.length, p50Ms: rank(.5), p90Ms: rank(.9) }, review }
+  return { complete, partial, missing, failed, delivery: { count: times.length, p50Ms: rank(.5), p90Ms: rank(.9) }, review,
+    ...(selfChecks.passed || selfChecks.missing ? { selfChecks } : {}) }
 }

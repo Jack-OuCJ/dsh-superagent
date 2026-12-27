@@ -44,14 +44,14 @@ it('saves team sections and skills as versions that survive a restart, with hist
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-it('assembles every role from fixed sections around the team sections, whatever the configuration says', () => {
+it('preserves each role’s fixed parts when a team section is empty', () => {
   const config = { communication: 'Say little.', scope: '', delivery: 'Attach screenshots.', skills: {} }
   for (const role of ['orchestrator', 'worker'] as const) {
     const names = promptParts(config, role, 'env').map(part => part.name)
-    expect(names).toEqual(['runtime/shared', `runtime/${role}`, 'communication', 'delivery', 'runtime/subscriptions', 'runtime/replies', role === 'orchestrator' ? 'runtime/dispatch' : 'runtime/work', ...role === 'orchestrator' ? ['runtime/admission'] : [], 'runtime/handoff', 'runtime/environment'])
+    expect(names).not.toContain('scope')
+    expect(names).toEqual(expect.arrayContaining(['communication', 'delivery', 'runtime/environment']))
     const prompt = composePrompt(config, role)
     for (const fixed of [sharedPrompt, role === 'orchestrator' ? masterPrompt : workerPrompt, guides.subscriptions!, guides.replies!, handoffPolicy(role)]) expect(prompt).toContain(fixed)
-    expect(prompt.endsWith(handoffPolicy(role))).toBe(true)
   }
   expect(composePrompt(config, 'orchestrator')).toContain(mainAdmissionPolicy)
   expect(composePrompt(config, 'worker')).not.toContain(mainAdmissionPolicy)
@@ -70,23 +70,23 @@ it('reads a prompt file whatever its line ends and blank lines, and names a miss
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-it('leaves the UI before-and-after evidence to the delivery requirements, which a team can change', () => {
-  const config = { ...defaultPrompts(), delivery: 'Only capture the finished screen.' }
-  for (const role of ['orchestrator', 'worker'] as const) expect(composePrompt(config, role)).not.toContain('Before and After visual evidence')
+it('uses saved delivery text instead of the default in both roles', () => {
+  const config = { ...defaultPrompts(), delivery: 'Team delivery.' }
+  for (const role of ['orchestrator', 'worker'] as const) {
+    expect(composePrompt(config, role)).toContain(config.delivery)
+    expect(composePrompt(config, role)).not.toContain(defaultPrompts().delivery)
+  }
 })
 
-it.each(['orchestrator', 'worker'] as const)('ends the %s prompt with the fixed handoff rules and the execution environment, and the main Session\'s with its Policy', role => {
+it.each(['orchestrator', 'worker'] as const)('previews the %s handoff and generated sections as composed', role => {
   withStore(store => {
     const prompts = promptsOf(store)
     const preview = prompts.preview(defaultPrompts())
-    expect(promptParts(defaultPrompts(), role).at(-1)).toEqual({ name: 'runtime/handoff', kind: 'fixed', key: `runtime/handoff/${role}`,
+    expect(promptParts(defaultPrompts(), role)).toContainEqual({ name: 'runtime/handoff', kind: 'fixed', key: `runtime/handoff/${role}`,
       text: handoffPolicy(role) })
     expect(preview[role]).toBe(prompts.compose(defaultPrompts(), role))
-    expect(preview[role]).toContain(`${handoffPolicy(role)}\n\nExecution environment`)
-    if (role === 'worker') expect(preview[role].endsWith(ENVIRONMENT_LINE)).toBe(true)
-    // Nothing follows the main Session's Policy section, so a Policy change leaves the rest of its prompt as it was.
-    else expect(preview[role].endsWith(`${ENVIRONMENT_LINE}\n\n${policySection(store.settings()).text}`)).toBe(true)
-    expect(preview.parts[role].at(-1)!.name).toBe(role === 'orchestrator' ? 'runtime/policy' : 'runtime/environment')
+    expect(preview[role]).toContain(ENVIRONMENT_LINE)
+    expect(preview[role].includes(policySection(store.settings()).text)).toBe(role === 'orchestrator')
   })
 })
 
@@ -99,6 +99,32 @@ it('rejects unknown keys, built-in skill names and oversized configuration befor
     expect(() => prompts.save({ ...defaultPrompts(), skills: { 'Bad Name': 'x' } }, 0, 'panel')).toThrow()
     expect(() => promptsOf(store, 1000).save(defaultPrompts(), 0, 'panel')).toThrow('exceeds')
     expect(prompts.current().revision).toBe(0)
+  })
+})
+
+it('previews only verified old defaults for replacement, measuring custom text without saving it', () => {
+  withStore(store => {
+    const prompts = promptsOf(store)
+    const defaults = defaultPrompts()
+    const original = { ...defaults, delivery: 'Previous delivery.', scope: 'Old scope.' }
+    expect(prompts.preview(original).teamChanges).toEqual([{ part: 'scope', kind: 'custom' }, { part: 'delivery', kind: 'custom' }])
+    store.set(KV.prompts.version(0), { revision: 0, previousRevision: null, savedAt: '', source: 'defaults', config: original })
+    const config = { ...original, scope: 'Old scope.\r\n🍎', communication: '', skills: { team: '文' },
+      overrides: { 'runtime/worker': { text: '🤝', base: 'unknown' } } }
+    const saved = prompts.save(config, 0, 'panel')
+    const preview = prompts.preview(saved.config)
+    expect(preview.teamChanges).toEqual([
+      { part: 'communication', kind: 'custom' }, { part: 'scope', kind: 'custom' },
+      { part: 'delivery', kind: 'previous-default', replacement: defaults.delivery },
+    ])
+    expect(preview.lengths.custom).toEqual({ communication: 0, scope: 12, 'runtime/worker': 1, 'skill/team': 1 })
+    expect(preview.lengths.defaults).toEqual(prompts.preview(defaults).lengths.fixed)
+    expect(preview.lengths.fixed.worker).not.toBe(preview.lengths.defaults.worker)
+    expect(preview.worker).toContain(original.delivery)
+    expect(prompts.current()).toEqual(saved)
+    const next = prompts.save({ ...config, delivery: defaults.delivery }, 1, 'panel')
+    expect(() => prompts.save(config, 1, 'panel')).toThrow('version changed')
+    expect(prompts.save(prompts.version(1).config, next.revision, 'tool').config).toEqual(config)
   })
 })
 
@@ -246,12 +272,10 @@ describe('overrides of built-in parts', () => {
   })
 })
 
-it('scopes the main Session to the Home Repo\'s projects and has it route a local dispatch, never ignore it', () => {
-  const main = composePrompt(defaultPrompts(), 'orchestrator')
-  expect(main).toContain('route requests for the projects in the Home Repo\'s repository index (repos/README.md in ~/Projects/home-repo)')
-  expect(main).not.toContain('requests for the deployment\'s repository')
-  expect(main).toContain('A local dispatch (source local) is the deployer\'s own instruction')
-  expect(main).toContain('Never ignore a local dispatch (source local): accept it, or attach it to the ticket it names; when it leaves a decision open, accept it anyway and its worker asks the deployer with human_action.')
-  // Workers never route, so the rule is the main Session's alone.
-  expect(composePrompt(defaultPrompts(), 'worker')).not.toContain('Never ignore a local dispatch')
+it('keeps routing exclusive to the main Session and execution exclusive to the worker', () => {
+  const main = composePrompt(defaultPrompts(), 'orchestrator'), worker = composePrompt(defaultPrompts(), 'worker')
+  expect(main).toContain(guides.dispatch)
+  expect(main).not.toContain(guides.work)
+  expect(worker).toContain(guides.work)
+  expect(worker).not.toContain(guides.dispatch)
 })

@@ -182,8 +182,8 @@ export class WorkflowFinalizer {
       if (!this.authorized(fact)) return this.store.delete(key)
       const scripts = join(this.home, '.agents/skills/engineering-observability/scripts')
       // Legacy Home checkouts have only the three entry points. Check every
-      // companion present before allowing imports from the trusted directory.
-      const companions = ['episodes.py', 'receipts.py', 'review_facts.py']
+      // companion present, including the review policy used for v2 replay.
+      const companions = ['episodes.py', 'receipts.py', 'review_facts.py', '../../pr-description/scripts/delivery.py']
       for (const name of ['finalize.py', 'observe.py', 'aggregate.py', ...companions]) {
         const file = join(scripts, name)
         const stat = lstatSync(file, { throwIfNoEntry: false })

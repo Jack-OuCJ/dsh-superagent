@@ -308,7 +308,7 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id', as
 it('previews a prompt configuration without saving it, and saves one only against the revision it edits', async () => {
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', args)
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
-  const preview = await save({ config, preview: true }) as { previews: { role: string; read: string }[] }
+  const preview = await save({ config, preview: true }) as { workerSuffix: string; previews: { role: string; read: string }[] }
   expect(preview.previews.map(item => item.role)).toEqual(['orchestrator', 'worker'])
   let text = '', offset: number | null = 0
   while (offset !== null) {
@@ -316,6 +316,8 @@ it('previews a prompt configuration without saving it, and saves one only agains
     text += page.text; offset = page.next_offset
   }
   expect(text).toContain('## Ticket scope\nFinish what was asked.')
+  const api = h.runtime.prompts.preview(config)
+  expect(text + preview.workerSuffix).toBe(api.worker + api.workerSuffix)
   expect(h.runtime.prompts.current().revision).toBe(0)
   await expect(save({ config })).rejects.toThrow('baseRevision')
   expect(await save({ config, baseRevision: 0 })).toMatchObject({ revision: 1 })
