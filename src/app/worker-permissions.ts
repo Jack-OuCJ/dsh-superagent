@@ -1,16 +1,17 @@
 /** Live Worker permissions for both the Worker preset and independently scoped descendants. */
-import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { DELEGATION_TOOLS, type WorkerDelegation } from '../executor/delegation.ts'
 import { selectableWorkerTool } from '../worker-tools.ts'
 
-/** DSH 0.3 exposes definitions through getAll; 0.2 exposes schemas. Exclude prefixed host aliases. */
-export function toolNames(tools: Context['tools'], scope?: object): string[] {
-  const registry = tools as Context['tools'] & { getAll?(scope?: object): readonly { name: string; origin?: { name: string } }[] }
-  const entries = registry.getAll?.(scope) ?? registry.schemas(scope)
-  return entries.filter(tool => !('origin' in tool) || !tool.origin || tool.origin.name === tool.name).map(tool => tool.name)
+type ToolEntry = { name: string; origin?: { name: string } }
+type ToolCatalog = { getAll(scope?: object): readonly ToolEntry[] } | { schemas(scope?: object): readonly ToolEntry[] }
+
+/** DSH 0.3+ exposes definitions through getAll; 0.2 exposes schemas. Exclude prefixed host aliases. */
+export function toolNames(tools: ToolCatalog, scope?: object): string[] {
+  const entries = 'getAll' in tools ? tools.getAll(scope) : tools.schemas(scope)
+  return entries.filter(tool => !tool.origin || tool.origin.name === tool.name).map(tool => tool.name)
 }
 
 /** Install the replacement before lifting the previous mask: DSH intersects restrictions. A guard covers

@@ -1,23 +1,55 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import { agentEvents, installModelSelection, type Agent, type ModelSelection, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { agentEvents, installModelSelection, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
+import * as sessions from '@deepseek-ai/dsh-session'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { initializeRoleModel } from '../src/app/role-models.ts'
 const contexts: Context[] = []
 afterEach(async () => { await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose())); vi.restoreAllMocks() })
+
+// The RC SDK exports the Session interface only. This fixture needs just a local event log
+// and the latest request header; no live SessionStore or provider is involved.
+function memorySession() {
+  const events: { type: string; data: unknown }[] = []
+  let header: { config: ModelSelection } | undefined
+  return {
+    requestHeader: () => header,
+    snapshotEvents: () => events.slice(),
+    append(type: string, data: { header?: { config: ModelSelection } }) {
+      if (type === 'request/header') header = data.header
+      const event = { type, data }
+      events.push(event)
+      return event
+    },
+  }
+}
+
 async function fixture() {
-  const ctx = new Context(); contexts.push(ctx); await ctx.plugin(SystemPrompt)
+  const ctx = new Context(); contexts.push(ctx)
+  const sdk: { SessionId: typeof sessions.SessionId; Session?: { create(id: sessions.SessionId): sessions.Session } } = sessions
+  if (!sdk.Session) ctx.reflect.provide('sessionProjections', { register: async () => ({}) })
+  await ctx.plugin(SystemPrompt)
   const resolve = vi.fn(async value => value)
   const flush = vi.fn(async () => {})
   ctx.reflect.provide('llm', { resolveCallConfig: resolve })
   ctx.reflect.provide('sessionPersistence', { flush })
-  const session = Session.create(SessionId('role-model'))
-  const agent = { ctx, session } as Agent
-  const host: ModelSelectionRef = { get current() { return session.requestHeader()?.config ?? { provider: 'host', model: 'default', reasoningEffort: ReasoningEffortId('high') } }, assembled: undefined }
-  installModelSelection(ctx, host)
-  const request = () => agentEvents(ctx, agent).waterfall('agent/request', { turn: 1, step: 1, signal: new AbortController().signal }, async () => ({ provider: 'seed', model: 'seed' }))
+  const agent = { ctx, session: sdk.Session?.create(sessions.SessionId('role-model')) ?? memorySession() } as Agent
+  const { session } = agent
+  const host: { current: ModelSelection; assembled: ModelSelection | undefined } = {
+    get current() { return session.requestHeader()?.config ?? { provider: 'host', model: 'default', reasoningEffort: ReasoningEffortId('high') } },
+    assembled: undefined,
+  }
+  if (sdk.Session) {
+    const install: (ctx: Context, ref: typeof host) => void = installModelSelection
+    install(ctx, host)
+  } else {
+    // Reproduce the legacy driver's selection snapshot for the legacy branch below. In RC
+    // installModelSelection manages switch notices instead, and the real driver has Agent.model.
+    ctx.on('system-prompt/assemble', (_assembly, _context, next) => { host.assembled = host.current; return next() })
+  }
+  const request = () => agentEvents(ctx, agent).waterfall('agent/request', { turn: 1, step: 1, signal: new AbortController().signal },
+    async () => !sdk.Session && host.assembled ? host.assembled : { provider: 'seed', model: 'seed' })
   const record = (selection: ModelSelection) => { const event = session.append('request/header', { header: { config: selection }, reason: 'initial' }); ctx.emit('session/event', session, event) }
   return { ctx, agent, host, resolve, flush, request, record }
 }

@@ -45,7 +45,7 @@ export class WorkflowTools {
 
   observe(session: string, event: SessionEvent | JobEvent, emit: Emit, shellCall?: string) {
     if (event.type === 'job/registered' || event.type === 'job/settled') {
-      const { owner, toolCall, jobId, startedAt, finishedAt, status, cause, detail } = event.data
+      const { owner, toolCall, jobId, startedAt } = event.data
       if (owner !== session) return
       // Job registrations carry the provider id, not the session sequence.
       // Bind once in the creating shell's context; settlement follows jobId.
@@ -56,6 +56,7 @@ export class WorkflowTools {
       const facts = { jobId, callId: job.callId, callEventId: job.callEventId, mode: job.mode, recordOnly: job.recordOnly }
       if (event.type === 'job/registered') emit('job.start', { ...facts, at: new Date(startedAt).toISOString() })
       else {
+        const { finishedAt, status, cause, detail } = event.data
         const exit = /^exit code: (-?\d+)(?:;|$)/.exec(detail ?? '')
         emit('job.end', { ...facts, status, reason: cause, exitCode: exit ? Number(exit[1]) : undefined,
           ...(finishedAt === undefined ? {} : { at: new Date(finishedAt).toISOString() }) })

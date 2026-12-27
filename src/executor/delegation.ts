@@ -17,7 +17,8 @@ type WorkingDirectory = {
   set(agent: Agent, path: string, signal: AbortSignal): Promise<string>
 }
 
-type CurrentModel = { current(): Readonly<ModelSelection> | undefined; select(selection: Readonly<ModelSelection>): void }
+// Older declarations omit the saved speed. Pass it through unchanged when the host provides it.
+type CurrentModel = { current(): Readonly<ModelSelection & { speed?: string }> | undefined; select(selection: Readonly<ModelSelection>): void }
 type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
 type SandboxPolicy = { overrideOf(session: Agent['session']): SandboxMode | undefined }
 const modelOf = (agent: Agent) => (agent as Agent & { model?: CurrentModel }).model
@@ -41,7 +42,18 @@ export class WorkerDelegation {
   private readonly legacyDrains = new WeakMap<Agent, Promise<void>>()
 
   constructor(private readonly ctx: Context, private readonly lifetime: AbortSignal,
-    private readonly acceptsResult: (worker: Agent) => boolean) {}
+    private readonly acceptsResult: (worker: Agent) => boolean) {
+    // The side root is our handle, not a native subagent of the Worker. A forced archive
+    // can name either of them. Older hosts dispatch just the archived Session id.
+    ctx.on('workspace/session-stop', async (request: { sessionIds: readonly SessionId[] } | { sessionId: SessionId }) => {
+      const stopped = new Set<string>('sessionIds' in request ? request.sessionIds : [request.sessionId])
+      const pending = [...this.runs].flatMap(([id, run]) => stopped.has(id) || stopped.has(delegationSessionId(id))
+        ? [this.stopRun(run, treesOf(ctx))] : [])
+      const results = await Promise.allSettled(pending)
+      const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason as unknown] : [])
+      if (errors.length) throw new AggregateError(errors, 'Stopping archived Worker delegation trees failed')
+    })
+  }
 
   supported(): boolean { return treesOf(this.ctx) !== undefined }
 
@@ -195,7 +207,8 @@ export class WorkerDelegation {
     const selection = modelOf(worker)?.current()
     const newModel = modelOf(root)
     const previous = newModel?.current()
-    if (selection && (previous?.provider !== selection.provider || previous?.model !== selection.model || previous?.reasoningEffort !== selection.reasoningEffort)) {
+    if (selection && (previous?.provider !== selection.provider || previous?.model !== selection.model
+      || previous?.reasoningEffort !== selection.reasoningEffort || selection.speed !== undefined && previous?.speed !== selection.speed)) {
       newModel?.select(selection)
     }
     const presets = this.ctx.permissionPresets

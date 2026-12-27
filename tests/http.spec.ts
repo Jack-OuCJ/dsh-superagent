@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { z } from 'zod'
-import { DISPATCH_ROUTE, registerHttp } from '../src/app/http.ts'
+import { DISPATCH_ROUTE, registerHttp, sameOrigin } from '../src/app/http.ts'
 
 const TOKEN = 'a'.repeat(43)
 import { PromptConflict } from '../src/app/prompts.ts'
@@ -89,6 +89,10 @@ it('decodes path parameters and parses each route\'s query', async () => {
   // Invalid offsets default to 0, and limits above the route maximum are clamped.
   expect(await call('GET', 'decisions?kind=accept%2Creopen&limit=500&offset=x&window=24h')).toEqual({ status: 200, body: { items: [], next_offset: null } })
   expect(seen).toEqual(['feishu:oc_1:om/root', { filter: { kinds: ['accept', 'reopen'], since: expect.any(String) }, offset: 0, limit: 200 }])
+})
+
+it('rejects management requests when the webserver has not bound a port', () => {
+  expect(sameOrigin({ headers: { host: '127.0.0.1:undefined', 'x-orchestrator-request': '1' } }, undefined)).toBe(false)
 })
 
 it('answers only a same-origin request from the panel on the loopback address', async () => {

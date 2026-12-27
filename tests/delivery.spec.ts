@@ -1,8 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { MessageSourceMap } from '@deepseek-ai/dsh-llm/types'
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
-import { expect, it, vi } from 'vitest'
+import { expect, expectTypeOf, it, vi } from 'vitest'
 import { AgentDelivery } from '../src/app/delivery.ts'
 
 function fixture(history: UserMessage[] = []) {
@@ -32,6 +33,12 @@ function fixture(history: UserMessage[] = []) {
   }
   return { ctx, agent, agents, inbox, steer, followup, injected, open, read, close, flush, send, inject, holds, consume, signal }
 }
+
+it('registers its relay on the shared LLM type map without widening the source union', () => {
+  const source: MessageSourceMap['dsh-superagent'] = { kind: 'dsh-superagent', form: 'relay' }
+  expect(createUserMessage({ content: [], source }).source).toEqual(source)
+  expectTypeOf<{ kind: 'unknown-producer'; form: 'relay' }>().not.toExtend<UserMessage['source']>()
+})
 
 it.each(['queue', 'steer'] as const)('delivers %s as an orchestrator relay, deduplicating pending and consumed messages', async mode => {
   const f = fixture()

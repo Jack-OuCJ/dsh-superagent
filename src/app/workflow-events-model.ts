@@ -90,11 +90,11 @@ export class WorkflowModel {
 
   observe(event: SessionEvent | RetryEvent, emit: Emit) {
     if (event.type === 'llm/retry' || event.type === 'llm/retry-started') {
-      const { turn, step, retryId, retry: ordinal, delayMs } = event.data
+      const { turn, step, retryId, retry: ordinal } = event.data
       const retry = { turn, step, retryId, ordinal }
       if (event.type === 'llm/retry') {
         this.waiting = retry
-        emit('retry.plan', { ...retry, plannedMs: delayMs })
+        emit('retry.plan', { ...retry, plannedMs: event.data.delayMs })
       } else {
         this.waiting = undefined
         this.elapsed = retry
