@@ -310,6 +310,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
 | `src/delegation-id.ts` | Maps Worker and delegation Session IDs |
 | `src/workflow-debug.ts` | Reads the legacy Debug prefix and applies the default captured at Ticket acceptance without editing the saved prepare command |
+| `src/worker-speed.ts` | Worker speed choices shared by the panel and Settings, filtered by provider and model catalog |
 | `src/worker-tools.ts` | `DEFAULT_WORKER_TOOLS` and `selectableWorkerTool`: the default allowlist and the rules for which tool names the panel can offer and Settings can accept |
 | `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
@@ -498,7 +499,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/worker-recovery.spec.ts` | Worker request retries, Session wake deduplication, cancellation, handoff and exhausted recovery |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/dispatch-token.spec.ts` | The dispatch token's creation, owner-only mode, reuse and replacement, and the exact Bearer match |
-| `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
+| `tests/session-deletion.spec.ts` | Session deletion guards for managed Sessions |
+| `tests/settings.spec.ts` | Worker speed validation and isolation, Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts`, `tests/panel-repositories.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to and the origin of same-number GitHub Threads and Tickets |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
 | `tests/migration.spec.ts` | Supported schema upgrades, Ticket number backfill and rollback, and refusal of older schemas |

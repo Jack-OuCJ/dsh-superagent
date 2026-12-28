@@ -3,6 +3,7 @@ import { cloneElement, createContext, useContext, useEffect, useId, useLayoutEff
   type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import type { FieldSpec, Localized } from '../sources/kind.ts'
+import { workerSpeeds, type WorkerSpeed } from '../worker-speed.ts'
 import { usePoll, type HistoryView, type Settings, type SettingsView, type SourceView } from './api.ts'
 import { Button, DisclosureRow, Icon, InfoTip, Input, SegmentedControl, Switch } from './controls.tsx'
 import { useDraft } from './draft.tsx'
@@ -69,22 +70,26 @@ export function SwitchRow({ label, hint, checked,
       label={label} />
   </div>
 }
-type RoleModel = Settings['eval']['model']
-export function ModelField({ id, value, onChange }: { id: string; value: RoleModel; onChange: (next: RoleModel) => void }) {
+type RoleModel = Settings['executor']['model']
+export function ModelField({ id, worker, value, onChange }: { id: string; worker?: boolean; value: RoleModel; onChange: (next: RoleModel) => void }) {
   const { t, call } = usePanel()
   const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
   const [error, setError] = useState<string>()
   useEffect(() => { call('GET models').then(setCatalog, failure => setError(errorText(failure))) }, [call])
-  const { provider = '', model = '', reasoningEffort = '' } = value ?? {}
+  const { provider = '', model = '', reasoningEffort = '', speed } = value ?? {}
   const groups = catalog?.groups ?? []
   const models = groups.find(group => group.id === provider)?.models ?? []
   const efforts = models.find(item => item.id === model)?.reasoning?.efforts ?? []
   const fallback = catalog?.default
+  const speeds = worker ? workerSpeeds(catalog, provider, model) : []
+  const staleSpeed = worker && catalog && speed && !speeds.includes(speed)
+  const setSpeed = (next?: WorkerSpeed) => onChange({ provider, model, ...reasoningEffort ? { reasoningEffort } : {}, ...next ? { speed: next } : {} })
   return <div className="dt-model">
     <Hint>{fallback ? t('defaultModel', { model: `${fallback.provider} / ${fallback.model}${fallback.reasoningEffort
       ? ` · ${fallback.reasoningEffort}` : ''}` }) : t('defaultModelUnavailable')}</Hint>
     {error && <p className="dt-error">{t('modelCatalogError', { error })}</p>}
-    <div className="dt-grid3">
+    {worker && !value && fallback && workerSpeeds(catalog, fallback.provider, fallback.model).length > 0 && <Hint>{t('modelSpeedChoose')}</Hint>}
+    <div className={speeds.length ? 'dt-model-grid' : 'dt-grid3'}>
       <Field label={t('modelProvider')}>
         <ModelChoice listId={`${id}-providers`} label={t('modelProvider')} reset={t('modelInherit')} value={provider}
           options={groups} onChange={next => onChange(next ? { provider: next, model: '' } : null)} />
@@ -95,10 +100,20 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
       </Field>
       <Field label={t('modelEffort')}>
         <ModelChoice listId={`${id}-efforts`} label={t('modelEffort')} reset={t('modelEffortDefault')} value={reasoningEffort}
-          options={efforts} onChange={next => onChange(next ? { provider, model, reasoningEffort: next }
-            : provider || model ? { provider, model } : null)} />
+          options={efforts} onChange={next => onChange(next || provider || model
+            ? { provider, model, ...speed ? { speed } : {}, ...next ? { reasoningEffort: next } : {} } : null)} />
       </Field>
+      {speeds.length > 0 && <Field label={t('modelSpeed')} hint={t('modelSpeedHint')}>
+        <select className="dt-select" value={speed ?? ''} onChange={event => setSpeed(speeds.find(item => item === event.target.value))}>
+          <option value="">{t('modelInherit')}</option>
+          {staleSpeed && <option disabled value={speed}>{t(`speed.${speed}`)}</option>}
+          {speeds.map(item => <option key={item} value={item}>{t(`speed.${item}`)}</option>)}
+        </select>
+      </Field>}
     </div>
+    {staleSpeed && <div role="alert" className="dt-error">{t('modelSpeedUnavailable', { speed: t(`speed.${speed}`) })}
+      {!speeds.length && <Button size="sm" onClick={() => setSpeed()}>{t('modelInherit')}</Button>}
+    </div>}
   </div>
 }
 

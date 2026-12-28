@@ -24,6 +24,7 @@ type Delivery = 'injected' | 'pending'
 interface CatalogItem { readonly id: string; readonly name: string; readonly description?: string }
 interface CatalogModel extends CatalogItem {
   readonly reasoning?: { readonly efforts: readonly CatalogItem[]; readonly defaultEffort?: string }
+  readonly speeds?: readonly string[]
 }
 export interface ModelCatalog {
   readonly default: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }

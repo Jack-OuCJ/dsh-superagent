@@ -16,6 +16,66 @@ function deferred<T>() {
 }
 const model = { provider: 'worker-provider', model: 'worker-model' }
 
+it('validates Worker speeds against both the catalog and live route before saving', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const route = { provider: 'openai', model: 'astra' }
+  const models = [{ id: 'astra', speeds: ['standard', 'fast'] }, { id: 'basic' }]
+  Object.assign(h.controller, { modelCatalog: async () => ({ groups: [{ id: 'openai', models }, { id: 'other', models }] }) })
+  const save = (model: unknown) => settings.save('executor', { ...store.settings().executor, model }, store.blockRevision('executor'), 'panel')
+  await save({ ...route, speed: 'fast' })
+  const revision = store.blockRevision('executor')
+  for (const invalid of [{ ...route, speed: 'ultrafast' }, { ...route, speed: 'unknown' },
+    { ...route, model: 'basic', speed: 'standard' }, { ...route, provider: 'other', speed: 'fast' }]) {
+    await expect(save(invalid)).rejects.toThrow()
+  }
+  await expect(settings.save('eval', { ...store.settings().eval, model: { ...route, speed: 'fast' } }, store.blockRevision('eval'), 'panel')).rejects.toThrow()
+  vi.mocked(h.ctx.llm.resolveCallConfig).mockResolvedValueOnce(route)
+  await expect(save({ ...route, speed: 'standard' })).rejects.toThrow()
+  expect(store.blockRevision('executor')).toBe(revision)
+  expect(store.settings().executor.model).toEqual({ ...route, speed: 'fast' })
+  await save(route)
+  expect(store.settings().executor.model).toEqual(route)
+})
+
+it.each(['automatic', 'manual', 'rename failure'])('limits Worker speed to a new Session (%s)', async scenario => {
+  h = await startRuntime()
+  const { runtime, ctx, controller, directory, agents } = h
+  const route = { provider: 'openai-codex', model: 'astra', reasoningEffort: 'high' }
+  let fast = scenario !== 'manual'
+  const defaults = { currentSelection: () => route, speedFor: () => fast ? 'fast' : undefined, saveSpeed: vi.fn(), saveSelection: vi.fn() }
+  ctx.reflect.provide('agentDefaultModel', defaults)
+  const settings = runtime.store.settings()
+  const worker = { ...route, speed: 'standard' as const }
+  runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, model: worker } })
+  const create = controller.create.getMockImplementation()!
+  const events = [{ type: 'model/selection', data: { ...route, speed: 'fast' } }]
+  const select = vi.fn(data => { events.push({ type: 'model/selection', data }) })
+  controller.create.mockImplementationOnce(async request => {
+    await create(request)
+    const agent = agents.get(request.sessionId)!
+    if (!('session' in agent) || !agent.session) throw new Error('Expected a created Worker Session')
+    Object.assign(agent.session, { snapshotEvents: () => events.slice() })
+    Object.assign(agent, { model: { select } })
+    // A manual choice on this Session (or a preference change elsewhere) also updates the profile.
+    if (scenario !== 'rename failure') fast = !fast
+  })
+  const ensure = () => runtime.sessions.ensure('worker-speed', directory, 'Speed', 'worker')
+  if (scenario === 'rename failure') {
+    controller.rename.mockRejectedValueOnce(new Error('rename failed'))
+    await expect(ensure()).rejects.toThrow('rename failed')
+  } else await ensure()
+  if (scenario === 'manual') expect(select).not.toHaveBeenCalled()
+  else expect(select).toHaveBeenCalledExactlyOnceWith(worker)
+  fast = true
+  events.splice(0, events.length, { type: 'model/selection', data: { ...route, speed: 'fast' } })
+  await ensure()
+  expect(select).toHaveBeenCalledTimes(scenario === 'manual' ? 0 : 1)
+  expect(controller.selectModel).not.toHaveBeenCalled()
+  expect(defaults.saveSpeed).not.toHaveBeenCalled()
+  expect(defaults.saveSelection).not.toHaveBeenCalled()
+})
+
 it('inherits a legacy workflow debug prefix only until the panel chooses a default', async () => {
   const prepare = 'DSH_WORKFLOW_DEBUG=1 ~/scripts/prepare-workspace.sh'
   expect(ExecutorConfigSchema.parse({ prepare })).toMatchObject({ prepare, workflowDebug: true })
