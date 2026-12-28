@@ -23,7 +23,7 @@ import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { registerRepositoryContext, sharedSkills } from './repository-context.ts'
 import { RetryHealth } from './retry-health.ts'
-import { initializeRoleModel } from './role-models.ts'
+import { initializeRoleModel, prepareWorkerModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { environmentSection, SKILL_PREFIX, WORKER_AUTHORITY, WORKER_SUFFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
@@ -245,23 +245,31 @@ export class Sessions {
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx, sessionId = id as SessionId
     let result = await ctx.sessionController.resolveAgent(sessionId)
-    if ('error' in result && result.error.code === 'session/not-found') {
+    const settings = this.host.store.settings()
+    const model = role === 'orchestrator' ? settings.eval.model : settings.executor.model
+    let preparedWorker
+    const creating = 'error' in result && result.error.code === 'session/not-found'
+    if (creating) {
       // The registry applies the display title only when registering a new path.
       const workspace = role === 'worker'
         ? await registerWorkerWorkspace(ctx, this.host.store, id, cwd)
         : await ctx.workspaceRegistry.create(cwd)
+      // Resolve before creation: an unsupported speed must not leave a resumable Worker on the host default.
+      if (role === 'worker' && model) preparedWorker = await prepareWorkerModel(ctx, model)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
-      if (role === 'worker') {
+      const agent = ctx.agents.get(sessionId)
+      result = agent ? { agent } : await ctx.sessionController.resolveAgent(sessionId)
+    }
+    if ('error' in result) throw result.error
+    await initializeRoleModel(ctx, result.agent, model, preparedWorker)
+    if (role === 'worker') {
+      if (creating) {
         // An older Ticket's full title may not fit. Use its workspace name rather than a clipped prefix.
         const label = SessionTitleSchema.safeParse(title).data ?? SessionTitleSchema.safeParse(basename(cwd)).data ?? 'Worker'
         await ctx.sessionController.rename({ sessionId, title: label })
       }
-      result = await ctx.sessionController.resolveAgent(sessionId)
-    }
-    if ('error' in result) throw result.error
-    if (role === 'worker') {
       const workingDirectory = ctx.get('workingDirectory') as WorkingDirectoryHost | undefined
       if (workingDirectory?.set) {
         const currentCwd = workingDirectory.get?.(result.agent.session)
@@ -272,8 +280,6 @@ export class Sessions {
         }
       }
     }
-    const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     if (role === 'orchestrator') await ctx.sessionController.rename({ sessionId, title })

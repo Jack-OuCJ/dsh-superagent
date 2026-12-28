@@ -24,7 +24,7 @@ it.each(['eval', 'execution'] as const)('browses and searches the complete %s ca
   const block = group === 'eval' ? 'eval' : 'executor'
   server.settings[block].model = { provider: 'openai-codex', model: 'astra', reasoningEffort: 'high' }
   server.models = { default: { provider: 'claude-code', model: 'opus' }, routableProviders: [], failures: [], groups: [
-    { id: 'openai-codex', name: 'openai-codex', models: [{ id: 'astra', name: 'astra' }, { id: 'sol', name: 'sol' }] },
+    { id: 'openai-codex', name: 'openai-codex', models: [{ id: 'astra', name: 'astra', speeds: ['standard', 'fast'] }, { id: 'sol', name: 'sol' }] },
     { id: 'claude-code', name: 'Anthropic', models: [
       { id: 'opus', name: 'opus', reasoning: { efforts: [{ id: 'max', name: 'max' }] } },
       { id: 'sonnet', name: 'sonnet', reasoning: { efforts: [{ id: 'low', name: 'low' }] } },
@@ -35,6 +35,7 @@ it.each(['eval', 'execution'] as const)('browses and searches the complete %s ca
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const provider = field<HTMLInputElement>(zh.modelProvider), model = field<HTMLInputElement>(zh.modelName)
   const effort = field<HTMLInputElement>(zh.modelEffort)
+  expect(all('.dt-model select')).toHaveLength(group === 'execution' ? 1 : 0)
   await click(model)
   expect(options()).toEqual(['astra', 'sol', zh.modelInherit])
   await type(model, 'so')
@@ -48,6 +49,7 @@ it.each(['eval', 'execution'] as const)('browses and searches the complete %s ca
   expect(all('.dt-savebar')).toHaveLength(0)
   await click(find('Anthropicclaude-code', '[role="option"]'))
   expect([provider.value, model.value, effort.value]).toEqual(['claude-code', '', ''])
+  expect(all('.dt-model select')).toHaveLength(0)
   await click(model)
   expect(options()).toEqual(['opus', 'sonnet', zh.modelInherit])
   await key(model, 'ArrowDown')
@@ -66,6 +68,64 @@ it.each(['eval', 'execution'] as const)('browses and searches the complete %s ca
   await click(find(zh.modelInherit, '[role="option"]'))
   await click(zh.save)
   expect(server.settings[block].model).toBeNull()
+})
+
+it('saves Worker speed independently of effort and discards it when the exact route changes', async () => {
+  const route = { provider: 'openai-codex', model: 'astra' }
+  server.settings.executor.model = route
+  server.models = { default: route, routableProviders: [], failures: [], groups: [
+    { id: 'openai-codex', name: 'Codex', models: [
+      { id: 'astra', name: 'Astra', speeds: ['standard', 'fast'], reasoning: { efforts: [{ id: 'high', name: 'High' }] } },
+      { id: 'basic', name: 'Basic', speeds: ['standard'] },
+    ] },
+    { id: 'openai', name: 'OpenAI', models: [{ id: 'astra', name: 'Astra', speeds: ['standard', 'fast', 'ultrafast'] }] },
+    { id: 'other', name: 'Other', models: [{ id: 'astra', name: 'Astra', speeds: ['standard', 'fast'] }] },
+  ] }
+  await mount()
+  await click(zh['tab.execution'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  const speed = () => field<HTMLSelectElement>(zh.modelSpeed)
+  const tiers = () => Array.from(speed().options, item => item.value)
+  expect(tiers()).toEqual(['', 'standard', 'fast'])
+  await type(speed(), 'standard')
+  await enter(field<HTMLInputElement>(zh.modelEffort), 'high')
+  await click(zh.save)
+  expect(server.settings.executor.model).toEqual({ ...route, speed: 'standard', reasoningEffort: 'high' })
+  expect(speed().value).toBe('standard')
+  await type(speed(), '')
+  await click(zh.save)
+  expect(server.settings.executor.model).toEqual({ ...route, reasoningEffort: 'high' })
+  await type(speed(), 'fast')
+  const model = field<HTMLInputElement>(zh.modelName), provider = field<HTMLInputElement>(zh.modelProvider)
+  await enter(model, 'basic')
+  expect(all('.dt-model select')).toHaveLength(0)
+  await enter(model, 'astra')
+  expect(speed().value).toBe('')
+  await enter(provider, 'openai')
+  await enter(model, 'astra')
+  expect(tiers()).toEqual(['', 'standard', 'fast', 'ultrafast'])
+  await type(speed(), 'ultrafast')
+  await enter(provider, 'other')
+  await enter(model, 'astra')
+  expect(all('.dt-model select')).toHaveLength(0)
+  await click(zh.save)
+  expect(server.settings.executor.model).toEqual({ provider: 'other', model: 'astra' })
+})
+
+it('lets the operator remove a saved Worker speed that the provider stopped listing', async () => {
+  const route = { provider: 'openai', model: 'astra', reasoningEffort: 'high' }
+  server.settings.executor.model = { ...route, speed: 'fast' }
+  server.models = { default: route, routableProviders: [], failures: [], groups: [
+    { id: 'openai', name: 'OpenAI', models: [{ id: 'astra', name: 'Astra' }] },
+  ] }
+  await mount()
+  await click(zh['tab.execution'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  expect(all('.dt-model select')).toHaveLength(0)
+  expect(all('.dt-model [role="alert"]')[0]?.textContent).toContain(zh['speed.fast'])
+  await click(find(zh.modelInherit, '.dt-model button'))
+  await click(zh.save)
+  expect(server.settings.executor.model).toEqual(route)
 })
 
 it('discards unfinished searches but accepts an explicit unlisted ID even when it is a substring of another ID', async () => {
