@@ -451,7 +451,7 @@ export class Sessions {
         const execution = this.ticketOf(agent)?.execution
         if (!execution) throw new Error('Ticket workspace is no longer available')
         return execution
-      }, () => this.host.workerEnvironment)
+      }, () => this.host.workerEnvironment, ticket!.review || ticket!.releaseId ? undefined : ticket!.id)
       binding.executionReady = true
     }
   }

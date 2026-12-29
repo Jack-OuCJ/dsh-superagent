@@ -339,6 +339,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/releases.ts`, `release-ledger.ts` | Verified review replies, reconciliation against the merged commit, local grants and deployment execution receipts |
 | `src/app/workflow-finalization.ts` | Checks workspace ownership and Debug permission before closing a recording segment |
 | `src/app/workflow-events.ts`, `workflow-events-model.ts`, `workflow-events-tools.ts` | Ticket-scoped Debug events for model attempts, tools, jobs and worker lifecycles |
+| `src/app/workflow-events-role.ts`, `workflow-progress.ts` | Allowlisted role and model settings at dispatch, requested workflow guides and optional Worker checkpoints. Neither a role binding nor a guide request proves execution. |
 | `src/app/workflow-finalization.ts` | Checks workspace registration and Debug authorization, and finalizes observation segments on committed reports or Ticket outcomes |
 | `src/app/views/retrospective.ts` | `GET retrospective`: reads authorized summaries of completed or merged Tickets and returns only counts and delivery percentiles |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
@@ -511,6 +512,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/review-intent.spec.ts`, `release-flow.spec.ts`, `release-ledger.spec.ts` | Independent grants, revocation, merge timing, launch handshake and restart recovery |
 | `tests/workflow-finalization.spec.ts` | Report tails, revocation and workspace ownership checks at finalization |
 | `tests/workflow-events.spec.ts`, `workflow-lifecycle.spec.ts` | Debug consent, dispatch and settlement, retry timing, subagents and committed reports |
+| `tests/workflow-events-role.spec.ts` | Concurrent delegation, role attribution, continuation, metadata redaction and grant isolation |
 | `tests/workflow-finalization.spec.ts`, `retrospective.spec.ts` | Segment closure, recovery and authorized Ticket summaries. Set `WORKFLOW_HOME_FIXTURE` to a trusted Home Repo checkout to include the collector integration tests. |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |

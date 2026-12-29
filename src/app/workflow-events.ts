@@ -3,8 +3,11 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { delegationWorkerId } from '../delegation-id.ts'
 import { type JobWait, ToolHistory, WorkflowTools } from './workflow-events-tools.ts'
 import { WorkflowModel } from './workflow-events-model.ts'
+import { roleFacts } from './workflow-events-role.ts'
+import { observeProgress } from './workflow-progress.ts'
 
 export interface WorkflowInfo {
   ticket: string
@@ -50,7 +53,16 @@ export function grant(dir: string, ticket: string) {
 }
 
 interface SessionState { tools: WorkflowTools; model: WorkflowModel }
+interface Launch {
+  owner: symbol
+  caller: string
+  active: boolean
+  callEventId?: string
+  facts?: ReturnType<typeof roleFacts>
+}
 interface Capture {
+  owner: symbol
+  origins: Map<string, { parent: string; requestedRole?: string }>
   sessions: Map<string, SessionState>
   grant: string
   gap?: { reason: string; fromAt?: string }
@@ -66,7 +78,8 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
   const captures = new Map<string, Capture>()
   const opened = new Set<string>()
   const streams = new Map<string, WorkflowModel>()
-  const children = new Map<string, { root: string; runId: string }>()
+  const children = new Map<string, { root: string; owner: symbol; runId: string }>()
+  const launches = new AsyncLocalStorage<Launch>()
   // Link a committed report to its own execution, even when other calls overlap.
   const histories = new Map<string, { ticket: string; grant: string; history: ToolHistory }>()
   interface Report { session: string; callEventId: string; tools: WorkflowTools }
@@ -89,7 +102,7 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
       return
     }
     if (previous?.grant === token.id && previous.gap?.reason !== 'inactive') return previous
-    const capture: Capture = { sessions: new Map(), grant: token.id }
+    const capture: Capture = { owner: Symbol(), origins: new Map(), sessions: new Map(), grant: token.id }
     if (previous) capture.gap = previous.gap ?? { reason: 'reauthorized' }
     else if (info.startedAt && token.at > Date.parse(info.startedAt)) capture.gap = { reason: 'late_start', fromAt: info.startedAt }
     captures.set(key, capture)
@@ -158,14 +171,14 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
     // A ready report may end the ticket synchronously inside tools/execute. Keep the dispatch through tool/result.
     if (kind === 'ticket.ended') capture.ended = true
   }
-  function observe<T>(session: string | undefined, receive: (state: SessionState, emit: (kind: string, data: object) => void) => T, pinned?: WorkflowInfo) {
+  function observe<T>(session: string | undefined, receive: (state: SessionState, emit: (kind: string, data: object) => void, capture: Capture) => T, pinned?: WorkflowInfo) {
     try {
       if (!session || disposed || (pinned && validTail && !validTail(pinned))) return
       const child = children.get(session)
       const info = pinned ?? lookup(child?.root ?? session)
       if (!info) return
       const capture = active(info)
-      if (!capture) return
+      if (!capture || (child && child.owner !== capture.owner)) return
       let state = capture.sessions.get(session)
       if (!state) {
         let prior = histories.get(session)
@@ -176,7 +189,9 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
         state = { tools: new WorkflowTools(info.afterClosure, prior.history), model: new WorkflowModel() }
         capture.sessions.set(session, state)
       }
-      return receive(state, (kind, data) => write(info, capture, 'dsh', kind, { session, main: !child, role: child ? 'child' : 'main', ...data }))
+      return receive(state, (kind, data) => write(info, capture, 'dsh', kind, {
+        session, main: !child, role: child ? 'child' : 'main', runId: kind.startsWith('attempt.') ? child?.runId : undefined, ...data,
+      }), capture)
     } catch { console.warn('SuperAgent: workflow signal unavailable') }
   }
 
@@ -189,10 +204,26 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
       observe(event.sessionId, ({ tools }, emit) => tools.wait(event, emit))
     }),
     signals.on('subagent/start', ({ parentSessionId: parent, id: session, runId }) => {
-      if (!runId || !session) return
-      observe(parent, (_, emit) => {
-        children.set(session, { root: children.get(parent)?.root ?? parent, runId })
-        emit('agent.start', { session, parent, runId, id: `start:${runId}`, main: false, role: 'child' })
+      if (!runId || !session || typeof parent !== 'string' || !parent || children.get(session)?.runId === runId) return
+      // Worker tools run on behalf of a side Session on newer hosts. The
+      // lifecycle event still names that Session as the durable direct parent.
+      const caller = delegationWorkerId(parent) ?? parent
+      observe(caller, (_, emit, capture) => {
+        const prior = capture.origins.get(session)
+        if (prior && prior.parent !== parent) return
+        const current = launches.getStore()
+        const source = current?.active && (current.caller === caller || current.caller === parent) ? current : undefined
+        if (source && source.owner !== capture.owner) return
+        const launch = prior ? undefined : source
+        // One dispatch creates at most one child. Detached work can still
+        // carry its async context; resumes must never claim a sibling's call.
+        if (launch) launch.active = false
+        if (!prior) capture.origins.set(session, { parent, requestedRole: launch?.facts?.requestedRole })
+        capture.sessions.delete(session)
+        streams.delete(session)
+        children.set(session, { root: children.get(caller)?.root ?? caller, owner: capture.owner, runId })
+        emit('agent.start', { session, parent, runId, id: `start:${runId}`, main: false, role: 'child',
+          requestedRole: prior?.requestedRole, ...launch?.facts, callEventId: launch?.callEventId })
       })
     }),
     signals.on('subagent/end', ({ parentSessionId: parent, id: session, runId, stopReason }) => {
@@ -249,17 +280,35 @@ export function installWorkflowEvents(ctx: Context, lookup: (session: string) =>
     }),
     ctx.on('tools/execute', (exec, next) => {
       const session = exec.agent?.id
-      const start = observe(session, ({ tools }, emit) => ({ tools, call: tools.start(exec, emit) }))
+      const start = observe(session, ({ tools }, emit, capture) => {
+        const call = tools.start(exec, emit)
+        // Nested dispatches (e.g. parallel) may have no standalone tool/call.
+        const launch: Launch | undefined = session && (exec.name === 'subagent' || exec.name === 'subagent_fork')
+          ? { owner: capture.owner, caller: session, active: true, callEventId: call?.callEventId }
+          : undefined
+        try {
+          if (launch) launch.facts = roleFacts(ctx, exec.arguments)
+          if ((call || (exec.parent && exec.name === 'read')) && session && !children.has(session) && !delegationWorkerId(session)) {
+            observeProgress(exec, emit)
+          }
+        } catch { /* Optional metadata must not break dispatch or report settlement. */ }
+        return { tools, call, launch }
+      })
       const call = start?.call
-      if (!call) return next()
-      const ended = () => observe(session, ({ tools }, emit) => {
-        if (tools === start.tools) emit('tool.end', call)
-      }, tails.get(call.callEventId)?.info)
+      const launch = start?.launch
+      if (!call && !launch) return next()
+      const ended = () => {
+        if (launch) launch.active = false
+        if (call) observe(session, ({ tools }, emit) => {
+          if (tools === start.tools) emit('tool.end', call)
+        }, tails.get(call.callEventId)?.info)
+      }
       const execute = () => {
         try { return next().finally(ended) } catch (error) { ended(); throw error }
       }
-      if (call.tool === 'bash' || call.tool === 'pwsh') return shellCall.run(call.callEventId, execute)
-      return session && call.tool === 'orchestrator_report' ? report.run({ session, callEventId: call.callEventId, tools: start.tools }, execute) : execute()
+      if (launch) return launches.run(launch, execute)
+      if (call?.tool === 'bash' || call?.tool === 'pwsh') return shellCall.run(call.callEventId, execute)
+      return session && call?.tool === 'orchestrator_report' ? report.run({ session, callEventId: call.callEventId, tools: start.tools }, execute) : execute()
     }),
   ]
   return {

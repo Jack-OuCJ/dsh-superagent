@@ -6,6 +6,7 @@ import { KV } from '../../kv.ts'
 import type { ApiResponse } from '../api.ts'
 import type { Store } from '../store.ts'
 import { followupSegment, pendingKey, readWorkflowFile, workflowPermission } from '../workflow-finalization.ts'
+import { WorkflowStage } from '../workflow-progress.ts'
 
 // finalize.py emits one projection, not an imported pilot report or replay sample.
 const timestamp = z.iso.datetime()
@@ -50,6 +51,33 @@ const Fact = z.strictObject({
 })
 
 type Segment = { segment: string; startedAt?: string }
+
+// Older collectors have no companion file. Never let an absent or invalid diagnostic
+// erase independently verified delivery and review evidence, or expose arbitrary keys.
+const count = z.int().min(0).max(100_000_000)
+const roles = z.enum(['explorer', 'implementer', 'architect', 'standards', 'spec', 'repair', 'recheck', 'verifier', 'other', 'unknown', 'unassigned'])
+const Insights = z.object({
+  v: z.literal(1), ticket: z.string(), grant: grantId, segments: z.array(segmentId),
+  startedAt: timestamp.nullable(), readyAt: timestamp.nullable(), endedAt: timestamp.nullable(),
+  delegation: z.object({ sessions: count, runs: count, unknownRoleRuns: count, comparableAttempts: count, differingAttempts: count,
+    byRole: z.partialRecord(roles, z.object({ runs: count })) }),
+  progress: z.object({ stages: z.array(WorkflowStage),
+    decisions: z.strictObject({ self: count.optional(), delegate: count.optional() }) }),
+})
+
+function diagnostics(out: string, ticket: string, episode: z.infer<typeof Episode>, endedAt: string | null) {
+  try {
+    const data = Insights.parse(JSON.parse(readWorkflowFile(join(out, 'insights.json'))))
+    const d = data.delegation
+    if (episode.confidence.agents.reasons.includes('missing_runtime') ||
+      data.ticket !== ticket || data.grant !== episode.grant || data.startedAt !== episode.startedAt ||
+      data.readyAt !== episode.readyAt || data.endedAt !== endedAt || data.segments.length !== episode.segments.length ||
+      data.segments.some((id, i) => id !== episode.segments[i]) || d.sessions > d.runs || !!d.sessions !== !!d.runs ||
+      d.unknownRoleRuns !== (d.byRole.unknown?.runs ?? 0) || d.differingAttempts > d.comparableAttempts ||
+      (!d.runs && d.comparableAttempts) || Object.values(d.byRole).reduce((n, r) => n + r.runs, 0) !== d.runs) return
+    return data
+  } catch { return }
+}
 
 // Walk back from the committed tail, not from the first segment claimed by the projection.
 function restartChain({ assignments }: Ticket, tail: Segment, interrupted: (prior: Assignment) => Segment | undefined) {
@@ -174,10 +202,11 @@ function projection(store: Store, ticket: Ticket, { id: grant, at: grantAt }: No
   // The collector reconciles the manifest. Never turn a self-check into an independent vote.
   const verified = episode.confidence.review.state === 'verified'
   const deliveryMs = episode.confidence.delivery.state === 'verified' ? episode.deliveryMs : null
+  const activity = diagnostics(out, id, episode, summary.endedAt)
   if ('reviewMode' in episode && episode.reviewMode === 'self') {
     if (episode.level !== 'L1' || episode.review.rounds || episode.reviewFinal || summary.checks?.review.rounds ||
       (verified && (episode.selfCheck !== 'pass' || !episode.selfCheckRef))) throw new Error('Inconsistent self-check')
-    return { partial: partial || !verified, firstReview: null, selfChecked: verified, deliveryMs }
+    return { partial: partial || !verified, firstReview: null, selfChecked: verified, deliveryMs, activity }
   }
   if ('reviewMode' in episode && verified) {
     const { review, reviewFinal } = episode
@@ -187,12 +216,14 @@ function projection(store: Store, ticket: Ticket, { id: grant, at: grantAt }: No
   }
   // An unreadable policy has no trusted mode. Keep confirmed timing, but not a complete review sample.
   const reviewGap = !verified && ('reviewMode' in episode || episode.confidence.review.reasons.includes('review_policy'))
-  return { partial: partial || reviewGap, deliveryMs, firstReview: verified ? episode.review.first : null }
+  return { partial: partial || reviewGap, deliveryMs, firstReview: verified ? episode.review.first : null, activity }
 }
 
 export async function retrospective(store: Store): Promise<ApiResponse<'GET retrospective'>> {
   const review = { pass: 0, fail: 0, blocked: 0 }, times: number[] = []
   const selfChecks = { passed: 0, missing: 0 }
+  const activity = { tickets: 0, stages: 0, decisions: 0, self: 0, delegated: 0, sessions: 0, runs: 0,
+    unknownRoleRuns: 0, comparableAttempts: 0, differingAttempts: 0, roles: {} as Record<string, number> }
   let complete = 0, partial = 0, missing = 0, failed = 0, visited = 0
   for (const { id, directory } of store.read.retrospectiveTickets()) {
     if (visited++ % 16 === 15) await setImmediate()
@@ -212,6 +243,16 @@ export async function retrospective(store: Store): Promise<ApiResponse<'GET retr
       else complete++
       if (summary.deliveryMs !== null) times.push(summary.deliveryMs)
       if ('selfChecked' in summary) selfChecks[summary.selfChecked ? 'passed' : 'missing']++
+      if ('activity' in summary && summary.activity) {
+        const { progress, delegation } = summary.activity
+        activity.tickets++
+        if (progress.stages.length) activity.stages++
+        if (progress.decisions.self || progress.decisions.delegate) activity.decisions++
+        activity.self += progress.decisions.self ?? 0
+        activity.delegated += progress.decisions.delegate ?? 0
+        for (const key of ['sessions', 'runs', 'unknownRoleRuns', 'comparableAttempts', 'differingAttempts'] as const) activity[key] += delegation[key]
+        for (const [role, value] of Object.entries(delegation.byRole)) activity.roles[role] = (activity.roles[role] ?? 0) + value.runs
+      }
       const first = summary.firstReview
       if (first === 'pass' || first === 'fail' || first === 'blocked') review[first]++
     } catch (error) {
@@ -222,5 +263,6 @@ export async function retrospective(store: Store): Promise<ApiResponse<'GET retr
   times.sort((a, b) => a - b)
   const rank = (p: number) => times[Math.ceil(times.length * p) - 1] ?? null
   return { complete, partial, missing, failed, delivery: { count: times.length, p50Ms: rank(.5), p90Ms: rank(.9) }, review,
+    ...(activity.tickets ? { activity } : {}),
     ...(selfChecks.passed || selfChecks.missing ? { selfChecks } : {}) }
 }

@@ -8,6 +8,7 @@ import type { Execution } from '../core/model.ts'
 import { projectRules, repositories } from '../executor/repositories.ts'
 import { SKILL_PREFIX } from './prompts.ts'
 import type { RegisterTool } from './tools/tool.ts'
+import { workflowPermission } from './workflow-finalization.ts'
 
 const projectSkill = (skill: SkillSummary) => skill.source === 'project-agents' || skill.source === 'project-dsh'
 
@@ -34,12 +35,22 @@ export function sharedSkills(skills: Context['skills'], agent: Agent, home: stri
   }
 }
 
-export function registerRepositoryContext(ctx: Context, register: RegisterTool, agent: Agent, execution: () => Execution, environment: () => NodeJS.ProcessEnv): void {
+export function registerRepositoryContext(ctx: Context, register: RegisterTool, agent: Agent, execution: () => Execution,
+  environment: () => NodeJS.ProcessEnv, debugTicket?: string): void {
   register('repository_context',
     'List ticket roots. Pass repository for rules and skills; add skill to load it. Delegate project work with the returned cwd.',
     z.object({ repository: z.string().min(1).optional(), skill: z.string().min(1).optional() }).strict(), async (args, signal) => {
-      const attached = await repositories(ctx, execution(), signal, environment)
-      if (!args.repository && !args.skill) return { repositories: attached }
+      const current = execution()
+      const attached = await repositories(ctx, current, signal, environment)
+      if (!args.repository && !args.skill) {
+        // Recheck the live opt-in, not just the switch saved when the Ticket was accepted.
+        if (debugTicket && current.workflowDebug) {
+          try {
+            if (workflowPermission(current.directory, debugTicket)) return { repositories: attached, workflowDebug: 'active' }
+          } catch { /* A missing diagnostic must not break repository discovery. */ }
+        }
+        return { repositories: attached }
+      }
       const repo = attached.find(item => item.name === args.repository)
       if (!repo) {
         if (!attached.length) throw new Error('No repositories registered for this ticket. Confirm an authorized attachment before retrying.')

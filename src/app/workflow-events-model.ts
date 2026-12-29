@@ -11,13 +11,25 @@ interface RetryEvent {
   data: Step & { retryId: string; retry: number; delayMs?: number }
 }
 interface Attempt {
-  key: Step & { attempt: string; model: string }
+  key: Step & { attempt: string; model?: string }
   signal?: AbortSignal
   streamId?: string
   first?: boolean
   usage?: TokenUsage
   finish?: string
   code?: string
+}
+
+export function modelId(value: unknown) {
+  if (typeof value === 'string' && value.length <= 160 && /^[a-zA-Z0-9][\w.-]*(?:[/:][a-zA-Z0-9][\w.-]*)*$/.test(value)) return value
+}
+
+export function providerId(value: unknown) {
+  if (typeof value === 'string' && /^[a-zA-Z0-9][\w.-]{0,79}$/.test(value)) return value
+}
+
+export function effortId(value: unknown) {
+  if (typeof value === 'string' && ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(value)) return value
 }
 
 function composition(content: SessionEvent<'assistant/message'>['data']['message']['content'] | undefined) {
@@ -45,7 +57,8 @@ export class WorkflowModel {
   private elapsed?: Retry
 
   begin(request: GenerateOptions, emit: Emit) {
-    const { model, signal } = request
+    const { signal } = request
+    const model = modelId(request.model)
     if (!isAgentLoopRequest(request)) {
       emit('aux.start', { role: 'aux', main: false, model })
       return false
@@ -57,7 +70,7 @@ export class WorkflowModel {
     const key = { ...this.elapsed, ...this.step, attempt: randomUUID(), model }
     this.elapsed = undefined
     this.current = { key, signal }
-    emit('attempt.start', key)
+    emit('attempt.start', { ...key, provider: providerId(request.provider), reasoningEffort: effortId(request.reasoningEffort) })
     return true
   }
 
