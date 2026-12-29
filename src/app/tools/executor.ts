@@ -14,6 +14,7 @@ import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { publishReview, reviewMergeTool, ReviewSchema } from './review.ts'
+import { WorkflowProgress } from '../workflow-progress.ts'
 
 export interface ExecutorToolsHost {
   permitted?(ticket: Ticket): boolean
@@ -92,6 +93,7 @@ function draftReceipt(host: ExecutorToolsHost, ticket: Ticket, pull: Pull | unde
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
+  const debug = ticket.execution?.workflowDebug && !ticket.review && !ticket.releaseId
   return [
     ...ticket.review ? [reviewMergeTool(host, ticketId)] : [],
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
@@ -157,6 +159,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         + (ticket.review ? '' : ' Register pending_pull before PR creation. Never replay uncertain writes.'),
       schema: z.object({
         state: z.enum(['progress', 'handoff', 'ready', 'blocked', 'failed', 'dropped']),
+        ...debug ? { workflow: WorkflowProgress.optional().describe('For authorized workflow Debug only: attach the current stage to existing reports. Record an implementation decision and reason when made; no extra calls. Omit after revocation.') } : {},
         handoff: HandoffSchema.optional(),
         ...ticket.review ? {} : { pending_pull: z.string().regex(/^[0-9a-f]{40}$/).optional()
           .describe('Before creation: branch SHA. For planned PRs add acceptance.item; repeat the item with pr_number.') },

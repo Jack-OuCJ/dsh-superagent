@@ -12,14 +12,14 @@ const source = process.env.WORKFLOW_HOME_FIXTURE
 const integration = it.runIf(source)
 const delivery = '.agents/skills/pr-description/scripts/delivery.py'
 
-async function fixture() {
+async function fixture(debug = false) {
   const h = await startRuntime()
   onTestFinished(async () => { vi.unstubAllEnvs(); await h.stop() })
   const base = realpathSync(h.directory)
   vi.stubEnv('HOME', base)
   const home = join(base, 'Projects/home-repo')
   const settings = h.runtime.store.settings()
-  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, directory: join(home, 'work') } })
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, workflowDebug: debug, directory: join(home, 'work') } })
   await h.restart()
   const skill = '.agents/skills/engineering-observability/scripts'
   const scripts = join(home, skill)
@@ -228,7 +228,54 @@ integration('summarizes the latest authorized segment once, only after the reope
   const latest = await metrics(current().assignments[1]!.id)
   expect(latest).toMatchObject({ partial: false, firstReview: 'fail', deliveryMs: expect.any(Number) })
   expect(await summary()).toEqual({ complete: 1, partial: 0, missing: 0, failed: 0,
+    activity: { tickets: 1, stages: 0, decisions: 0, self: 0, delegated: 0, runs: 0, sessions: 0,
+      unknownRoleRuns: 0, comparableAttempts: 0, differingAttempts: 0, roles: {} },
     delivery: { count: 1, p50Ms: latest.deliveryMs, p90Ms: latest.deliveryMs }, review: { pass: 0, fail: 1, blocked: 0 } })
+})
+
+it('reports pre-enabled Debug only while this ticket still has a valid grant', async () => {
+  const { h, sessionId, gate } = await fixture(true)
+  const context = () => h.runTool(sessionId, 'repository_context', {})
+  expect(await context()).toEqual({ repositories: [], workflowDebug: 'active' })
+  unlinkSync(gate)
+  expect(await context()).toEqual({ repositories: [] })
+  writeFileSync(gate, JSON.stringify({ ticket: 'other' }))
+  expect(await context()).toEqual({ repositories: [] })
+})
+
+integration('projects Worker choices separately from guide requests and actual subagent runs', async () => {
+  const { h, sessionId, emit, report, metrics, read } = await fixture(true)
+  let step = 0
+  async function dispatched(name: string, args: object, run = async () => ({})) {
+    const call = { name, step: ++step, turn: 1, callId: `example-${step}` }
+    emit('tool/call', call)
+    await h.ctx.waterfall('tools/execute', { agent: { id: sessionId }, ...call, arguments: args } as never, run as never)
+    emit('tool/result', { ...call, message: { toolCallId: call.callId } })
+  }
+  await dispatched('read', { file_path: '/private/engineering-workflow/references/to-tickets.md' })
+  const progress = { state: 'progress', summary: 'private', workflow: {
+    stage: 'implement-spec', decision: 'delegate', reason: 'parallel', task: 2, level: 'L3' } }
+  await dispatched('orchestrator_report', progress, async () => {
+    await h.runTool(sessionId, 'orchestrator_report', progress)
+    return {}
+  })
+  await dispatched('orchestrator_report', { workflow: { stage: 'private', task: 'private' } })
+  await dispatched('subagent', { role: 'implementer', prompt: 'private' }, async () => {
+    const child = { parentSessionId: `dsh-superagent-delegation-${sessionId}`, id: 'child', runId: 'run-a' }
+    const signals = h.ctx as unknown as { emit(kind: string, activation: object): void }
+    signals.emit('subagent/start', child)
+    signals.emit('subagent/end', { ...child, stopReason: 'completed' })
+    return {}
+  })
+  await report('ready')
+  const summary = await metrics()
+  expect(summary.episode.confidence.stages.state).toBe('unknown')
+  const file = read('insights.json')
+  expect(file + read('runtime.jsonl')).not.toContain('private')
+  expect(JSON.parse(file)).toMatchObject({ progress: { guides: ['to-tickets'], stages: ['implement-spec'], decisions: { delegate: 1 } },
+    delegation: { sessions: 1, runs: 1, byRole: { implementer: { completed: 1 } } } })
+  expect((await h.api('GET', 'retrospective')).body).toMatchObject({ partial: 1, activity: {
+    tickets: 1, stages: 1, decisions: 1, delegated: 1, roles: { implementer: 1 } } })
 })
 
 integration('keeps distinct cited calls separate even when neither dispatch is identifiable', async () => {
@@ -552,7 +599,7 @@ it.runIf(source && process.getuid?.() !== 0)('B05: Python failing to open the en
   expect(await metrics()).toMatchObject({ readyAt: current().assignments[0]!.report!.at })
 })
 
-integration.each(['.agents/skills/engineering-observability/scripts/episodes.py', delivery])('rejects a linked replay helper %s before Python can import it', async path => {
+integration.each([...['episodes', 'progress', 'delegation'].map(name => `.agents/skills/engineering-observability/scripts/${name}.py`), delivery])('rejects a linked replay helper %s before Python can import it', async path => {
   const { h, report, dir, current } = await fixture()
   const helper = join(realpathSync(h.directory), 'Projects/home-repo', path)
   const copy = join(h.directory, 'copy.py')

@@ -187,6 +187,31 @@ function episodeFor({ fact, summary }: ReturnType<Awaited<ReturnType<typeof fixt
     level: null, review: summary.checks.review, confidence }
 }
 
+it('bounds optional delegation data to the matching closure; stale or corrupt extras never hide good metrics', async () => {
+  const { settle, get } = await fixture()
+  const row = settle('private', 250, 'fail'), episode = episodeFor(row)
+  writeFileSync(row.metrics, JSON.stringify({ ...row.summary, episode }))
+  const file = join(row.out, 'insights.json')
+  const delegation = { runs: 3, sessions: 2, unknownRoleRuns: 1, comparableAttempts: 4, differingAttempts: 2,
+    byRole: { spec: { runs: 2 }, unknown: { runs: 1 } } }
+  const snapshot = { v: 1, ticket: row.ticket.id, segments: episode.segments, grant: episode.grant,
+    startedAt: episode.startedAt, readyAt: episode.readyAt, endedAt: row.summary.endedAt,
+    delegation, progress: { stages: ['implement'], decisions: { delegate: 1 } } }
+  writeFileSync(file, JSON.stringify(snapshot))
+  const good = (await get()).body
+  expect(good).toMatchObject({ activity: { tickets: 1, sessions: 2, runs: 3, unknownRoleRuns: 1, stages: 1, decisions: 1,
+    self: 0, delegated: 1, comparableAttempts: 4, differingAttempts: 2, roles: { spec: 2, unknown: 1 } } })
+  expect(JSON.stringify(good)).not.toContain('private')
+  for (const mismatch of [{ grant: '1:2:3' }, { segments: ['wrong'] }, { readyAt: null }, { ticket: 'other' },
+    { delegation: { ...delegation, runs: 4 } }, { delegation: { ...delegation, differingAttempts: 5 } },
+    { delegation: { ...delegation, byRole: { private: { runs: 3 } } } }]) {
+    writeFileSync(file, JSON.stringify({ ...snapshot, ...mismatch }))
+    const body = (await get()).body
+    expect(body).not.toHaveProperty('activity')
+    expect(body).toMatchObject({ failed: 0, delivery: { count: 1 }, review: { fail: 1 } })
+  }
+})
+
 it('counts only evidenced L1 self-checks separately; a missing or contradictory exemption never becomes a first pass', async () => {
   const { settle, get } = await fixture()
   const row = settle('self')

@@ -33,7 +33,7 @@ it('shows local completed Tickets on open and reopens with fresh counts independ
     review: { pass: 2, fail: 1, blocked: 1 } }
   await mount()
   for (const label of ['本机已授权', '最近一次收尾', '完整观测 5', '部分观测 2', '缺测 3', '读取失败 1', '交付样本 4',
-    '交付 P50 45 s', '交付 P90 125.5 s', '首审通过率 66.67% (2/3)', '首审阻塞 1', '首审缺证 1']) expect(text()).toContain(label)
+    '交付 P50 45 s', '交付 P90 125.5 s', '首审通过率 66.67% (2/3)', '首审阻塞 1', '首审缺证 3']) expect(text()).toContain(label)
   await click('模拟回放')
   await click('关闭')
   await load(cohort())
@@ -65,6 +65,18 @@ it('distinguishes no authorized Tickets, unreadable summaries and incomplete evi
   await remount()
   expect(text()).toContain('交付 P50 0 s')
   expect(text()).toContain('首审通过率 0% (0/1)')
+})
+
+it('keeps independently verified results visible without a complete sample and distinguishes unknown roles', async () => {
+  server.retrospective = { complete: 0, partial: 3, missing: 0, failed: 0,
+    delivery: { count: 1, p50Ms: 4000, p90Ms: 4000 }, review: { pass: 1, fail: 0, blocked: 1 },
+    selfChecks: { passed: 1, missing: 0 },
+    activity: { tickets: 2, decisions: 1, self: 0, delegated: 1, stages: 1, runs: 4, sessions: 3, unknownRoleRuns: 2,
+      comparableAttempts: 10, differingAttempts: 3, roles: { spec: 2, unknown: 2 } } }
+  await mount()
+  for (const label of ['交付 P50 4 s', '首审通过率 100% (1/1)', '自检通过 1', '首审缺证 0', '阶段自报 1/2',
+    '委派实现 1', '子会话 3', '角色未知 2', '模型与绑定不符 3/10', 'spec 2']) expect(text()).toContain(label)
+  expect(text()).not.toContain('暂无完整观测')
 })
 
 it('clears stale metrics on a failed refresh without exposing host errors or disabling manual replay', async () => {

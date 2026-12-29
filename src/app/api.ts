@@ -63,6 +63,9 @@ export interface Api {
     delivery: { count: number; p50Ms: number | null; p90Ms: number | null }
     review: { pass: number; fail: number; blocked: number }
     selfChecks?: { passed: number; missing: number }
+    activity?: { tickets: number; stages: number; decisions: number; self: number; delegated: number
+      sessions: number; runs: number; unknownRoleRuns: number; roles: Record<string, number>
+      comparableAttempts: number; differingAttempts: number }
   } }
   'GET feedback/:id': { response: FeedbackHistory }
   'POST feedback/:id': { body: FeedbackAction; response: FeedbackHistory }

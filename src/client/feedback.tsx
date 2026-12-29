@@ -174,7 +174,7 @@ function Retrospective() {
   </div>
   if (error) return retry(t('retro.error'))
   if (!data) return <Hint>{t('loading')}</Hint>
-  const { complete, partial, missing, failed, delivery, review } = data
+  const { complete, partial, missing, failed, delivery, review, selfChecks, activity } = data
   const failure = failed > 0 && retry(t('retro.failed', { failed }))
   if (!complete && !partial && !missing) return failure || <Hint>{t('retro.empty')}</Hint>
   const reviewed = review.pass + review.fail
@@ -191,7 +191,7 @@ function Retrospective() {
       {stat(t('feedback.missing'), missing)}
     </div>
     {failure}
-    {!complete ? <Hint>{t('retro.noSamples')}</Hint> : <>
+    {!complete && !delivery.count && !reviewed && !review.blocked && !selfChecks ? <Hint>{t('retro.noSamples')}</Hint> : <>
       <div className="dt-stats">
         {stat(t('retro.deliveries'), delivery.count)}
         {stat(t('feedback.M1'), duration(delivery.p50Ms))}
@@ -200,8 +200,29 @@ function Retrospective() {
       <div className="dt-stats">
         {stat(t('feedback.M6'), reviewed ? `${percent(review.pass / reviewed)} (${review.pass}/${reviewed})` : unknown)}
         {stat(t('feedback.blockedReview'), review.blocked)}
-        {stat(t('feedback.absentReview'), complete - reviewed - review.blocked)}
+        {selfChecks && stat(t('retro.selfPassed'), selfChecks.passed)}
+        {selfChecks && stat(t('retro.selfMissing'), selfChecks.missing)}
+        {stat(t('feedback.absentReview'), complete + partial - reviewed - review.blocked - (selfChecks?.passed ?? 0) - (selfChecks?.missing ?? 0))}
       </div>
+    </>}
+    {activity && <>
+      <Hint>{t('retro.observed', { count: activity.tickets, total: complete + partial })}</Hint>
+      <div className="dt-stats">
+        {stat(t('retro.stages'), `${activity.stages}/${activity.tickets}`)}
+        {stat(t('retro.decisions'), `${activity.decisions}/${activity.tickets}`)}
+        {stat(t('retro.selfWork'), activity.decisions ? activity.self : unknown)}
+        {stat(t('retro.delegated'), activity.decisions ? activity.delegated : unknown)}
+      </div>
+      <div className="dt-stats">
+        {stat(t('retro.sessions'), activity.sessions)}
+        {stat(t('retro.runs'), activity.runs)}
+        {stat(t('retro.roleUnknown'), activity.unknownRoleRuns)}
+        {stat(t('retro.mismatch'), activity.comparableAttempts ? `${activity.differingAttempts}/${activity.comparableAttempts}` : unknown)}
+      </div>
+      {activity.runs > activity.unknownRoleRuns && <div className="dt-stats">
+        {Object.entries(activity.roles).filter(([role]) => role !== 'unknown').map(([role, n]) =>
+          <span key={role}>{stat(role, n)}</span>)}
+      </div>}
     </>}
   </>
 }
