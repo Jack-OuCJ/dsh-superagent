@@ -36,6 +36,7 @@ interface CenterEntry {
   id: string; triggerId: string; dispatcherId: string; open: boolean; pending: number; row?: CenterTicket
 }
 
+/** Owner-scoped dispatch projection and action lookup for one HTTP registration. */
 export class TicketCenter {
   readonly pulls = new CenterPulls(verifyOwner)
   constructor(private readonly runtime: HttpHost, private readonly progress: DispatcherProgress) {}

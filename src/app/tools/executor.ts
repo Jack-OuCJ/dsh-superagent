@@ -64,9 +64,9 @@ function withRepository(ticket: Ticket, repository: string | undefined): Ticket 
   return { ...ticket, execution: repository ? { ...execution, repository } : execution }
 }
 const HandoffSchema = z.strictObject({
-  trigger_id: z.string().min(1).describe('Original Dispatcher request or follow-up explicitly asking to stop at a code-only draft.'),
-  verified: z.string().trim().min(1).max(500).describe('Short public description of actual checks and results.'),
-  unverified: z.string().trim().min(1).max(500).describe('Short public description of checks not performed.'),
+  trigger_id: z.string().min(1).describe('Explicit Dispatcher code-only instruction.'),
+  verified: z.string().trim().min(1).max(500).describe('Public checks and results.'),
+  unverified: z.string().trim().min(1).max(500).describe('Public check gaps.'),
 })
 
 /** The host, not a second model turn, addresses and formats the one requested draft receipt. */
@@ -97,11 +97,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const debug = ticket.execution?.workflowDebug && !ticket.review && !ticket.releaseId
   return [
     ...ticket.review ? [reviewMergeTool(host, ticketId)] : [],
-    readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
+    readTool('Read a ticket resource page. Follow next_offset and next_resource.',
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
     tool({
       name: 'orchestrator_ack',
-      description: 'Acknowledge one original human request before substantial work, as the replies section says; it posts as a reply to that message.',
+      description: 'Acknowledge one original human request in place before substantial work.',
       schema: z.object({
         trigger_id: z.string(),
         text: AcknowledgementSchema.describe(`At most ${IM_WORDS} words; Markdown is supported.`),
@@ -114,10 +114,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_thread_unrelated',
-      description: 'Stop following an attached thread that is not about this ticket, as the work section says; its own threads cannot be dropped.',
+      description: 'Drop an unrelated attachment, never the ticket’s own thread.',
       schema: z.object({
-        thread: z.string().min(1).describe('The thread key that trigger/<id> shows as thread, such as feishu:<chat>:<root>, github:<number>, or github:<owner>/<repo>:<number>.'),
-        reason: z.string().trim().min(1).max(300).describe('One sentence on why the thread is not about this ticket.'),
+        thread: z.string().min(1).describe('Exact thread key from trigger/<id>.'),
+        reason: z.string().trim().min(1).max(300).describe('Why unrelated, one sentence.'),
       }).strict(),
       execute: async args => { host.engine.markUnrelated(ticketId, args.thread, args.reason); return { removed: true, thread: args.thread } },
     }),
@@ -147,7 +147,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_trigger_handback',
-      description: 'Hand back work beyond this ticket or for another one once per message. queued=false if another ticket still decides it or this ticket never did (e.g. bots).',
+      description: 'Hand back out-of-scope work once per message. queued=false for non-owned or shared decisions.',
       schema: z.object({
         trigger_id: z.string().min(1),
         reason: z.string().trim().min(1).max(300).describe('One sentence on what it asks for beyond this ticket.'),
@@ -156,8 +156,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_report',
-      description: 'Report status. Use handoff with pr_number and checks only for an explicitly requested Dispatcher code-only draft.'
-        + (ticket.review ? '' : ' Register pending_pull before PR creation. Never replay uncertain writes.'),
+      description: 'Report status. Never replay uncertain writes.' + (ticket.review ? '' : ' Register pending_pull before PR creation.'),
       schema: z.object({
         state: z.enum(['progress', 'handoff', 'ready', 'blocked', 'failed', 'dropped']),
         ...debug ? { workflow: WorkflowProgress.optional().describe('For authorized workflow Debug only: attach the current stage to existing reports. Record an implementation decision and reason when made; no extra calls. Omit after revocation.') } : {},
@@ -168,9 +167,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         summary: z.string().min(1),
         ...ticket.review ? { review: ReviewSchema.optional().describe('Publish an independent review with state=ready and pr_number. Keep the full report and JSON in summary.') } : {},
         human_action: z.string().trim().min(1).max(1000).nullish().describe('One short question needing a person, also during progress.'),
-        item: ItemSpecSchema.optional().describe('Pair with each Dispatcher human_action. Separate keys stay pending through null, ready and handoff. Use manual for a personal action; read ticket/<id> for answers.'),
-        withdraw_item_id: z.string().min(1).optional().describe('Dispatcher ticket only: withdraw this obsolete question instead of asking one.'),
-        question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
+        item: ItemSpecSchema.optional().describe('Dispatcher human_action only; answers in ticket/<id>.'),
+        withdraw_item_id: z.string().min(1).optional().describe('Withdraw one obsolete Dispatcher question.'),
+        question_for_trigger_id: z.string().optional().describe('Route human_action to the message that prompted it.'),
         pr_number: z.number().int().positive().nullish().describe(host.github.deployment.githubVerificationPending
           ? 'Unavailable until GitHub setup verifies the account and repository.'
           : ticket.review ? 'The assigned review_pr_number.' : `Source PR or PR by ${host.github.deployment.github.login} on DSH_SUPERAGENT_BRANCH in acceptance.item.repository or the execution repository.`),
