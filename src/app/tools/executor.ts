@@ -147,7 +147,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     }),
     tool({
       name: 'orchestrator_trigger_handback',
-      description: 'Hand back out-of-scope work once per message. queued=false for non-owned or shared decisions.',
+      description: 'Hand back work beyond this ticket or for another one once per message. queued=false for non-owned or shared decisions.',
       schema: z.object({
         trigger_id: z.string().min(1),
         reason: z.string().trim().min(1).max(300).describe('One sentence on what it asks for beyond this ticket.'),
