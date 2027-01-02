@@ -41,12 +41,49 @@ export type DispatcherTicket = TicketStage & {
   progress?: 'unavailable' | { previous: boolean; todos: { content: string; status: 'pending' | 'in_progress' | 'completed' }[] }
 }
 
+export interface CenterItem {
+  id: string
+  kind: 'approval' | 'choice' | 'reply' | 'manual' | 'acceptance'
+  question: string
+  detail?: string
+  options?: string[]
+  result?: string
+  resolvedAt?: string
+  withdrawn?: boolean
+  retry?: { decision?: string; text?: string }
+}
+export interface CenterAnswer { itemId: string; decision?: string; text?: string }
+export interface CenterTarget { repository: string; number: number }
+export interface CenterPull extends CenterTarget {
+  url: string
+  state: 'open' | 'closed' | 'merged' | 'unknown'
+  head?: string
+  base?: string
+  sha?: string
+  ci?: string
+  review?: string
+  error?: string
+  actionable: boolean
+}
+export interface MergePreview { pull: CenterPull; token: string }
+export type CenterTicket = DispatcherTicket & {
+  dispatcherId: string; description?: string; items: CenterItem[]; pulls: CenterPull[]
+}
+
 export interface Api {
   'GET state': { response: StateView }
   'GET dispatchers/:id/progress': {
     query: { detail: DispatcherDetail }
     response: { open: number; person: number; total: number; tickets?: DispatcherTicket[] }
   }
+  'GET center': {
+    query: { detail: DispatcherDetail }
+    response: { open: number; person: number; total: number; partial?: boolean; tickets?: CenterTicket[] }
+  }
+  'POST center/:id/answer': { body: CenterAnswer; response: { delivered: true } }
+  'POST center/:id/review': { body: CenterTarget; response: { triggerId: string } }
+  'POST center/:id/preview': { body: CenterTarget; response: MergePreview }
+  'POST center/:id/merge': { body: { token: string; confirm: true }; response: CenterPull }
   'GET cleanup': { response: { settings: CleanupSettings; history: Row[] } }
   'GET cleanup/manual': { response: { items: { ticket: string; title: string; day: string; directory: string }[] } }
   'POST cleanup/manual/preview': { body: { tickets: string[] }; response: { token: string; rows: Row[] } }

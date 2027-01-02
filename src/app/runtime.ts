@@ -41,7 +41,8 @@ import { dispatchToken } from './dispatch-token.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
-import { pullEndNotices } from '../sources/github-pull.ts'
+import { panelMergeNotice, pullEndNotices } from '../sources/github-pull.ts'
+import { dispatcherOf } from '../sources/local.ts'
 import { parseReviewIntent, parseReviewRevocation } from '../sources/review-intent.ts'
 import { githubChannelRepository, githubThreadTarget } from '../sources/github-channel.ts'
 import { githubContextRepository } from '../sources/github-read.ts'
@@ -285,7 +286,7 @@ export class Runtime extends Service implements SourceHost {
         } })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
-      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor, dispatcherOf,
         outbox, acceptUnavailable: trigger => {
           // Reject this attempt without recording an irreversible unavailable Decision.
           if (githubPending() && githubOrigin(trigger)) throw new UserError('notAdmissible', { reason: 'Retry after GitHub verification' })
@@ -328,7 +329,8 @@ export class Runtime extends Service implements SourceHost {
               return githubThreadTarget(key, setup.deployment, thread)?.repository ?? recordedRepository(thread?.meta ?? {})
             }
             const origins = ended.origin.triggerIds.flatMap(id => store.triggers.get(id) ?? [])
-            for (const message of pullEndNotices(ended, request, setup.deployment.repository, repositoryOf, origins)) outbox.send(message)
+            const notified = (thread: string, session?: string) => panelMergeNotice(store, ended.id, thread, session)
+            for (const message of pullEndNotices(ended, request, setup.deployment.repository, repositoryOf, origins, notified)) outbox.send(message)
           }
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
@@ -355,8 +357,8 @@ export class Runtime extends Service implements SourceHost {
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger),
         mainSession: (id, text, summary) => sessions.prompt(this.masterId, `source:${id}`, text, { inject: summary }),
-        session: async (session, id, text, summary, wake) => {
-          try { await sessions.prompt(session, `source:${id}`, text, wake ? { wake: summary } : { inject: summary }) } catch (error) {
+        session: async (session, id, text, summary, wake, authorize, accepted) => {
+          try { await sessions.prompt(session, `source:${id}`, text, wake ? { wake: summary } : { inject: summary }, authorize, accepted) } catch (error) {
             if ((error as { code?: unknown } | undefined)?.code === 'session/not-found') return false
             throw error
           }

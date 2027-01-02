@@ -2,6 +2,14 @@
 
 Open **Superagent** in the DeepSeek Harness Web sidebar to supervise the agent. The panel prioritizes work that needs a person, then system health and history. This document builds on [000 Philosophy](000-philosophy.md) through [004 Prompts](004-prompts.md).
 
+## Ticket center in conversations
+
+Open **Tickets** in any conversation header to see your local Dispatcher Tickets. Pin the panel to keep chatting. Opening a Ticket or its history does not wake a Worker. The number on the left identifies the Ticket; the checklist on the right belongs to its Worker, not to the current Session. Finishing every step does not close the Ticket.
+
+The pending count is a count of individual decisions and PRs, not Tickets. Expand a Ticket to see the steps, past decisions and links to the original Dispatcher and Worker. A reply goes to that Dispatcher, even when another chat is open. Send with the button or `Cmd/Ctrl+Enter`. Escape keeps the draft. Delivery confirms receipt, not execution. If delivery fails, retry the same answer rather than sending it into a different chat.
+
+Only confirm a manual operation after performing it yourself. Accepting a delivery does not authorize merging or deployment. For PRs, check the repository, branches, commit and checks in the confirmation dialog. See [Merging](003-execution.md#merging) for how direct confirmation differs from asking an Agent to review.
+
 ## Three questions
 
 Opening the panel answers three questions, in this order:

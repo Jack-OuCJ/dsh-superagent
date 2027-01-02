@@ -14,7 +14,7 @@ export interface SourceContextDeps {
   readonly store: Pick<Store, 'settings' | 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
   readonly mayContinue?: SourceContext['tickets']['mayContinue']
   readonly outbox: Pick<Outbox, 'send'>
-  readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed' | 'recordAcceptance'>
+  readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed' | 'recordAcceptance'> & Partial<Pick<EngineForSources, 'updateItem'>>
   readonly commands: Commands
   readonly sources: SourceRegistry
   /** Throws when accessed before initial setup completes. */
@@ -30,7 +30,7 @@ export interface SourceContextDeps {
   /** Delivers into the main Session once per id without waking it; absent where no main Session runs, such as in tests. */
   mainSession?(id: string, text: string, summary: string): Promise<void>
   /** Delivers into another Session once per id, answering false when it does not exist; absent where no Sessions run, such as in tests. */
-  session?(session: string, id: string, text: string, summary: string, wake: boolean): Promise<boolean>
+  session?: SourceContext['session']
 }
 
 /**
@@ -65,6 +65,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     },
     tickets: {
       get: id => store.tickets.get(id),
+      ...kind.kind === 'local' && deps.engine.updateItem && { updateItem: deps.engine.updateItem.bind(deps.engine) },
       mayContinue: deps.mayContinue,
       open: () => store.tickets.open(),
       canDiagnoseCi: ticket => {
@@ -83,9 +84,9 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       if (!deps.mainSession) throw new Error('No main Session receives Source messages here')
       await deps.mainSession(id, text, summary)
     },
-    session: async (session, id, text, summary, wake) => {
+    session: async (session, id, text, summary, wake, authorize, accepted) => {
       if (!deps.session) throw new Error('No Session receives Source messages here')
-      return deps.session(session, id, text, summary, wake)
+      return deps.session(session, id, text, summary, wake, authorize, accepted)
     },
     report: (entry, value) => {
       if (!kind.health.includes(entry)) throw new Error(`The ${kind.kind} Source has no health entry ${entry}`)

@@ -37,6 +37,12 @@ export const DispatchSchema = z.object({
 export type Dispatch = z.infer<typeof DispatchSchema>
 /** A reply of the deployer in a Dispatcher Session: Markdown of 1–20000 characters, not blank. */
 export const ReplyTextSchema = z.string().max(20000, 'text exceeds 20000 characters').refine(text => text.trim().length > 0, 'text is empty')
+export const ItemSpecSchema = z.strictObject({
+  key: z.string().trim().min(1).max(100).describe('A stable key per decision. Reuse only for retries.'),
+  kind: z.enum(['reply', 'approval', 'manual', 'acceptance', 'choice']),
+  detail: z.string().trim().min(1).max(4000).optional().describe('Background or instructions for a personal action.'),
+  options: z.array(z.string().trim().min(1).max(200)).min(2).max(20).optional().describe('Distinct options, for choice only.'),
+}).refine(item => item.kind === 'choice' ? !!item.options && new Set(item.options).size === item.options.length : !item.options)
 
 /** The Channel of a Thread: replies go to the Dispatcher Session `session` when it is set, else to the main Session. */
 const channelOf = (thread: string, session?: string): ChannelRef =>
@@ -256,7 +262,8 @@ export function recheckDispatch(ctx: SourceContext, session: string, target: { t
  * @throws ReplyTargetError as `replyThread` does.
  */
 export async function replyLocal(ctx: SourceContext, session: string,
-  text: string, target: { thread?: string; ticket_id?: string; direct?: boolean }, id: string = randomUUID(), at = new Date().toISOString(), reviewReceipt?: string):
+  text: string, target: { thread?: string; ticket_id?: string; direct?: boolean }, id: string = randomUUID(), at = new Date().toISOString(), reviewReceipt?: string,
+  verify?: (ticket: Ticket) => { itemId: string; message: string }):
   Promise<{ trigger_id: string; thread: string; reached: string[] } | undefined> {
   const thread = replyThread(ctx, session, target)
   const tickets = threadTickets(ctx, thread, session, { id: target.direct ? target.ticket_id : undefined })
@@ -307,7 +314,18 @@ export async function replyLocal(ctx: SourceContext, session: string,
     trigger.id = key(LOCAL, session, 'review-confirmation', id)
     trigger.meta.reviewReceipt = reviewReceipt
   }
-  if (await ctx.receive(trigger) === 'filtered') return undefined
+  if (verify) {
+    // After any baseline checks, commit the answer and the single direct Trigger together. The local runtime receives synchronously.
+    ctx.atomic(() => {
+      if (!selected || !direct || !ctx.tickets.updateItem || reviewReceipt) throw new ReplyTargetError('Invalid answer target')
+      const { itemId, message } = verify(selected)
+      trigger.id = key(LOCAL, session, 'item-answer', message)
+      if (ctx.triggers.get(trigger.id)) throw new ReplyTargetError('This answer was already processed')
+      if (ctx.tickets.get(selected.id)?.answering?.some(entry => entry.item.id === itemId)) throw new ReplyTargetError('This answer is being delivered')
+      ctx.tickets.updateItem(selected.id, { answer: itemId, result: text })
+      if (ctx.receive(trigger) !== 'stored' || !ctx.triggers.reached(trigger.id).includes(selected.id)) throw new ReplyTargetError('Answer did not reach this ticket')
+    })
+  } else if (await ctx.receive(trigger) === 'filtered') return undefined
   return { trigger_id: trigger.id, thread: `${LOCAL}:${thread}`, reached: ctx.triggers.reached(trigger.id) }
 }
 
@@ -320,10 +338,11 @@ export function localText(message: OutboundMessage, summary?: string): string {
   return `dsh-superagent local dispatch ${message.kind}${ticket}${named} (thread ${message.channel.thread}${gone}):\n\n${message.text}`
 }
 /** The text a reply on the local Channel reaches its Dispatcher Session with, with how to answer it. */
-export function dispatcherText(message: OutboundMessage, title?: string): string {
+export function dispatcherText(message: OutboundMessage, title?: string, itemId?: string): string {
   const ticket = message.ticketId ? ` ${message.ticketId}` : ''
   const named = title ? ` “${title}”` : ''
   return `dsh-superagent ticket${ticket} ${message.kind} on thread ${message.channel.thread}${named}:\n\n${message.text}\n\n`
+    + (itemId ? `Relay existing item_id=${itemId} with superagent_item. ` : '')
     + `Answer it on this thread with superagent_reply (thread ${message.channel.thread}).`
 }
 
@@ -334,7 +353,7 @@ export interface LocalDelivery {
   /** Delivers into Session `session` as `SourceContext.session` does, answering false when the Session does not exist. */
   session(session: string, id: string, text: string, summary: string, wake: boolean): Promise<boolean>
   /** Read the committed ticket at delivery time, including for pending pre-upgrade messages. */
-  ticket?(id: string, session?: string): Pick<Ticket, 'ticketNumber' | 'title' | 'origin'> | undefined
+  ticket?(id: string, session?: string): Pick<Ticket, 'ticketNumber' | 'title' | 'origin' | 'items' | 'attention'> | undefined
   /** The label of Thread `key`, if it has one. */
   label?(key: string): string | undefined
 }
@@ -365,7 +384,9 @@ export function localKind(deliver: LocalDelivery): SourceKind<LocalConfig> {
         const ticket = message.ticketId ? deliver.ticket?.(message.ticketId, session) : undefined
         const created = ticket && message.kind === 'acknowledgement' && message.id === key('ack', ticket.origin.triggerId)
         const summary = ticket?.ticketNumber ? `${created ? '已创建' : ''}工单 #${ticket.ticketNumber} · ${ticket.title}` : undefined
-        if (session && await deliver.session(session, id, dispatcherText(message, summary ?? deliver.label?.(message.channel.thread)),
+        const questions = ticket?.items ?? (ticket?.attention ? [ticket.attention] : [])
+        const item = message.kind === 'reply' && questions.find(item => key('attention-reply', item.id) === message.id)
+        if (session && await deliver.session(session, id, dispatcherText(message, summary ?? deliver.label?.(message.channel.thread), item ? item.id : undefined),
           summary ?? `dsh-superagent ticket ${message.kind}`, message.kind !== 'acknowledgement')) return 'sent'
         if (session && message.sourceOnly) return 'gone'
         await deliver.main(id, localText(message, summary), summary ?? `dsh-superagent local dispatch ${message.kind}`)

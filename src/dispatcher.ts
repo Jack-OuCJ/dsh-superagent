@@ -14,11 +14,11 @@ import { z } from 'zod'
 import { ticketOfSession } from './executor/dsh.ts'
 import { parseReviewIntent, parseReviewRevocation } from './sources/review-intent.ts'
 import { messageId } from './app/delivery.ts'
-import { key, ticketStage, UserError } from './core/index.ts'
-import { pullFacts } from './sources/github-pull.ts'
+import { key, projectedItems, ticketStage, UserError, type Ticket, type TicketItem } from './core/index.ts'
+import { boundPull, pullFacts } from './sources/github-pull.ts'
 import { githubThreadAddress } from './sources/github-trigger.ts'
 import type { SourceContext, SourceHost } from './sources/host.ts'
-import { DispatchSchema, LOCAL, LOCAL_KIND, OWNER, ReplyTargetError, ReplyTextSchema, dispatchLocal, dispatchTicket, dispatcherThreads, recheckDispatch, replyLocal } from './sources/local.ts'
+import { DispatchSchema, ItemSpecSchema, LOCAL, LOCAL_KIND, OWNER, ReplyTargetError, ReplyTextSchema, dispatchLocal, dispatchTicket, dispatcherThreads, recheckDispatch, replyLocal } from './sources/local.ts'
 
 export const DISPATCHER_PRESET = 'dsh-superagent-dispatcher'
 
@@ -30,6 +30,8 @@ You are a Super Agent Dispatcher: the deployer hands work to dsh-superagent from
 - Use a one-line title and Markdown body. Preserve the deployer's words, data sources, attachments, restrictions and requested endpoint, including investigation, specification, local delivery or draft only. State only observable acceptance conditions directly implied by the request; leave missing metrics and choices open for the Worker. Keep usable screenshot and attachment references intact. If no usable reference exists, describe visible relevant details and flag the missing original.
 - Send the ticket directly with superagent_dispatch. Do not dispatch with a script or skill that posts to the dispatch endpoint: its replies would go to the main Session instead of this one.
 - Dispatch only confirms receipt of a request. Use the ticket number from acceptance onward. Relay questions, answers and results briefly in the deployer's language with 工单 #N and the actual question or link intact. For a requested code-only draft, preserve checks performed and omitted; distinguish submission from readiness.
+- Before asking a person for a decision on a ticket, register it with superagent_item. For a relay reuse its item_id from the notice or ticket status. Skip resolved items. Keep IDs internal.
+- For a chat answer to one item use superagent_reply with its ticket, item_id and the full verbatim message. If ambiguous, ask for the quoted question and an explicit decision or “答复：…” for free text. Forward panel decisions without item_id; neither approval nor acceptance is permission to merge or deploy.
 - Use superagent_dispatches for status or historical PR questions, never a reply or new dispatch. Include verification times; distinguish unknown from last known. For an in-scope follow-up use superagent_reply with direct=true and the deployer's words. Return scope changes to the Orchestrator as new dispatches.
 - For “125 号工单” use ticket_number=125. PR, Issue and review confirmation numbers are GitHub references, not ticket numbers. For a bare #125 or unclear target, ask which ticket or GitHub item before acting; never guess or broadcast.
 - A new, unrelated task is a new dispatch, not a reply. An explicit independent PR review is always a new dispatch, even for a PR developed here. Relay its score, risks, recommendation, reviewed SHA and exact confirmation instruction. Use superagent_reply on the review ticket, not the development ticket, for follow-up questions, merge confirmations, deployment requests and withdrawals. Forward the complete human message verbatim in one call, including any environment, condition or refusal. The host verifies each permission separately. Never infer consent, merge or deploy yourself.`
@@ -39,12 +41,15 @@ const NewDispatch = DispatchSchema.extend({
 })
 const ReplySchema = z.object({
   text: ReplyTextSchema.describe('The deployer\'s answer or addition, in their words.'),
+  item_id: z.string().min(1).optional().describe('For a direct human answer to one open question.'),
   direct: z.boolean().optional().describe('Defaults to true for a named ticket. Use false only for an explicit broadcast with ticket_id, never with ticket_number.'),
   thread: z.string().min(1).optional().describe('Original dispatch thread (local:…).'),
   ticket_id: z.string().min(1).optional().describe('Internal ID from a ticket message or status.'),
   ticket_number: z.int().positive().optional().describe('Explicit SuperAgent ticket number, never a PR or Issue number.'),
 }).strict()
 const ListSchema = ReplySchema.pick({ thread: true, ticket_id: true, ticket_number: true })
+const ItemSchema = ListSchema.extend({ item_id: z.string().min(1).optional(), withdraw: z.literal(true).optional(),
+  question: z.string().trim().min(1).max(1000).optional(), item: ItemSpecSchema.optional() })
 
 /** Resolve inside the calling Session only. One Ticket can be listed under several dispatches. */
 function resolveTarget(ctx: SourceContext, session: string, args: z.infer<typeof ListSchema>) {
@@ -65,6 +70,15 @@ function isTargetError(error: unknown): error is ReplyTargetError | UserError {
     && (error.code === 'dispatcherTarget' || error.code === 'dispatcherDirect' || error.code === 'dispatcherReference')
 }
 
+/** As in the center, suppress implicit review only for verified non-context PR bindings, not arbitrary follows. */
+function dispatcherItems(ctx: SourceContext, ticket: Ticket) {
+  const bound = ticket.follows?.some(follow => {
+    const pull = boundPull(ctx, ticket, follow.thread)
+    return pull && !pull.thread.context?.includes(ticket.id)
+  })
+  return projectedItems(ticket, bound)
+}
+
 async function status(host: SourceHost, session: string, args: z.infer<typeof ListSchema>) {
   const ctx = source(host)
   if (!args.thread && !args.ticket_id && args.ticket_number === undefined) return { dispatches: dispatcherThreads(ctx, session) }
@@ -75,10 +89,12 @@ async function status(host: SourceHost, session: string, args: z.infer<typeof Li
     const ticket = recheckDispatch(source(host), session, target, initial)
     const pulls = reads.map(read => read())
     const successorOf = ctx.triggers.get(ticket.origin.triggerId)?.meta.successorOf
+    const items = dispatcherItems(ctx, ticket)
     return { ticket_id: ticket.id, ...ticket.ticketNumber && { ticket_number: ticket.ticketNumber },
       title: ticket.title, state: ticket.ended ? 'ended' : 'open', ...ticketStage(ticket),
       ...ticket.ended ? { outcome: ticket.ended.outcome } : {},
       ...ticket.attention ? { question: ticket.attention.question } : {},
+      ...items.length ? { items } : {},
       updated_at: ticket.updatedAt, verified_at: new Date().toISOString(),
       ...successorOf !== undefined ? { successor_of: successorOf } : {}, pulls }
   } catch (error) {
@@ -132,6 +148,62 @@ function reviewReply(context: SourceContext, agent: Agent | undefined, text: str
   return { id: user.data.id, at: new Date(user.time).toISOString(), receipt: published.get(notice.data.id) }
 }
 
+function addresses(item: TicketItem, body: string, single: boolean) {
+  const question = item.question.trim()
+  const quoted = body.replace(/^>\s*/, '')
+  const direct = quoted.startsWith(question) && (/[?？]$/.test(question) || /^[\s:：]/.test(quoted.slice(question.length)))
+  const answer = direct ? quoted.slice(question.length).replace(/^[\s:：,，]+/, '') : body
+  // A quote selects a question, not a decision. For arbitrary prose require an explicit answer marker.
+  if (!answer || !direct && !single || /[?？]|没决定|未决定|等等|等我确认|再想想|暂缓|not yet|undecided|hold off/i.test(answer)) return false
+  if (item.kind === 'manual') return /^(?:我已完成|已完成|done)[。.!！]?$/i.test(answer)
+  if (item.kind === 'approval' || item.kind === 'acceptance') {
+    // A decision must stand alone or carry an explicit condition/instruction, not merely start a sentence.
+    const parts = /^([^\s。.!！,，;；:：]+)(?:[，,；;:：]\s*(.+))?[。.!！]?$/u.exec(answer)
+    if (!parts) return false
+    const decision = parts[1]!, condition = parts[2]
+    const valid = item.kind === 'approval' ? /^(?:批准|拒绝|同意|不同意|approve|reject)$/i : /^(?:验收通过|要求修改|accept|revise)$/i
+    if (!valid.test(decision)) return false
+    if (!condition) return true
+    return /^(?:但(?:仅|只|先|必须)|仅限|只限|前提是|条件是|请|保留现有|维持现有|only if |provided |please )\S/iu.test(condition)
+      && !/(?:批准|拒绝|同意|验收通过|要求修改|\b(?:approve|reject|accept|revise)\b)/iu.test(condition)
+  }
+  if (/^(?:答复|答案|回答|answer)\s*[:：]\s*\S/i.test(answer)) return true
+  if (item.kind === 'choice') {
+    const choice = answer.replace(/^(?:我选|选择|保留|改成)\s*/, '').replace(/[。.!！]$/, '')
+    if (item.options?.includes(answer) || item.options?.includes(choice)) return true
+  }
+  // Accept a complete, typed value even when it differs from the suggestions. Avoid inferring
+  // decisions from prose that merely begins with an imperative verb.
+  if (/方案|plan|option/i.test(question)) return /^(?:(?:选择|采用|用)方案\s*|(?:choose|use) (?:plan|option) )(?:[a-z]|\d+)[。.!！]?$/i.test(answer)
+  return /保留|retention|keep/i.test(question)
+    && /^(?:保留\s*\d+\s*(?:天|周|个月|年|小时|分钟)|keep\s+\d+\s+(?:days?|weeks?|months?|years?|hours?|minutes?))[。.!！]?$/i.test(answer)
+}
+
+/** Match the latest human event, not the model's paraphrase or a plugin notice. A selector cannot disambiguate a human answer. */
+function chatAnswer(ctx: SourceContext, agent: Agent | undefined, session: string, ticket: Ticket, itemId: string, text: string) {
+  const invalid = new ReplyTargetError('请在原对话引用一个待办问题并明确答复，或刷新查看处理记录。')
+  if (agent?.id !== session || ticket.ended) throw invalid
+  const user = agent.session.snapshotEvents().filter(event => event.type === 'user/message').findLast(event => event.data.source.kind === 'user')
+  if (!user?.data.id || user.data.content.length !== 1 || user.data.content[0]?.type !== 'text' || user.data.content[0].text !== text) throw invalid
+  const named = /^(?:工单|ticket)\s*#?\s*(\d+)[\s:：,，]+/i.exec(text.trim())
+  const body = text.trim().slice(named?.[0].length ?? 0)
+  const ids = new Set(dispatcherThreads(ctx, session).flatMap(thread => thread.tickets.map(row => row.ticket_id)))
+  // Another answer, withdrawal, or a replaced transient reason must not retroactively make a bare decision unique.
+  let changed = false
+  const pending = [...ids].flatMap(id => {
+    const current = ctx.tickets.get(id)
+    if (!current || named && String(current.ticketNumber) !== named[1]) return []
+    if (Date.parse(current.updatedAt) > user.time) changed = true
+    return dispatcherItems(ctx, current).filter(item => !item.resolvedAt || Date.parse(item.resolvedAt) >= user.time).map(item => ({ id, item }))
+  })
+  const matched = pending.filter(({ item }) => !item.resolvedAt && addresses(item, body, !changed && pending.length === 1))
+  const match = matched[0]
+  if (matched.length !== 1 || match?.id !== ticket.id || match.item.id !== itemId
+    || !(user.time >= Date.parse(match.item.createdAt ?? ticket.updatedAt))
+    || pending.some(({ item }) => item.id !== itemId && body.includes(item.question))) throw invalid
+  return { itemId, message: user.data.id }
+}
+
 /** Text can veto a guessed target, never select one. Review syntax is not proof of consent. */
 function checkedReplyTarget(ctx: SourceContext, session: string, args: z.infer<typeof ReplySchema>) {
   const { ticket_id, ticket_number, thread, direct, text } = args
@@ -176,14 +248,16 @@ export function dispatcherTools(host: SourceHost) {
         return { trigger_id: triggerId, thread: `${LOCAL}:${thread}`, note: 'Its replies come back to this Session; continue it with superagent_reply on this thread.' }
       } },
     { name: 'superagent_reply', schema: ReplySchema,
-      description: 'Pass an unambiguous follow-up to this Session\'s Ticket. Name the ticket_number or ticket_id on shared threads. Without a target only a single dispatch is eligible.',
+      description: 'Pass a follow-up to this Session’s Ticket. For a chat decision use item_id with the full human message and ticket_number or ticket_id. Panel decisions are already recorded; forward without item_id.',
       run: async (session: string, args: z.infer<typeof ReplySchema>, agent?: Agent) => {
         const context = source(host)
         let sent
         try {
           const target = checkedReplyTarget(context, session, args)
           const proof = agent?.id === session ? reviewReply(context, agent, args.text) : undefined
-          sent = await replyLocal(context, session, args.text, { ...target, direct: args.direct ?? !!target.ticket_id }, proof?.id, proof?.at, proof?.receipt)
+          if (args.item_id && (!target.ticket_id || args.direct === false || proof)) throw new ReplyTargetError('Name one ticket for a direct decision, separate from review confirmation')
+          const verify = args.item_id ? (ticket: Ticket) => chatAnswer(source(host), agent, session, ticket, args.item_id!, args.text) : undefined
+          sent = await replyLocal(context, session, args.text, { ...target, direct: args.direct ?? !!target.ticket_id }, proof?.id, proof?.at, proof?.receipt, verify)
         } catch (error) {
           if (!isTargetError(error)) throw error
           const successor = error instanceof ReplyTargetError && error.successorOf
@@ -198,6 +272,21 @@ export function dispatcherTools(host: SourceHost) {
     { name: 'superagent_dispatches', schema: ListSchema,
       description: 'List this Session\'s dispatches, newest first. Name a ticket_number, ticket_id or thread for read-only status and historical PRs with verification times.',
       run: (session: string, args: z.infer<typeof ListSchema> = {}) => status(host, session, args) },
+    { name: 'superagent_item', schema: ItemSchema,
+      description: 'Register one new decision (question + item), check a relay (item_id) or withdraw an obsolete question (item_id + withdraw).',
+      run: (session: string, args: z.infer<typeof ItemSchema>) => {
+        const ctx = source(host)
+        const ticket = dispatchTicket(ctx, session, resolveTarget(ctx, session, args))
+        if (!ctx.tickets.updateItem) throw new Error('Dispatcher items unavailable')
+        if (!args.item_id && args.question && args.item && !args.withdraw) {
+          return { item: ctx.tickets.updateItem(ticket.id, { question: args.question, item: args.item }) }
+        }
+        if (!args.item_id || args.question || args.item) throw new Error('Specify either item_id or question + item')
+        if (args.withdraw) return { item: ctx.tickets.updateItem(ticket.id, { withdraw: args.item_id }) }
+        const item = dispatcherItems(ctx, ticket).find(item => item.id === args.item_id)
+        if (!item) throw new Error('Unknown ticket item')
+        return { item }
+      } },
   ] as const
 }
 

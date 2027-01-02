@@ -15,6 +15,8 @@ export interface EngineOptions {
   outbox: Outbox
   /** Explains why the original target of an already-queued candidate can no longer execute work. */
   acceptUnavailable?: (trigger: Trigger) => Reason | undefined
+  /** The Source owns its reply address and determines whether it is a Dispatcher. */
+  dispatcherOf?: (trigger?: Trigger) => string | undefined
   /** Recognize explicit replies to a review on a shared development thread. Never grants authority. */
   reviewReply?: (ticket: Ticket, trigger: Trigger) => boolean
   /** Records separately handled release requests in the same transaction as the input. */

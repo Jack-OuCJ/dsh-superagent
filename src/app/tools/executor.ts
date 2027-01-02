@@ -7,6 +7,7 @@ import { checkedImText, IM_WORDS, sameName } from '../../infra/text.ts'
 import { chooseExecutionRepository, claimPull, readPull, settleClosedPull, threadInScope, ticketScopeOf, type Pull } from '../../sources/github-pull.ts'
 import { githubThreadAddress, SOURCE } from '../../sources/github-trigger.ts'
 import type { SourceContext } from '../../sources/host.ts'
+import { ItemSpecSchema } from '../../sources/local.ts'
 import { legacyCorrection, pendingConfirmation, registerPendingPull } from '../../watchdog/pull.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
@@ -166,7 +167,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         acceptance: AcceptanceUpdateSchema.optional().describe('Explicit development only. Per item: canonical owner/name + pr_number or registered local name + relative artifact path + SHA-256. Omit outer repository. Seal complete lists (implicit on ready). Verify exact SHA and item revision. For confirmed changes put the full verbatim follow-up in change.requirement with trigger and prior revision. Re-read before writes; notify affected delegates.'),
         summary: z.string().min(1),
         ...ticket.review ? { review: ReviewSchema.optional().describe('Publish an independent review with state=ready and pr_number. Keep the full report and JSON in summary.') } : {},
-        human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
+        human_action: z.string().trim().min(1).max(1000).nullish().describe('One short question needing a person, also during progress.'),
+        item: ItemSpecSchema.optional().describe('Pair with each Dispatcher human_action. Separate keys stay pending through null, ready and handoff. Use manual for a personal action; read ticket/<id> for answers.'),
+        withdraw_item_id: z.string().min(1).optional().describe('Dispatcher ticket only: withdraw this obsolete question instead of asking one.'),
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(host.github.deployment.githubVerificationPending
           ? 'Unavailable until GitHub setup verifies the account and repository.'
@@ -223,6 +226,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           confirm?.()
           if (previous) return { reported: true, notification: 'source', status: previous.status, reused: true }
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+            ...args.item && { item: args.item }, ...args.withdraw_item_id && { withdraw: args.withdraw_item_id },
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)

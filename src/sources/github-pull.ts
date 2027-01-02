@@ -10,6 +10,7 @@ import { githubLocation, githubPage, githubRepositoryScope, githubThread, github
   SOURCE, UserSchema, type GithubRepositories, type GithubScope } from './github-trigger.ts'
 import type { SourceContext } from './host.ts'
 import type { GithubConfig } from './github.ts'
+export { panelMergeNotice } from './github-center.ts'
 
 const PullSchema = z.looseObject({
   title: z.string().optional(), state: z.string(), html_url: z.string(), user: UserSchema,
@@ -164,7 +165,7 @@ export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, ref: string): bo
  * Like `ticketBranch`, except that a branch another ticket records as its own belongs to that ticket alone, even after it ended,
  * so a reopened PR from it never goes to a ticket whose name only matches its last segment.
  */
-const ownsBranch = (ctx: Pick<SourceContext, 'tickets'>, ticket: Pick<Ticket, 'id' | 'execution'>, ref: string): boolean => {
+export const ownsBranch = (ctx: Pick<SourceContext, 'tickets'>, ticket: Pick<Ticket, 'id' | 'execution'>, ref: string): boolean => {
   if (!ticketBranch(ticket, ref)) return false
   if (ref === ticket.execution?.branch) return true
   const owner = ctx.tickets.branchOwner(ref)
@@ -194,11 +195,14 @@ function observation(ctx: SourceContext, pr: Pull, scope: GithubScope) {
 /** A shared PR's query cache and CI version must advance together, even on a review-only report. */
 function observedHead(ctx: SourceContext, pr: Pull, scope: GithubScope) {
   const verifiedPull = observation(ctx, pr, scope)
-  return { verifiedPull, headSha: verifiedPull?.state === 'open' ? verifiedPull.head_sha : undefined }
+  const mergedBy = pr.merged && UserSchema.safeParse(pr.merged_by).data?.login
+  if (verifiedPull && mergedBy) return { verifiedPull: { ...verifiedPull, mergedBy }, headSha: undefined }
+  return { verifiedPull, headSha: verifiedPull?.state === 'open' ? verifiedPull.head_sha : undefined,
+    pullDraft: verifiedPull?.state === 'open' ? pr.draft : undefined }
 }
 
 /** Only a bound, still configured PR can be queried. A bare legacy key alone is not repository evidence. */
-function boundPull(ctx: SourceContext, ticket: Ticket, key: string) {
+export function boundPull(ctx: SourceContext, ticket: Ticket, key: string) {
   const thread = ctx.threads.get(key)
   const config = ctx.config<GithubConfig>(SOURCE)
   if (!config || !ctx.configured() || !thread || thread.meta.isPr === false
@@ -212,7 +216,7 @@ function boundPull(ctx: SourceContext, ticket: Ticket, key: string) {
   const names = scope.legacyKeys ? [config.repository] : config.additionalRepositories.map(item => item.repository)
   if (!names.some(name => githubRepositoryScope(ctx.deployment, name)?.repository === scope.repository)) return
   const prior = Observation.safeParse(thread.meta.verifiedPull).data
-  return { scope, number: target.number, ttl: config.pollSeconds * 1000,
+  return { scope, thread, number: target.number, ttl: config.pollSeconds * 1000,
     prior: prior?.repository === scope.repository && prior.number === target.number ? prior : undefined }
 }
 
@@ -380,28 +384,38 @@ export function settleClosedPull(ctx: SourceContext, pr: Pull): void {
     }
   })
 }
+/** Commit only terminal GitHub facts. Unlike polling an open PR, this cannot bind another branch. */
+export function recordPanelMerge(ctx: SourceContext, pr: Pull): void {
+  const scope = scopeOf(ctx)
+  if (!pr.merged || !pullInScope(ctx, pr, scope)) throw new Error('无法核实合入结果')
+  ctx.threads.patch(threadKey(githubThread(pr.number, scope)), observedHead(ctx, pr, scope))
+  settleClosedPull(ctx, pr)
+}
 /**
  * Builds idempotent outbound notices for IM conversations when a ticket ends with its PR (selecting the last-closed PR it
  * opened, else the last one it followed). The notice language follows the ticket's source request: Chinese when it contains
  * Han characters and no kana, otherwise English.
  */
 export function pullEndNotices(ticket: Ticket, request: string, repository: string,
-  storedRepository: (thread: string) => string | undefined = () => undefined, origins: Trigger[] = []): OutboundMessage[] {
+  storedRepository: (thread: string) => string | undefined = () => undefined, origins: Trigger[] = [],
+  viaPanel: (thread: string, session: string) => boolean = () => false): OutboundMessage[] {
   const outcome = ticket.ended?.outcome
+  const follows = (ticket.follows ?? []).filter(item => item.closed && githubThreadAddress(item.thread))
+  const latest = (items: Follow[]) => items.sort((a, b) => a.closed!.at.localeCompare(b.closed!.at)).at(-1)
+  const follow = latest(follows.filter(item => item.own)) ?? latest(follows)
+  const panel = (channel: OutboundMessage['channel']) => follow?.closed?.outcome === 'merged' && channel.source === 'local'
+    && !!channel.address.session && viaPanel(follow.thread, channel.address.session)
   if (ticket.acceptance) {
     const origin = origins.find(trigger => trigger.id === ticket.origin.triggerId)
     const channel = origin?.channel
     if (outcome !== 'completed' || ticket.acceptance.status !== 'met' || !channel || channel.source === SOURCE
-      || ticket.assignments.at(-1)?.report?.state === 'ready') return []
+      || ticket.assignments.at(-1)?.report?.state === 'ready' || panel(channel)) return []
     const links = ticket.acceptance.items.flatMap(({ required, status, pull }) => required !== false && status === 'met' && pull?.state === 'merged'
       ? [`[${pull.repository}#${pull.number}](${githubPage(pull.repository, pull.number, true)})`] : [])
     if (!links.length) return []
     const text = /\p{Script=Han}/u.test(request) ? `必要交付已达标，已合并：${links.join('、')}。` : `Required deliveries accepted. Merged: ${links.join(', ')}.`
     return [{ id: key('delivery-completed', ticket.id, ...links), channel, text, kind: 'notice', ticketId: ticket.id }]
   }
-  const follows = (ticket.follows ?? []).filter(item => item.closed && githubThreadAddress(item.thread))
-  const latest = (items: Follow[]) => items.sort((a, b) => a.closed!.at.localeCompare(b.closed!.at)).at(-1)
-  const follow = latest(follows.filter(item => item.own)) ?? latest(follows)
   if ((outcome !== 'merged' && outcome !== 'closed') || !follow) return []
   const { number, repository: qualifiedRepo } = githubThreadAddress(follow.thread)!
   const owner = storedRepository(follow.thread) ?? qualifiedRepo ?? repository
@@ -413,7 +427,7 @@ export function pullEndNotices(ticket: Ticket, request: string, repository: stri
     ? outcome === 'merged' ? `[PR #${number}](${url}) 已合并。` : `[PR #${number}](${url}) 已关闭，未合并。`
     : outcome === 'merged' ? `[PR #${number}](${url}) has merged.` : `[PR #${number}](${url}) was closed without merging.`
   // GitHub timelines and linked issues already show the merge or closure, so GitHub channels are skipped.
-  return ticket.channels.filter(channel => channel.source !== SOURCE).map(channel => {
+  return ticket.channels.filter(channel => channel.source !== SOURCE && !panel(channel)).map(channel => {
     // Deduplicate on the conversation, not the individual dispatch or reply. Keep the actual reply address intact.
     const { session, chatId, messageId } = channel.address
     const root = channel.source === 'feishu' && origins.find(origin => origin.meta.messageId === messageId && origin.meta.chatId === chatId)?.meta.rootId

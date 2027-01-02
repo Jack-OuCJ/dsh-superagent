@@ -9,6 +9,7 @@ import { join, resolve, sep } from 'node:path'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
 import { ticketCard } from '../src/app/cards.ts'
+import { answerItem, centerItems } from '../src/app/center-items.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { key, USER_ERRORS } from '../src/core/index.ts'
 import { observePull } from '../src/sources/github-pull.ts'
@@ -45,7 +46,7 @@ async function dispatcher(id: string) {
     expect(snapshotJsonValue(result), `${name}: value is not lossless JSON`).toBeDefined()
     return result
   }
-  return { id, agent, sections, tools, dispatch: call('superagent_dispatch'), reply: call('superagent_reply'), list: call('superagent_dispatches'),
+  return { id, agent, sections, tools, dispatch: call('superagent_dispatch'), reply: call('superagent_reply'), list: call('superagent_dispatches'), item: call('superagent_item'),
     /** The texts of the ticket messages that woke the Session. */
     woken: () => h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === id && call.mode === 'queue').map(call => call.text),
     /** The texts put into its history without waking it. */
@@ -74,7 +75,341 @@ async function ask(ticket: { ticketId: string; worker: string }, question: strin
   await h.runtime.sendReplies()
 }
 
-it('exposes only dispatch, reply and read-only status; loading the preset or asking for status starts no work', async () => {
+it('retains two Worker questions through a Dispatcher relay and restart', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  await ask(t, 'Enable logging?')
+  await ask(t, 'How many days?')
+  const target = { ticket_id: t.ticketId }
+  const questions = [{ question: 'Enable logging?' }, { question: 'How many days?' }]
+  const status = await a.list(target)
+  expect(status.items).toMatchObject(questions)
+  const [first, second] = status.items as { id: string }[]
+  expect(first!.id).not.toEqual(second!.id)
+  expect(a.woken()[0]).toContain(first!.id)
+  expect(await a.item({ ...target, item_id: first!.id })).toMatchObject({ item: first })
+  await h.restart(); await installLocal()
+  const reopened = await dispatcher('dispatcher-a')
+  expect((await reopened.list(target)).items).toEqual(status.items)
+})
+
+it('routes equal Worker questions by immutable item ID, never by whichever was asked last', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Two environments')
+  const target = { ticket_id: t.ticketId }, question = 'Switch now?'
+  for (const key of ['east', 'west']) await h.runTool(t.worker, 'orchestrator_report', {
+    state: 'progress', summary: key, human_action: question, item: { key, kind: 'approval', detail: key },
+  })
+  const { items } = await a.list(target) as { items: { id: string; detail: string }[] }
+  const relay = (item_id?: string) => h.runTool(h.runtime.masterId, 'orchestrator_reply', {
+    ...target, purpose: 'attention', human_action: question, text: question, ...item_id && { item_id },
+  })
+  await expect(relay()).rejects.toThrow()
+  for (const item of items) expect(await relay(item.id)).toEqual({ status: 'sent' })
+  expect(a.woken()).toEqual(items.map(item => expect.stringContaining(`item_id=${item.id}`)))
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  await answerItem(h.runtime.context(LOCAL_KIND), read(), a.id, { itemId: items[0]!.id, decision: 'approve' }, read)
+  expect(a.woken().at(-1)).toContain('east')
+  expect(a.woken().at(-1)).not.toContain('west')
+})
+
+it('records distinct decisions with identical wording and preserves a withdrawal across duplicate reports', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  const target = { ticket_id: t.ticketId }, question = 'Continue?'
+  const report = { state: 'blocked', summary: 'Check logs', human_action: question,
+    item: { key: 'logs', kind: 'manual', detail: 'Check the log directory' } }
+  const askAgain = () => h.runTool(t.worker, 'orchestrator_report', report)
+  await askAgain()
+  const request = { ...target, question, item: { key: 'enable', kind: 'approval' } }
+  await a.item(request); await a.item(request)
+  const read = async () => (await a.list(target)).items as { id: string; resolvedAt?: string }[]
+  const items = await read()
+  expect(items).toMatchObject([{ kind: 'manual', detail: 'Check the log directory' }, { kind: 'approval' }])
+  const first = items[0]!.id
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'progress', summary: 'No longer needed', withdraw_item_id: first })
+  await expect(askAgain()).rejects.toThrow()
+  expect(await read()).toMatchObject([{ id: first, withdrawn: true, resolvedAt: expect.any(String) }, items[1]])
+  await a.item({ ...target, item_id: items[1]!.id, withdraw: true })
+  expect((await read()).every(item => item.resolvedAt)).toBe(true)
+})
+
+it('delivers two answers once to the original Dispatcher; offline keeps them pending and manual completion is explicit', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), b = await dispatcher('dispatcher-b'), t = await dispatched(a, 'Retention')
+  const target = { ticket_id: t.ticketId }
+  await a.item({ ...target, question: 'Enable logging?', item: { key: 'logs', kind: 'approval' } })
+  await a.item({ ...target, question: 'Check logs', item: { key: 'verify', kind: 'manual', detail: 'Open the folder' } })
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const ticket = read(), [first, second] = centerItems(ticket, false)
+  const ctx = h.runtime.context(LOCAL_KIND)
+  const approval = { itemId: first!.id, decision: 'approve', text: '  保留 14 天\n仅限本地。  ' }
+  const send = () => answerItem(ctx, ticket, a.id, approval, read)
+  const delivery = vi.spyOn(ctx, 'session').mockResolvedValueOnce(false)
+  await expect(send()).rejects.toThrow(/未送达/)
+  expect(centerItems(read(), false).filter(item => !item.resolvedAt)).toHaveLength(2)
+  const results = await Promise.allSettled([send(), send()])
+  expect(results.filter(x => x.status === 'fulfilled')).toHaveLength(1)
+  expect(delivery).toHaveBeenCalledTimes(2)
+  expect(delivery.mock.calls[0]![1]).toBe(delivery.mock.calls[1]![1])
+  expect(a.woken()).toHaveLength(1)
+  for (const part of ['工单 #1', first!.id, 'Enable logging?', '批准', approval.text]) expect(a.woken()[0]).toContain(part)
+  expect(centerItems(read(), false).filter(item => !item.resolvedAt)).toEqual([second])
+  await expect(send()).rejects.toThrow()
+  for (const decision of ['approve', undefined]) {
+    await expect(answerItem(ctx, ticket, a.id, { itemId: second!.id, decision, text: 'OK' }, read)).rejects.toThrow()
+  }
+  await answerItem(ctx, ticket, a.id, { itemId: second!.id, decision: 'done' }, read)
+  expect(a.woken()).toHaveLength(2)
+  expect(b.woken()).toEqual([])
+  expect(mainInjected()).toEqual([])
+  await h.restart(); await installLocal()
+  expect(centerItems(read(), false)).toMatchObject([{ result: expect.stringContaining(approval.text) }, { result: expect.stringContaining('已完成') }])
+})
+
+it('requires a fresh verbatim human answer tied to exactly one decision, never an agent claim or stale panel click', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  const target = { ticket_id: t.ticketId }
+  await a.item({ ...target, question: '启用日志吗？', item: { key: 'logs', kind: 'approval' } })
+  await a.item({ ...target, question: '旧版本备份保留多久？', item: { key: 'days', kind: 'choice', options: ['7 天', '30 天'] } })
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const ticket = read(), [first, second] = centerItems(ticket, false)
+  h.deliveries.mockClear() // Exclude the initial Worker assignment, before any attempted answers.
+  const message = (text: string, kind = 'user', time = Date.now() + 1) => {
+    const { session } = a.agent as typeof a.agent & { session: { snapshotEvents(): unknown[] } }
+    vi.spyOn(session, 'snapshotEvents').mockReturnValue([{ type: 'user/message', seq: 1, time,
+      data: { id: text, source: { kind }, content: [{ type: 'text', text }] } }])
+  }
+  const text = '工单 #1：旧版本备份保留多久？保留 14 天。'
+  const answer = (body = text) => a.reply({ ...target, item_id: second!.id, text: body })
+  for (const bad of [() => message(text, 'dsh-superagent'), () => message(text, 'user', 1), () => message('保留 7 天')]) {
+    bad(); expect(await answer()).toHaveProperty('refused')
+  }
+  message('可以'); expect(await answer('可以')).toHaveProperty('refused')
+  expect(centerItems(read(), false)).toEqual([first, second])
+  message(text)
+  expect(await answer()).toHaveProperty('trigger_id')
+  expect(await answer()).toHaveProperty('refused')
+  await h.runtime.idle()
+  expect(h.relays(t.worker).map(message => message.text)).toEqual([text])
+  const source = h.runtime.context(LOCAL_KIND)
+  await expect(answerItem(source, ticket, a.id, { itemId: second!.id, decision: '7 天' }, read)).rejects.toThrow()
+  expect(a.woken()).toEqual([])
+  expect(centerItems(read(), false)).toMatchObject([first, { id: second!.id, result: text }])
+  message('批准')
+  expect(await a.reply({ ...target, text: '批准', item_id: first!.id })).toHaveProperty('trigger_id')
+  expect(centerItems(read(), false).every(item => item.resolvedAt)).toBe(true)
+})
+
+function humanAnswer(a: Dispatcher, ticket_id: string, item_id: string, text: string, time = Date.now() + 1) {
+  const { session } = a.agent as typeof a.agent & { session: { snapshotEvents(): unknown[] } }
+  vi.spyOn(session, 'snapshotEvents').mockReturnValue([{ type: 'user/message', seq: 1, time,
+    data: { id: `${time}:${text}`, source: { kind: 'user' }, content: [{ type: 'text', text }] } }])
+  return a.reply({ ticket_id, item_id, text })
+}
+
+it.each([
+  ['approval', '切换吗？', '批准，但只限东区。'],
+  ['approval', '切换吗？', '切换吗？拒绝，保留现有服务。'],
+  ['acceptance', '验收吗？', '要求修改：请补测。'],
+  ['reply', '保留几天？', '保留 14 天'],
+])('does not turn a quote into a %s decision; accepts an explicit answer: %s %s', async (kind, question, decision) => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  await a.item({ ticket_id: t.ticketId, question, item: { key: 'target', kind } })
+  const read = () => centerItems(h.runtime.store.tickets.get(t.ticketId)!, false)[0]!
+  const respond = (text: string) => humanAnswer(a, t.ticketId, read().id, text)
+  h.deliveries.mockClear()
+  for (const hold of ['我还没决定，先等等', '先别处理，等我确认', '请详细解释。', '我再想想。',
+    '保留意见，稍后再答复。', '批准，还是拒绝，我还没想好。', '使用哪种方式我还在考虑。', '验收通过，还是要求修改。']) {
+    expect(await respond(`> ${question}\n${hold}`)).toHaveProperty('refused')
+  }
+  expect(read().resolvedAt).toBeUndefined()
+  await h.runtime.idle()
+  expect(h.relays(t.worker)).toEqual([])
+  expect(await respond(decision)).toHaveProperty('trigger_id')
+  expect(read().result).toBe(decision)
+})
+
+it('does not reinterpret an ambiguous chat message after another decision disappears', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  for (const key of ['east', 'west']) await a.item({ ticket_id: t.ticketId, question: `切到 ${key} 吗？`, item: { key, kind: 'approval' } })
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const [east, west] = centerItems(read(), false)
+  const time = Date.now()
+  const replay = () => humanAnswer(a, t.ticketId, east!.id, '批准', time)
+  h.deliveries.mockClear()
+  expect(await replay()).toHaveProperty('refused')
+  await a.item({ ticket_id: t.ticketId, item_id: west!.id, withdraw: true })
+  expect(await replay()).toHaveProperty('refused')
+  expect(centerItems(read(), false)[0]?.resolvedAt).toBeUndefined()
+  expect(h.relays(t.worker)).toEqual([])
+  const fresh = '批准，但先别上线。'
+  expect(await humanAnswer(a, t.ticketId, east!.id, fresh)).toHaveProperty('trigger_id')
+  expect(centerItems(read(), false)[0]?.result).toBe(fresh)
+})
+
+it('reuses a pre-upgrade attention ID when the same old Worker report arrives again', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const attention = { id: 'old-attention', question: 'Which plan?' }
+  h.runtime.store.tickets.save({ ...read(), attention })
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'progress', summary: 'Ask', human_action: attention.question })
+  expect(centerItems(read(), false)).toMatchObject([attention])
+})
+
+it('expires a retry request alone, keeping the original decision and its channel identity', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  await ask(t, '保留几天？')
+  const original = read().attention!
+  h.runtime.engine.report(t.ticketId, { state: 'failed', summary: 'Offline', question: '重试吗？', retryRequested: true })
+  expect(centerItems(read(), false).map(item => item.question)).toEqual(['保留几天？', '重试吗？'])
+  const retried = h.runtime.engine.retryTicket(t.ticketId)
+  expect(retried.attention).toEqual(original)
+  expect(centerItems(retried, false).filter(item => !item.resolvedAt)).toMatchObject([{ id: original.id }])
+})
+
+it('rechecks before enqueue, fences a lost receipt and concurrent chat, then retries the original revision request only once', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  await a.item({ ticket_id: t.ticketId, question: '验收吗？', item: { key: 'accept', kind: 'acceptance' } })
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const ticket = read(), itemId = centerItems(ticket, false)[0]!.id
+  const ctx = h.runtime.context(LOCAL_KIND), deliver = ctx.session
+  const answer = { itemId, decision: 'revise', text: '请改成 14 天。' }
+  const submit = (decision = answer.decision, check = read) => answerItem(ctx, ticket, a.id, { ...answer, decision }, check)
+  let allowed = true
+  const denied = submit('accept', () => { if (!allowed) throw new Error('revoked'); return read() })
+  allowed = false
+  await expect(denied).rejects.toThrow(/revoked/)
+  expect(a.woken()).toEqual([])
+  const post = vi.spyOn(ctx, 'session').mockImplementationOnce(async (...args) => {
+    await deliver(...args)
+    throw new Error('lost receipt')
+  })
+  const first = submit()
+  const { session } = a.agent as typeof a.agent & { session: { snapshotEvents(): unknown[] } }
+  vi.spyOn(session, 'snapshotEvents').mockReturnValue([{ type: 'user/message', seq: 1, time: Date.now() + 1,
+    data: { id: 'competing', source: { kind: 'user' }, content: [{ type: 'text', text: '验收通过' }] } }])
+  expect(await a.reply({ ticket_id: t.ticketId, item_id: itemId, text: '验收通过' })).toHaveProperty('refused')
+  await expect(first).rejects.toThrow(/结果未知/)
+  expect(centerItems(read(), false)[0]?.resolvedAt).toBeUndefined()
+  expect(centerItems(read(), false)[0]?.retry).toEqual({ decision: 'revise', text: '请改成 14 天。' })
+  await expect(answerItem(ctx, ticket, a.id, { itemId, text: '要求修改\n请改成 14 天。' }, read)).rejects.toThrow(/原答复/)
+  post.mockResolvedValueOnce(false)
+  await expect(submit()).rejects.toThrow()
+  await expect(submit('accept')).rejects.toThrow()
+  await submit()
+  expect(a.woken()).toEqual([expect.stringContaining('要求修改\n请改成 14 天。')])
+  expect(centerItems(read(), false)[0]?.result).toBe('要求修改\n请改成 14 天。')
+})
+
+it.each(['blocked', 'failed'])('keeps an uncertain %s answer recoverable after ready and restart, with one message ID', async state => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  await h.runTool(t.worker, 'orchestrator_report', { state, summary: 'Restore access' })
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const [item] = centerItems(read(), false)
+  const original = { text: '  仅开放临时权限\n保留 14 天。  ' }
+  const ctx = h.runtime.context(LOCAL_KIND), deliver = ctx.session
+  const first = vi.spyOn(ctx, 'session').mockImplementationOnce(async (...args) => {
+    await deliver(...args)
+    throw new Error('lost receipt')
+  })
+  await expect(answerItem(ctx, read(), a.id, { itemId: item!.id, ...original }, read)).rejects.toThrow(/结果未知/)
+  expect(a.woken()).toEqual([expect.stringContaining(original.text)])
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  expect(read().ended).toBeUndefined()
+  expect(centerItems(read(), false)).toMatchObject([{ ...item, retry: original }])
+  await h.restart(); await installLocal()
+  const reopened = await dispatcher(a.id)
+  const [retry] = centerItems(read(), false)
+  expect(retry).toEqual({ ...item, retry: original })
+  expect(JSON.stringify(await reopened.list({ ticket_id: t.ticketId }))).not.toContain('仅开放临时权限')
+  const next = h.runtime.context(LOCAL_KIND)
+  // Rehydrate the isolated DSH inbox; exercise the actual at-most-once delivery path on retry.
+  reopened.agent.inbox.nextTurn.push(...a.agent.inbox.nextTurn)
+  const redelivery = vi.spyOn(next, 'session')
+  await expect(answerItem(next, read(), a.id, { itemId: item!.id, text: original.text.trim() }, read)).rejects.toThrow()
+  await answerItem(next, read(), a.id, { itemId: retry!.id, ...retry!.retry }, read)
+  expect(redelivery).toHaveBeenCalledTimes(1)
+  expect(redelivery.mock.calls[0]!.slice(0, 5)).toEqual(first.mock.calls[0]!.slice(0, 5))
+  expect(reopened.woken()).toEqual([])
+  expect(centerItems(read(), false)).toEqual([{ ...item, result: original.text, resolvedAt: expect.any(String) }])
+  expect(read().answering).toEqual([])
+  expect(read().ended?.outcome).toBe('completed')
+})
+
+it.each(['input', 'report', 'decision'])('does not settle an older ready report after a new %s while waiting for a receipt', async change => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'blocked', summary: 'Check access' })
+  const ctx = h.runtime.context(LOCAL_KIND), deliver = ctx.session
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const itemId = centerItems(read(), false)[0]!.id
+  const submit = () => answerItem(ctx, read(), a.id, { itemId, text: 'Access restored' }, read)
+  vi.spyOn(ctx, 'session').mockImplementationOnce(async (...args) => { await deliver(...args); throw new Error('lost') })
+  await expect(submit()).rejects.toThrow(/结果未知/)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  if (change === 'input') h.runtime.engine.note(t.ticketId, 'Check the new requirements')
+  if (change === 'report') await h.runTool(t.worker, 'orchestrator_report', { state: 'progress', summary: 'Rechecking' })
+  if (change === 'decision') await a.item({ ticket_id: t.ticketId, question: 'One more?', item: { key: 'other', kind: 'approval' } })
+  await submit()
+  expect(read().ended).toBeUndefined()
+  expect(read().answering).toEqual([])
+  expect(a.woken()).toHaveLength(1)
+})
+
+it.each([true, false])('STD-08: a revision request survives delayed settlement, old receipt first: %s', async oldFirst => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  const ctx = h.runtime.context(LOCAL_KIND), deliver = ctx.session
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'blocked', summary: 'Check access' })
+  const itemId = centerItems(read(), false)[0]!.id
+  const restore = () => answerItem(ctx, read(), a.id, { itemId, text: 'Access restored' }, read)
+  vi.spyOn(ctx, 'session').mockImplementationOnce(async (...args) => { await deliver(...args); throw new Error('lost') })
+  await expect(restore()).rejects.toThrow(/结果未知/)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  const { item } = await a.item({ ticket_id: t.ticketId, question: 'Accept?', item: { key: 'new', kind: 'acceptance' } }) as { item: { id: string } }
+  const revise = () => answerItem(ctx, read(), a.id, { itemId: item.id, decision: 'revise', text: '请补测' }, read)
+  for (const send of oldFirst ? [restore, revise] : [revise, restore]) {
+    await send()
+    expect(read().ended).toBeUndefined()
+  }
+  expect(a.woken()).toHaveLength(2)
+  expect(a.woken()[1]).toContain('要求修改\n请补测')
+  h.deliveries.mockClear()
+  expect(await a.reply({ ticket_id: t.ticketId, direct: true, text: '要求修改：请补测' })).toHaveProperty('trigger_id')
+  await h.runtime.idle()
+  expect(h.relays(t.worker).map(message => message.text)).toEqual(['要求修改：请补测'])
+  expect(read().ended).toBeUndefined()
+})
+
+it('routes delayed Worker notices to the same decisions and exposes panel results to their Worker', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  for (const question of ['Enable logging?', 'How many days?']) {
+    await h.runTool(t.worker, 'orchestrator_report', { state: 'progress', summary: 'needs a decision', human_action: question })
+  }
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const [first, second] = centerItems(read(), false)
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: t.ticketId, purpose: 'attention', human_action: first!.question, text: first!.question })
+  await h.runtime.sendReplies()
+  expect(a.woken()).toEqual([expect.stringContaining(first!.id)])
+  await answerItem(h.runtime.context(LOCAL_KIND), read(), a.id, { itemId: first!.id, text: 'Yes, local only' }, read)
+  expect(await h.runTool(t.worker, 'orchestrator_read', { resource: `ticket/${t.ticketId}` })).toMatchObject({
+    items: [{ id: first!.id, result: 'Yes, local only' }, { id: second!.id, question: second!.question }],
+  })
+  expect(read().attention?.id).toBe(second!.id)
+})
+
+it('exposes only dispatch, reply, item and read-only status; loading the preset or asking for status starts no work', async () => {
   await installLocal()
   const a = await dispatcher('dispatcher-a')
   const prompt = a.sections.find(section => section.name === 'dsh-superagent-dispatcher')?.text()
@@ -181,6 +516,75 @@ it.each(['blocked', 'failed'])('reports a %s ticket without inventing a question
 
 const draft = { state: 'open', draft: true, html_url: 'https://github.com/acme/widgets/pull/42', user: { login: 'agent-bot' },
   head: { sha: 'abc', ref: 'chore/dispatch', repo: { full_name: 'acme/widgets' } } }
+
+it('keeps pending questions open on ready and merge, without an extra review action', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  await ask(t, 'Enable logging?')
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Done', pr_number: 42 })
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  expect(read().items).toMatchObject([{ question: 'Enable logging?' }])
+  await observePull(h.runtime.context(githubKind), { ...draft, number: 42, state: 'closed', merged: true, merged_at: new Date().toISOString() })
+  expect(read().ended).toBeUndefined()
+  expect(centerItems(read(), false)).toMatchObject([{ question: 'Enable logging?' }])
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  expect(read().ended).toBeUndefined()
+})
+
+it.each(['blocked', 'failed'])('keeps a distinct %s reason after merge until answered, without inventing a review', async state => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(t.worker, 'orchestrator_report', { state, summary: 'Awaiting access', pr_number: 42 })
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const reasons = centerItems(read(), true)
+  expect(reasons).toMatchObject([{ detail: 'Awaiting access' }])
+  await observePull(h.runtime.context(githubKind), { ...draft, number: 42, state: 'closed', merged: true, merged_at: new Date().toISOString() })
+  expect(read().ended).toBeUndefined()
+  expect(centerItems(read(), false)).toEqual(reasons)
+  await answerItem(h.runtime.context(LOCAL_KIND), read(), a.id, { itemId: reasons[0]!.id, text: '已开通权限' }, read)
+  expect(centerItems(read(), false)).toMatchObject([{ result: '已开通权限' }])
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Verified' })
+  expect(read().ended?.outcome).toBe('merged')
+})
+
+it('never substitutes an ordinary acceptance for an independent review or a question that held automatic completion', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  await ask(t, '保留几天？')
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  const current = h.runtime.store.tickets.get(t.ticketId)!
+  expect(current.ended).toBeUndefined()
+  expect(centerItems(current, false)).toMatchObject([{ question: '保留几天？' }])
+  expect(centerItems({ ...current, review: { number: 42, repository: 'acme/widgets' }, follows: [{ thread: 'github:42', own: false }] }, false))
+    .toMatchObject([{ question: '保留几天？' }])
+})
+
+it('keeps legacy questions and independent delivery failures, coalescing a blocker with its own question and review with its PR', async () => {
+  await installLocal()
+  const a = await dispatcher('dispatcher-a'), t = await dispatched(a, 'Retention')
+  const read = () => h.runtime.store.tickets.get(t.ticketId)!
+  const delivery = { error: 'Offline', at: new Date().toISOString() }
+  const legacy = { ...read(), attention: { id: 'legacy', question: 'Which plan?' }, delivery }
+  expect(centerItems(legacy, false)).toMatchObject([{ id: 'legacy', question: 'Which plan?' }, { question: expect.stringContaining('未送达'), detail: 'Offline' }])
+  expect(legacy).not.toHaveProperty('items')
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'blocked', summary: 'Need terms', human_action: 'Which plan?' })
+  expect(centerItems(read(), false)).toMatchObject([{ question: 'Which plan?' }])
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'failed', summary: 'Bad network' })
+  expect(centerItems(read(), false)).toMatchObject([{ question: 'Which plan?' }, { detail: 'Bad network' }])
+  vi.mocked(Commands.prototype.gh).mockResolvedValue(draft)
+  await h.runTool(t.worker, 'orchestrator_report', { state: 'ready', summary: 'Review', pr_number: 42 })
+  const target = { ticket_id: t.ticketId }
+  const items = centerItems(read(), true)
+  expect(items).toMatchObject([{ question: 'Which plan?' }])
+  expect((await a.list(target)).items).toMatchObject(items)
+  const unbound = centerItems({ ...read(), follows: [{ thread: 'other:unknown', own: false }] }, false)
+  expect(unbound).toMatchObject([{ question: 'Which plan?' }, { kind: 'acceptance' }])
+  await expect(a.item({ ...target, item_id: unbound[1]!.id })).rejects.toThrow()
+  expect(await humanAnswer(a, t.ticketId, items[0]!.id, '选择方案 A')).toHaveProperty('trigger_id')
+  expect(centerItems(read(), true)).toMatchObject([{ result: '选择方案 A' }])
+})
 
 async function mergedDispatch(a: Dispatcher) {
   const ticket = await dispatched(a, 'Fix footer')

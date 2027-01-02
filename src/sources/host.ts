@@ -57,6 +57,7 @@ export interface SourceContext {
   }
   tickets: {
     get(id: string): Ticket | undefined
+    updateItem?: import('../core/index.ts').EngineForSources['updateItem']
     /** Permission to relay a CI diagnosis candidate; never authorizes a new ticket or a write. */
     canDiagnoseCi?(ticket: Ticket): boolean
     /** Re-evaluate an existing Mandate and pause state immediately before delivering a continuation. */
@@ -89,7 +90,7 @@ export interface SourceContext {
    * for its next turn when `wake`, else into its history without waking it.
    * @returns false when the Session does not exist (any more); throws while it cannot receive it otherwise, and the caller retries.
    */
-  session(session: string, id: string, text: string, summary: string, wake: boolean): Promise<boolean>
+  session(session: string, id: string, text: string, summary: string, wake: boolean, authorize?: () => void, accepted?: () => void): Promise<boolean>
   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
   report(entry: string, health: Health): void
 }

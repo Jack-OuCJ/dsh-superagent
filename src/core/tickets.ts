@@ -1,9 +1,10 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import type { Acceptance } from './acceptance.ts'
 import { key } from './ids.ts'
+import { askItem, projectedItems, resolveItem } from './items.ts'
 import { UserError } from './errors.ts'
 import { compareTicketCreation, deliveriesMet, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, targetsAssignment, threadKey, waitsForPerson } from './model.ts'
-import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
+import type { Assignment, ChannelRef, Evaluation, Follow, ItemUpdate, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
@@ -33,6 +34,54 @@ const STATUS_REQUEST = 'Report the current ticket status with orchestrator_repor
  */
 export class Tickets extends EnginePart {
   constructor(options: EngineOptions, private readonly replies: Replies) { super(options) }
+
+  updateItem(ticketId: string, update: ItemUpdate) {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket) || !this.options.dispatcherOf?.(this.source(ticket))) throw new Error('Not an active Dispatcher ticket')
+    const at = this.now()
+    const report = latestAssignment(ticket)?.report
+    if ('enqueued' in update) {
+      const pending = ticket.answering?.find(entry => entry.item.id === update.enqueued && entry.digest === update.digest)
+      if (!pending) throw new Error('投递记录已变化')
+      pending.enqueued = true
+      this.repo.tickets.save(ticket)
+      return pending.item
+    }
+    if ('reserve' in update || 'release' in update) {
+      const id = 'reserve' in update ? update.reserve : update.release
+      const pending = ticket.answering?.find(entry => entry.item.id === id)
+      if (pending && (pending.digest !== update.digest || 'reserve' in update && pending.retry
+        && (pending.retry.decision !== update.retry.decision || pending.retry.text !== update.retry.text))) {
+        throw new Error('上次答复送达结果未知，请重试原答复')
+      }
+      const item = pending?.item ?? projectedItems(ticket).find(item => item.id === id)
+      if (!item || item.resolvedAt) throw new Error('该事项已变化，请刷新')
+      if ('release' in update) ticket.answering = ticket.answering?.filter(entry => entry !== pending)
+      else if (!pending) {
+        // A new submission, unlike a retry, must wait for its own follow-up and completion.
+        if (report) delete report.deferred
+        ticket.answering = [...ticket.answering ?? [], { item, digest: update.digest, retry: update.retry }]
+      }
+      this.repo.tickets.save(ticket)
+      return item
+    }
+    const item = 'withdraw' in update ? resolveItem(ticket, update.withdraw, at)
+      : 'answer' in update ? resolveItem(ticket, update.answer, at, update.result, update.digest)
+      : askItem(ticket, update.question, update.item, at, 'dispatcher')
+    if (report?.deferred && !report.deferred.itemIds.includes(item.id)) delete report.deferred
+    if (item.resolvedAt) this.replies.withdrawAttention(item.id)
+    ticket.updatedAt = at
+    this.repo.tickets.save(ticket)
+    // A receipt is not completion. Only resume an actual ready settlement that was waiting for this
+    // delivery. A new Report replaces the marker, and later Inputs or outstanding work fence it off.
+    if ('answer' in update && update.digest && report?.state === 'ready' && report.deferred?.inputCount === ticket.inputs.length
+      && report.deferred.itemIds.includes(update.answer)
+      && !ticket.answering?.length && !ticket.undelivered.length && !ticket.pendingPull && deliveriesMet(ticket) && !this.unfinished(ticket, report.at)) {
+      const outcome = ticket.follows?.length ? this.followsDone(ticket)?.outcome : 'completed'
+      if (outcome) this.end(ticket.id, 'executor', outcome, at)
+    }
+    return item
+  }
 
   /**
    * Create the ticket an accept decided, under `mandate`, with the Channels and Threads of the Eval's Triggers, its first
@@ -254,6 +303,10 @@ export class Tickets extends EnginePart {
   private clearRetryRequest(ticket: Ticket): void {
     if (!ticket.attention?.retryRequested) return
     this.replies.withdrawAttention(ticket.attention.id)
+    if (this.options.dispatcherOf?.(this.source(ticket))) {
+      if (!ticket.answering?.some(pending => pending.item.id === ticket.attention?.id)) resolveItem(ticket, ticket.attention.id, this.now())
+      return
+    }
     if (ticket.deferredAttention) ticket.attention = ticket.deferredAttention
     else delete ticket.attention
     delete ticket.deferredAttention
@@ -391,6 +444,24 @@ export class Tickets extends EnginePart {
   end(ticketId: string, by: TicketEndBy, outcome: TicketOutcome, at = this.now(), reason?: string): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
+    if (this.options.dispatcherOf?.(this.source(ticket))) {
+      // Automatic completion consumes the implicit review only, not outstanding decisions or independent failures.
+      const items = projectedItems(ticket, true)
+      if (by === 'executor' && outcome !== 'dropped' && (ticket.answering?.length || items.some(item => !item.resolvedAt))) {
+        const report = latestAssignment(ticket)?.report
+        if (report?.state === 'ready' && ticket.answering?.length && ticket.answering.every(entry => entry.enqueued)
+          && items.every(item => item.resolvedAt || ticket.answering!.some(entry => entry.item.id === item.id))) {
+          report.deferred = { inputCount: ticket.inputs.length, itemIds: ticket.answering.map(entry => entry.item.id) }
+          this.repo.tickets.save(ticket)
+        }
+        return
+      }
+      for (const item of items) if (!item.resolvedAt) {
+        item.resolvedAt = this.now(); item.withdrawn = true
+        this.replies.withdrawAttention(item.id)
+      }
+      if (items.length) ticket.items = items
+    }
     const stopping = ticket.assignments.filter(assignment => assignment.state !== 'ended')
     const why = reason && reason !== outcome ? { reason } : {}
     const until = readUntil(ticket)

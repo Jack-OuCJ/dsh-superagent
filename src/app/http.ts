@@ -17,6 +17,8 @@ import { ticketOfSession, type DshExecutor } from '../executor/dsh.ts'
 import type { Health, SourceContext } from '../sources/host.ts'
 import { DispatchSchema, LOCAL, LOCAL_KIND, OWNER, dispatchLocal } from '../sources/local.ts'
 import { DispatcherProgress, type SessionQuery } from './views/dispatcher.ts'
+import { TicketCenter } from './ticket-center.ts'
+import { answerItem, centerItems } from './center-items.ts'
 import { bearerMatches } from './dispatch-token.ts'
 import { feedback, recordFeedback } from './feedback.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
@@ -69,10 +71,10 @@ export interface HttpHost {
   models(): Promise<ApiResponse<'GET models'>>
 }
 /**
- * Represents a client-facing 400, 403, 404, 409 or 410 error raised during management route parsing or lookup.
+ * Represents a client-facing error raised during management route parsing or lookup.
  * Route handlers throw it when request bodies are malformed, target records are missing or the local Source is off, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 403 | 404 | 409 | 410, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 403 | 404 | 409 | 410 | 503, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -149,7 +151,7 @@ export type PromptsView = ReturnType<typeof promptsView>
 /** DSH 0.3 supplies this identity to HTTP handlers, outside the Remote invocation context. */
 interface Peer { principal: { kind: string }; signal: AbortSignal }
 interface Input<K extends keyof Api> {
-  peer?: Peer; params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
+  peer?: Peer; browser: boolean; params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
 }
 type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
@@ -164,6 +166,11 @@ const PromptsQuery = z.object({ revision: count.optional(), offset: count.defaul
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+const CenterQuery = z.object({ detail: z.enum(DISPATCHER_DETAILS) })
+const PullTarget = z.strictObject({ repository: z.string().min(1).max(256), number: z.int().positive() })
+const ItemAnswer = z.strictObject({ itemId: z.string().min(1).max(256), decision: z.string().min(1).max(1000).optional(),
+  text: z.string().max(20000).optional() })
+const MergeRequest = z.strictObject({ token: z.string().min(1).max(256), confirm: z.literal(true) })
 /** Routes that answer 202: the work they take in goes on after the answer. */
 const ACCEPTED: ReadonlySet<string> = new Set<keyof Api>(['POST triggers'])
 
@@ -199,24 +206,73 @@ function routes(ctx: Context, runtime: HttpHost): Routes {
     },
     originatingTickets: (threads, history) => store.read.originatingTickets(threads, history),
   })
+  const center = new TicketCenter(runtime, progress)
+  function owner(peer?: Peer) {
+    if (peer?.principal?.kind !== 'owner' || peer.signal.aborted || !runtime.sources.policyPart(LOCAL)?.allowed.some(actor => actor.id === OWNER)) {
+      throw new RouteError(403, 'Local owner required')
+    }
+    return { source: localSource(runtime), signal: peer.signal }
+  }
+  async function action(input: Input<Extract<keyof Api, `POST center/${string}`>>) {
+    if (!input.browser) throw new RouteError(403, 'Same-origin panel required')
+    const { source, signal } = owner(input.peer)
+    const body = await input.body()
+    const target = await center.target(source, input.params.id, signal, dispatcher => {
+      owner(input.peer)
+      if (ctx.workspaceRegistry.archivedSessionIds.some(id => id === dispatcher)) {
+        throw new RouteError(409, '原 Dispatcher 已归档，请先恢复该会话')
+      }
+    })
+    if (!target) throw new RouteError(404, 'Dispatcher unavailable')
+    return { source, body, signal, ...target }
+  }
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
   return {
     'GET state': () => stateView(runtime),
+    'GET center': async ({ peer, query }) => {
+      const { source, signal } = owner(peer)
+      const result = await center.read(source, CenterQuery.parse(query).detail, signal)
+      owner(peer)
+      if (result.partial && !result.total) throw new RouteError(503, '工单读取暂时不可用，请稍后重试')
+      const archived = new Set<string>(ctx.workspaceRegistry.archivedSessionIds)
+      for (const row of result.tickets ?? []) if (row.sessionId && archived.has(row.sessionId)) delete row.sessionId
+      return result
+    },
+    'POST center/:id/answer': async input => {
+      const { source, body, ticket, dispatcherId, recheck } = await action(input)
+      const answer = ItemAnswer.parse(body)
+      const pulls = await center.pulls.list(center.github, ticket, false)
+      if (!centerItems(recheck(), pulls.length > 0).some(item => item.id === answer.itemId && !item.resolvedAt)) {
+        throw new RouteError(409, '该事项已处理或已变化，请刷新')
+      }
+      await answerItem(source, ticket, dispatcherId, answer, recheck)
+      return { delivered: true }
+    },
+    'POST center/:id/review': async input => {
+      const { source, body, ticket, dispatcherId, recheck } = await action(input)
+      return center.review(source, dispatcherId, ticket, PullTarget.parse(body), recheck)
+    },
+    'POST center/:id/preview': async input => {
+      const { ticket, body, recheck } = await action(input)
+      return center.pulls.preview(center.github, ticket, PullTarget.parse(body), recheck)
+    },
+    'POST center/:id/merge': async input => {
+      const { ticket, body, signal, recheck } = await action(input)
+      return center.pulls.merge(center.github, ticket, MergeRequest.parse(body).token, recheck, signal)
+    },
     'GET dispatchers/:id/progress': async ({ peer, params, query }) => {
-      const { detail } = z.object({ detail: z.enum(DISPATCHER_DETAILS) }).parse(query)
-      const authorized = () => runtime.sources.policyPart(LOCAL)?.allowed.some(actor => actor.id === OWNER)
-      if (peer?.principal?.kind !== 'owner' || !authorized()) throw new RouteError(403, 'Local owner required')
+      const { detail } = CenterQuery.parse(query)
+      const { source, signal } = owner(peer)
       const { id } = params
       if (id === runtime.masterId) throw new RouteError(410, 'Not a Dispatcher')
       if (!/^[a-z0-9_-]{1,256}$/i.test(id) || ticketOfSession(id) !== undefined) {
         throw new RouteError(404, 'Dispatcher unavailable')
       }
-      const source = localSource(runtime)
-      const result = await progress.read(source, id, detail, peer.signal)
-      if (!authorized() || !source.config(LOCAL)) throw new RouteError(403, 'Local owner required')
+      const result = await progress.read(source, id, detail, signal)
+      owner(peer)
       if (id === runtime.masterId) throw new RouteError(410, 'Not a Dispatcher')
-      if (!result || peer.signal.aborted) throw new RouteError(404, 'Dispatcher unavailable')
+      if (!result) throw new RouteError(404, 'Dispatcher unavailable')
       if (result.tickets) {
         // Archived history remains readable, but the workspace cannot open it without a restore.
         const archived = new Set<string>(ctx.workspaceRegistry.archivedSessionIds)
@@ -349,7 +405,9 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
       if (!route) throw new RouteError(404, 'Unknown operation')
       const query = Object.fromEntries(url.searchParams)
-      json(res, route.status, await route.run({ peer, params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
+      const browser = !!req.headers.origin && req.headers['sec-fetch-site'] === 'same-origin'
+        && req.headers['content-type']?.split(';')[0] === 'application/json'
+      json(res, route.status, await route.run({ peer, browser, params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
     } catch (error) { json(res, ...failure(error)) }
   }
   // DSH 0.2.3 admits a route by its `auth`; the 0.2.1 typings this package builds against predate the field, and older hosts ignore it.

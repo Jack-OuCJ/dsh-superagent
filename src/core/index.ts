@@ -1,5 +1,6 @@
 /** Reusable proactive-agent core: model, ports, engine and in-memory repositories. */
 export * from './model.ts'
+export { projectedItems, ticketItems } from './items.ts'
 export * from './ports.ts'
 export { holdsInputs, humanFollowup } from './tickets.ts'
 export { Engine, type EngineForExecutor, type EngineForMainSession, type EngineForPeople, type EngineForSettings, type EngineForSources,
