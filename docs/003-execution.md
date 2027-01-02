@@ -116,6 +116,14 @@ These wrappers and directories establish defaults, not a security boundary. A wo
 
 ## Merging
 
+### Owner confirmation in the Ticket center
+
+For a PR bound to a local development Ticket, the signed-in owner can request an independent review or merge directly. These are separate actions. Review creates a new dispatch to the original Dispatcher. It does not approve a merge. The direct path is a Web panel operation, not an Agent tool. A dispatch token, a chat message and a review score cannot authorize it.
+
+The owner confirms a specific repository, PR, source and target branch and head SHA. The plugin consumes a short-lived confirmation once. Because an automated browser can also click a button, the host requires fresh macOS device-owner authentication for that version. The system prompt names the target. Never approve an unexpected request. The plugin uses the system Swift command-line tools and LocalAuthentication, not credentials entered in chat or the panel. Unsupported hosts, missing tools, cancellation and timeout fail closed.
+
+After authentication the plugin rechecks the binding, permission and GitHub gates, then requests a squash with the expected head SHA. GitHub enforces that SHA atomically; the target branch is rechecked before the request, not locked by the merge API. The plugin records the operation before sending it and reads the PR back before reporting success. An interrupted operation is not replayed on startup. Check the remote state before confirming again. This never requests deployment.
+
 ### Manual independent review
 
 A person requests a PR review from a Dispatcher or Feishu. The main Session accepts a separate Ticket with `repository` and `review_pr_number`, even when a development Ticket already owns the PR. The review follows its close from acceptance without subscribing to PR comments or CI. Direct questions and confirmations to the review Ticket, not the developer.
@@ -132,6 +140,8 @@ Development ends at the agreed local result, commit or pull request. `ready` doe
 
 ## How a Ticket ends
 
+For a Dispatcher Ticket, outstanding questions or an unconfirmed answer delivery can defer automatic completion. Completing one item or merging one PR does not withdraw the remaining questions. A human stop still ends the Ticket.
+
 - **Ready without a pull request:** a `ready` Report ends the Ticket as completed.
 - **Nothing to do:** an Executor that finds no work for a person to act on, such as a request that does not reproduce or is superseded, reports `dropped`. The Ticket ends without a message, unless a matched rule asks for one, and a person's later message on its Threads resumes it.
 ### Pull requests
@@ -144,7 +154,7 @@ The Ticket is done when none of the pull requests it opened remain open. If it o
 
 A close does not end the Ticket while resumed, retried or recovered work is unfinished. It also waits if the Executor acknowledged or answered a follow-up it owns but has not since made a non-progress Report or ended a turn after reading that message. A later `ready` Report ends the Ticket once the same pull-request completion rule is satisfied.
 
-Chat Channels receive one final notice about the pull-request outcome. GitHub already displays the outcome on the pull request itself. Removing a Ticket's Subscription to a pull request also stops it following that pull request.
+Chat Channels receive one final notice about the pull-request outcome. A direct owner merge reports its result in the panel instead of sending it to the originating Dispatcher. GitHub already displays the outcome on the pull request itself. Removing a Ticket's Subscription to a pull request also stops it following that pull request.
 
 "Awaiting review" therefore means a `ready` Report with a pull request.
 

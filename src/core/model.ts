@@ -229,7 +229,9 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; itemId?: string
+    /** A ready settlement waiting exclusively for acknowledgements of these enqueued answers. */
+    deferred?: { inputCount: number; itemIds: string[] } }
   /** This assignment explicitly asked a question and has received no Input since. */
   questionHandoff?: true
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
@@ -282,6 +284,26 @@ export type TicketEndBy = 'executor' | 'human'
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string; retryRequested?: true }
+export interface TicketItem {
+  id: string
+  createdAt?: string
+  /** Only Worker questions can be relayed by the Orchestrator, via their original reply route. */
+  worker?: true
+  triggerId?: string
+  question: string
+  kind: 'reply' | 'choice' | 'approval' | 'manual' | 'acceptance'
+  detail?: string
+  options?: string[]
+  resolvedAt?: string
+  withdrawn?: boolean
+  result?: string
+}
+export type ItemSpec = Pick<TicketItem, 'kind' | 'options' | 'detail'> & { key: string }
+export type ItemRetry = { decision?: string; text?: string }
+export type ItemUpdate = { question: string; item: ItemSpec } | { withdraw: string }
+  | { reserve: string; digest: string; retry: ItemRetry } | { release: string; digest: string }
+  | { enqueued: string; digest: string }
+  | { answer: string; result: string; digest?: string }
 /** A single outstanding create operation, not permission to perform or repeat it. */
 export interface PendingPull {
   repository: string
@@ -308,6 +330,10 @@ export interface Ticket {
   ended?: { at: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
   /** Open question for a person; cleared by the executor or when the ticket ends. */
   attention?: Attention
+  /** Dispatcher decisions outlive the single current notification route. */
+  items?: TicketItem[]
+  /** While delivery is uncertain, only an identical retry can use the same Session message ID. */
+  answering?: { item: TicketItem; digest: string; retry?: ItemRetry; enqueued?: true }[]
   /** An unanswered question held while the Executor asks for a manual retry. */
   deferredAttention?: Attention
   assignments: Assignment[]

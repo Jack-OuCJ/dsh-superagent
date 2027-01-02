@@ -312,6 +312,11 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET state': { answer: stateView },
   'GET dispatchers/:id/progress': { query: ['detail'], answer: () => refuse(404, 'No Dispatcher in the management panel fixture') },
+  'GET center': { query: ['detail'], answer: () => ({ open: 0, total: 0, person: 0, tickets: [] }) },
+  'POST center/:id/answer': { body: true, answer: () => refuse(404, 'No ticket') },
+  'POST center/:id/review': { body: true, answer: () => refuse(404, 'No ticket') },
+  'POST center/:id/preview': { body: true, answer: () => refuse(404, 'No ticket') },
+  'POST center/:id/merge': { body: true, answer: () => refuse(404, 'No ticket') },
   'PUT main-session': { body: true, answer: () => refuse(404, 'No Session registry in the panel fixture') },
   'GET overview': { answer: overviewView },
   'GET retrospective': { answer: () => server.retrospectiveError ? refuse(500, server.retrospectiveError) : server.retrospective },

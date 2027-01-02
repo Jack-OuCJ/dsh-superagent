@@ -13,7 +13,7 @@ import { EnginePart } from './part.ts'
  */
 export type ReplyRequest =
   | { purpose: 'acknowledgement'; ticketId: string; triggerId: string; text: string }
-  | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; text: string }
+  | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; itemId?: string; text: string }
 /** A queued message: its id, whether it went out, and whether an earlier request had queued it already. */
 export interface Reply { id: string; status: ReplyStatus; reused: boolean }
 
@@ -72,8 +72,14 @@ export class Replies extends EnginePart {
       const ready = outcome === 'merged' || outcome === 'completed' || outcome === 'dropped' || reported
       if (!ticket || !ready || !deliveriesMet(ticket)) throw new UserError('notReady')
     }
-    const attention = request.purpose === 'attention' ? ticket?.attention : undefined
-    // Attention replies must match the ticket's currently open question text.
+    let attention = request.purpose === 'attention' ? ticket?.attention : undefined
+    // A newer question can overtake a relay. Old callers without IDs must still name exactly one open route.
+    if (request.purpose === 'attention' && ticket?.items) {
+      const matches = ticket.items.filter(item => item.worker && !item.resolvedAt && item.question === request.question
+        && (!request.itemId || item.id === request.itemId))
+      attention = matches.length === 1 ? matches[0] : undefined
+    }
+    if (request.itemId && request.itemId !== attention?.id) throw new UserError('notAttention')
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
     const id = attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)

@@ -7,6 +7,8 @@ import { apply } from '../src/client/index.tsx'
 import { installDelegationActivity, installDelegationPanel } from '../src/client/delegation-panel.tsx'
 import { delegationSessionId } from '../src/delegation-id.ts'
 import { zh } from '../src/client/locales.ts'
+import type { CenterItem, CenterPull, CenterTicket } from '../src/app/api.ts'
+import { translator } from './fixtures/panel.tsx'
 import { SettingsSchema } from '../src/policy.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -78,16 +80,16 @@ function header(fetchProgress: (url: string, init: RequestInit) => Promise<Respo
   vi.useFakeTimers()
   const fetch = vi.fn(fetchProgress)
   vi.stubGlobal('fetch', fetch)
-  const { entries, ctx } = fixture(['worker-one'])
+  const { entries, ctx } = fixture(['worker-one', 'dispatch-origin'])
   const Header = entries.find(entry => entry.options.name === 'conversation.session.header.utilities')!.component
   const container = document.createElement('div')
   document.body.append(container)
   const root = createRoot(container)
   const select = async (id: string, agentPreset = 'dsh-superagent-dispatcher', children: string[] = []) => {
-    const byId = { [id]: { projectionValues: { agentPreset, subagentCatalog: children } }, 'worker-one': {} }
+    const byId = { [id]: { projectionValues: { agentPreset, subagentCatalog: children } }, 'worker-one': {}, 'dispatch-origin': { title: '版本发布' } }
     const useSessions = (read: (state: object) => unknown) => read({ phase: 'ready', byId })
     await act(async () => root.render(<div data-slot="main.conversation">
-      <Header sessionId={id} useSessions={useSessions} t={t} />
+      <Header sessionId={id} useSessions={useSessions} t={translator(zh)} />
       <div data-conversation-content="" data-conversation-session={id}><textarea defaultValue="草稿" /></div>
     </div>))
   }
@@ -101,30 +103,329 @@ function header(fetchProgress: (url: string, init: RequestInit) => Promise<Respo
     dispose() { act(() => root.unmount()); container.remove(); vi.useRealTimers() } }
 }
 
-it('A1/A4: shows live counts only on Dispatcher, independently of subagents and steps', async () => {
-  const view = header(async () => Response.json({ open: 3, person: 1, total: 11 }))
+const centerTicket = (items: CenterItem[]): CenterTicket => ({
+  id: 'one', ticketNumber: 234, title: '部署新版本', stage: 'working', updatedAt: '2026-01-01',
+  dispatcherId: 'dispatch-origin', sessionId: 'worker-one', description: '预检已通过', items, pulls: [],
+})
+
+it('STD-01/02: restores the original uncertain decision after reload and only retries its exact bytes', async () => {
+  const text = ' 仅限备用节点\n保留 14 天。 '
+  const ticket = centerTicket([{ id: 'east', kind: 'approval', question: '允许更新吗？', retry: { decision: 'approve', text } }])
+  const writes: unknown[] = []
+  const view = header(async (_, init) => {
+    if (init.method !== 'POST') return Response.json({ open: 1, total: 1, person: 1, tickets: [ticket] })
+    writes.push(JSON.parse(String(init.body)))
+    return Response.json({ delivered: true })
+  })
   try {
-    await view.select('standard', 'standard', ['child'])
-    expect(view.container.querySelector('button')).toBeNull()
-    expect(view.fetch).not.toHaveBeenCalled()
-    await view.select('a')
-    expect(view.container.querySelector('button')?.textContent).toBe('工单 3 · 待你处理 1')
-    expect(view.fetch).toHaveBeenCalledWith('/orchestrator/api/dispatchers/a/progress?detail=0', expect.objectContaining({ method: 'GET' }))
-    view.fetch.mockResolvedValueOnce(Response.json({ open: 0, person: 0, total: 11 }))
-    await view.tick()
-    expect(view.container.querySelector('button')?.textContent).toBe('工单 ✓')
-    await view.select('b', 'dsh-superagent-dispatcher', ['child'])
-    expect(view.container.querySelector('button')?.textContent).toBe('工单 3 · 待你处理 1')
+    await view.select('regular', 'standard')
+    await view.click('工单 1')
+    const row = view.container.querySelector('article [role=group]')!
+    expect(row.textContent).toContain('送达结果未知')
+    expect(row.textContent).toContain('批准')
+    expect(row.textContent).toContain(text)
+    expect(row.querySelector('textarea')).toBeNull()
+    expect([...row.querySelectorAll('button')].map(button => button.textContent)).toEqual(['重试原答复'])
+    await view.click('重试原答复')
+    expect(writes).toEqual([{ itemId: 'east', decision: 'approve', text }])
+    expect(view.container.textContent).toContain('查看消息')
   } finally { view.dispose() }
 })
 
-it('A1: hides an adopted main Session even when its preset remains Dispatcher', async () => {
+const pull = (repository: string): CenterPull => ({
+  repository, number: 30, url: `https://github.com/${repository}/pull/30`, state: 'open', actionable: true,
+  sha: 'b'.repeat(40), head: 'fix/icons', base: 'main', ci: 'SUCCESS',
+})
+
+it('STD-04: disambiguates same-word approvals at their controls and in history', async () => {
+  const ticket = centerTicket(['东区', '西区'].map(detail => ({ id: detail, detail, kind: 'approval', question: '现在更新？' })))
+  const writes: unknown[] = []
+  const view = header(async (_, init) => {
+    if (init.method !== 'POST') return Response.json({ open: 1, total: 1, person: 2 - writes.length, tickets: [ticket] })
+    writes.push(JSON.parse(String(init.body)))
+    Object.assign(ticket.items[1]!, { resolvedAt: '2026-01-02', result: '批准' })
+    return Response.json({ delivered: true })
+  })
+  try {
+    await view.select('a')
+    await view.click('工单 1')
+    const rows = [...view.container.querySelectorAll('article [role=group]')]
+    for (const [i, region] of ['东区', '西区'].entries()) {
+      expect(rows[i]?.textContent).toContain(region)
+      for (const button of rows[i]!.querySelectorAll('button')) {
+        const desc = document.getElementById(button.getAttribute('aria-describedby')!)
+        expect(desc?.textContent).toContain(region)
+      }
+    }
+    await act(async () => { rows[1]!.querySelector('button')!.click() })
+    expect(writes).toEqual([{ itemId: '西区', decision: 'approve' }])
+    await view.click('#234')
+    expect(view.container.textContent).toMatch(/已处理 · 1.*现在更新？.*西区.*批准/)
+  } finally { view.dispose() }
+})
+
+it('C1/C4: separates same-number PRs, never infers one from titles, and submits only the chosen independent review', async () => {
+  const ticket = { ...centerTicket([]), title: '提到 PR #999', pulls: [pull('a/olumi'), pull('b/olumi'),
+    { ...pull('a/nexus'), state: 'merged', actionable: false }, { ...pull('b/other'), state: 'closed', actionable: false }] }
+  const writes: unknown[] = []
+  const view = header(async (url, init) => {
+    if (init.method !== 'POST') return Response.json({ open: 1, total: 1, person: 2, tickets: [ticket] })
+    writes.push([url, JSON.parse(String(init.body))]); return Response.json({ triggerId: 'independent' })
+  })
+  try {
+    await view.select('a')
+    await view.click('工单 1')
+    const links = () => [...view.container.querySelectorAll('article a')].map(a => a.getAttribute('href'))
+    expect(links()).toEqual(['https://github.com/a/olumi/pull/30', 'https://github.com/b/olumi/pull/30'])
+    expect(view.container.textContent).toContain('CI 通过')
+    expect(view.container.textContent).toContain('审查未知')
+    await view.click('#234')
+    expect(links()).toEqual([...ticket.pulls.map(p => p.url)])
+    expect(view.container.textContent).toMatch(/已合入.*已关闭/)
+    expect([...view.container.querySelectorAll('button')].filter(b => b.textContent === '合入')).toHaveLength(2)
+    await view.click('发起审查：b/olumi #30')
+    expect(writes).toEqual([['/orchestrator/api/center/one/review', { repository: 'b/olumi', number: 30 }]])
+    expect(view.container.textContent).toContain('已发起审查')
+  } finally { view.dispose() }
+})
+
+const typeReply = (input: HTMLTextAreaElement, text: string) => act(() => {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+})
+const keyIn = (input: HTMLElement, key: string, options: KeyboardEventInit = {}) => act(async () => {
+  input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options }))
+})
+
+it('C2/C3: opens a fresh version preview every time and does not merge on cancellation or synthetic confirmation', async () => {
+  // jsdom has no top layer. Test the observable lifecycle, not a synthetic positive authorization.
+  const dialog = HTMLDialogElement.prototype
+  Object.assign(dialog, { showModal(this: HTMLDialogElement) { this.open = true }, close(this: HTMLDialogElement) { this.open = false } })
+  const ticket = centerTicket([])
+  ticket.pulls.push(pull('a/olumi'))
+  const writes: unknown[] = []
+  const view = header(async (url, init) => {
+    if (init.method !== 'POST') return Response.json({ open: 1, total: 1, person: 1, tickets: [ticket] })
+    writes.push([url, JSON.parse(String(init.body))])
+    return writes.length === 2 ? Response.json({ error: '提交版本已改变' }, { status: 409 })
+      : Response.json({ token: 'test-only', pull: { ...ticket.pulls[0], sha: 'c'.repeat(40), base: 'release' } })
+  })
+  try {
+    await view.select('a')
+    await view.click('工单 1')
+    await view.click('合入')
+    const modal = view.container.querySelector('dialog[open]')!
+    expect(modal.textContent).toMatch(/a\/olumi #30.*fix\/icons.*release/)
+    expect(modal.textContent).toContain('c'.repeat(40))
+    expect(modal.textContent).toMatch(/CI 通过.*审查未知/)
+    expect(modal.textContent).not.toContain('test-only')
+    await view.click('确认合入')
+    expect(writes).toHaveLength(1)
+    await view.click('取消')
+    expect(view.container.querySelector('dialog')).toBeNull()
+    await view.click('合入')
+    expect(view.container.querySelector('dialog')?.textContent).toContain('提交版本已改变')
+    expect(view.container.querySelector('dialog')?.textContent).not.toContain('确认合入')
+    expect(writes).toEqual(Array(2).fill(['/orchestrator/api/center/one/preview', { repository: 'a/olumi', number: 30 }]))
+  } finally {
+    view.dispose()
+    Reflect.deleteProperty(dialog, 'showModal'); Reflect.deleteProperty(dialog, 'close')
+  }
+})
+
+it('B4: isolates drafts through Escape and remount, ignores composition, retains failed sends and retries without trimming', async () => {
+  const ticket = centerTicket([{ id: 'q1', kind: 'choice', options: ['7 天', '30 天'], question: '保留多久？' },
+    { id: 'q2', kind: 'reply', question: '备份位置？' }])
+  const writes: unknown[] = []
+  const view = header(async (_, init) => {
+    if (init.method !== 'POST') return Response.json({ open: 1, total: 1, person: 2, tickets: [ticket] })
+    writes.push(JSON.parse(String(init.body)))
+    return writes.length === 1 ? Response.json({ error: '未送达：离线' }, { status: 409 }) : Response.json({ delivered: true })
+  })
+  const reply = () => view.container.querySelector<HTMLTextAreaElement>('aside textarea')!
+  try {
+    await view.select('a')
+    await view.click('工单 1')
+    await view.click('固定')
+    await view.click('自定义回复：保留多久？')
+    expect(reply()).toBe(document.activeElement)
+    expect(view.container.textContent).toContain('版本发布 · Dispatcher')
+    typeReply(reply(), '   ')
+    expect(view.container.querySelector<HTMLButtonElement>('button[aria-label="发送回复"]')?.disabled).toBe(true)
+    await keyIn(reply(), 'Enter', { ctrlKey: true })
+    const text = ' 保留 14 天\n之后清理。 '
+    typeReply(reply(), text)
+    await keyIn(reply(), 'Enter', { isComposing: true, metaKey: true })
+    await keyIn(reply(), 'Escape')
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('继续回复：保留多久？')
+    await view.click('自定义回复：备份位置？')
+    expect(reply().value).toBe('')
+    typeReply(reply(), '另一个问题')
+    await view.select('b', 'standard')
+    expect(reply().value).toBe('另一个问题')
+    await view.click('继续回复：保留多久？')
+    expect(reply().value).toBe(text)
+    expect(writes).toEqual([])
+    await keyIn(reply(), 'Enter', { metaKey: true })
+    expect(view.container.querySelector('[role=alert]')?.textContent).toContain('未送达：离线')
+    expect(view.container.textContent).toContain('待处理 2')
+    expect(reply().value).toBe(text)
+    await keyIn(reply(), 'Enter', { ctrlKey: true })
+    expect(writes).toEqual([{ itemId: 'q1', text }, { itemId: 'q1', text }])
+    expect(reply()).toBeNull()
+    await view.click('继续回复：备份位置？')
+    expect(reply().value).toBe('另一个问题')
+  } finally { view.dispose() }
+})
+
+it('B1/B3: promotes only outstanding items, not a resolved reason, and keeps the record and original Dispatcher in details', async () => {
+  const ticket = centerTicket([
+    { id: 'switch', kind: 'approval', question: '允许切换吗？' },
+    { id: 'backups', kind: 'choice', question: '保留多久？', options: ['7 天', '30 天'] },
+    { id: 'old', kind: 'reply', question: '旧问题', resolvedAt: '2026-01-01', result: '已答复' },
+    { id: 'withdrawn', kind: 'approval', question: '过时审批', withdrawn: true },
+  ])
+  const view = header(async () => Response.json({ open: 2, total: 2, person: 2, tickets: [ticket,
+    { ...centerTicket([]), id: 'two', title: '仅等待', stage: 'person', action: 'answer' }] }))
+  try {
+    await view.select('unrelated', 'standard')
+    await view.click('工单 2')
+    expect(view.container.querySelector('[data-group=person]')?.textContent).toMatch(/待你处理 2.*#234.*允许切换吗？.*保留多久？/)
+    expect(view.container.querySelectorAll('article')).toHaveLength(1)
+    expect(view.container.textContent).not.toMatch(/旧问题|预检已通过|过时审批/)
+    await view.click('#234')
+    expect(view.container.textContent).toMatch(/预检已通过.*旧问题.*已答复.*过时审批.*已撤回/)
+    await view.click('版本发布 · Dispatcher')
+    expect(view.opened.mock.calls).toEqual([['dispatch-origin']])
+  } finally { view.dispose() }
+})
+
+it('B5: records only explicit manual completion, choices, conditions, and acceptance feedback', async () => {
+  const ticket = centerTicket([
+    { id: 'manual', kind: 'manual', question: '请本人登录', detail: '请打开终端核对账户' },
+    { id: 'choices', kind: 'choice', question: '保留多久？', options: ['7 天', '30 天'] },
+    { id: 'approval', kind: 'approval', question: '允许切换吗？' },
+    { id: 'acceptance', kind: 'acceptance', question: '是否验收？' },
+  ])
+  const writes: unknown[] = []
+  const view = header(async (_, init) => {
+    if (init.method !== 'POST') return Response.json({ open: 1, total: 1, person: 4, tickets: [ticket] })
+    writes.push(JSON.parse(String(init.body))); return Response.json({ delivered: true })
+  })
+  try {
+    await view.select('standard', 'standard')
+    await view.click('工单 1')
+    expect(view.container.textContent).toContain('请打开终端核对账户')
+    expect(view.container.querySelector('[aria-label*="回复：请本人登录"]')).toBeNull()
+    await view.click('我已完成')
+    await view.click('30 天')
+    await view.click('自定义回复：允许切换吗？')
+    typeReply(view.container.querySelector('aside textarea')!, ' 仅本机 ')
+    await view.click('收起回复：允许切换吗？')
+    await view.click('批准')
+    expect(writes).toHaveLength(2)
+    expect(view.container.querySelector<HTMLTextAreaElement>('aside textarea')?.value).toBe(' 仅本机 ')
+    await view.click('批准')
+    await view.click('自定义回复：是否验收？')
+    typeReply(view.container.querySelector('aside textarea')!, '修复图标')
+    await view.click('要求修改')
+    expect(writes).toEqual([{ itemId: 'manual', decision: 'done' }, { itemId: 'choices', decision: '30 天' },
+      { itemId: 'approval', decision: 'approve', text: ' 仅本机 ' }, { itemId: 'acceptance', decision: 'revise', text: '修复图标' }])
+  } finally { view.dispose() }
+})
+
+it('STD-06: marks partial reads at entry and panel, keeps verified tickets and never describes a partial zero as empty', async () => {
+  const view = header(async () => Response.json({ open: 1, total: 1, person: 0, tickets: [centerTicket([])], partial: true }))
+  try {
+    await view.select('regular', 'standard')
+    expect(view.container.querySelector('button')?.textContent).toContain('读取不完整')
+    await view.click('工单 1')
+    expect(view.container.querySelector('aside')?.textContent).toMatch(/读取不完整.*部署新版本/)
+    view.fetch.mockResolvedValueOnce(Response.json({ open: 0, total: 0, person: 0, tickets: [], partial: true }))
+    await view.tick()
+    expect(view.container.textContent).toContain('读取不完整')
+    expect(view.container.textContent).not.toMatch(/暂无工单|部署新版本/)
+    view.fetch.mockResolvedValueOnce(Response.json({ error: '读取失败' }, { status: 503 }))
+    await view.tick()
+    expect(view.container.textContent).toContain('工单读取失败')
+    expect(view.container.textContent).not.toContain('读取不完整')
+  } finally { view.dispose() }
+})
+
+it.each([true, false])('STD-07: overlapping writes keep the failed target and the other delivery (failure first: %s)', async first => {
+  const ticket = centerTicket([{ id: 'east', kind: 'approval', question: '更新东区？' }, { id: 'west', kind: 'manual', question: '确认西区？' }])
+  const east = Promise.withResolvers<Response>(), west = Promise.withResolvers<Response>()
+  const view = header(async (_, init) => init.method === 'POST'
+    ? (JSON.parse(String(init.body)).itemId === 'east' ? east.promise : west.promise)
+    : Response.json({ open: 1, total: 1, person: 2, tickets: [ticket] }))
+  try {
+    await view.select('a')
+    await view.click('工单 1')
+    await view.click('批准')
+    await view.click('我已完成')
+    const failure = () => east.resolve(Response.json({ error: '送达结果未知' }, { status: 409 }))
+    const success = () => west.resolve(Response.json({ delivered: true }))
+    await act(async () => first ? failure() : success())
+    await act(async () => first ? success() : failure())
+    expect(view.container.querySelector('[role=alert]')?.textContent).toMatch(/#234.*更新东区？.*送达结果未知/)
+    expect(view.container.querySelector('[role=status]')?.textContent).toContain('查看消息')
+    await act(async () => { view.container.querySelector<HTMLButtonElement>('[role=alert] button')!.click() })
+    expect(view.container.querySelector('[role=alert]')).toBeNull()
+    expect(view.container.textContent).toContain('已通知原 Dispatcher')
+  } finally { view.dispose() }
+})
+
+it('A1: shows the same owner counts in standard, Dispatcher and Worker headers', async () => {
+  const view = header(async () => Response.json({ open: 3, person: 1, total: 11 }))
+  try {
+    await view.select('standard', 'standard', ['child'])
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 3 · 待处理 1')
+    await view.select('a')
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 3 · 待处理 1')
+    expect(view.fetch).toHaveBeenCalledWith('/orchestrator/api/center?detail=0', expect.objectContaining({ method: 'GET' }))
+    view.fetch.mockResolvedValueOnce(Response.json({ open: 0, person: 0, total: 11 }))
+    await view.tick()
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 0')
+    await view.select('b', 'dsh-superagent-worker', ['child'])
+    expect(view.container.querySelector('button')?.textContent).toBe('工单 3 · 待处理 1')
+  } finally { view.dispose() }
+})
+
+it('B2: dispatches one approval to the original ticket, only counts delivered answers and offers the message link', async () => {
+  const ticket = centerTicket([{ id: 'a', kind: 'approval', question: '允许切换？' }, { id: 'b', kind: 'reply', question: '保留多久？' }])
+  const delivery = Promise.withResolvers<Response>()
+  const writes: unknown[] = []
+  const view = header(async (url, init) => {
+    if (init.method === 'POST') {
+      writes.push([url, JSON.parse(String(init.body))]); return delivery.promise
+    }
+    return Response.json({ open: 1, total: 1, person: ticket.items.filter(i => !i.resolvedAt).length, tickets: [ticket] })
+  })
+  try {
+    await view.select('unrelated', 'standard')
+    await view.click('工单 1')
+    await view.click('批准')
+    await view.click('拒绝')
+    expect(writes).toEqual([['/orchestrator/api/center/one/answer', { itemId: 'a', decision: 'approve' }]])
+    expect(view.container.textContent).toContain('待处理 2')
+    expect(view.container.textContent).not.toContain('查看消息')
+    Object.assign(ticket.items[0]!, { resolvedAt: '2026-01-02', result: '批准' })
+    await act(async () => delivery.resolve(Response.json({ delivered: true })))
+    expect(view.container.textContent).toMatch(/待处理 1.*保留多久？/)
+    expect(view.container.textContent).toContain('已通知原 Dispatcher')
+    expect(view.opened).not.toHaveBeenCalled()
+    await view.click('查看消息')
+    expect(view.opened.mock.calls).toEqual([['dispatch-origin']])
+  } finally { view.dispose() }
+})
+
+it('A1: hides the center on lost owner access even through subsequent outages', async () => {
   const view = header(async () => Response.json({ open: 0, person: 0, total: 0, tickets: [] }))
   try {
     await view.select('original-dispatcher')
     await view.click('工单 0')
     view.fetch.mockImplementation(async () => Response.json({}, { status: 503 }))
-      .mockResolvedValueOnce(Response.json({ error: 'Not a Dispatcher' }, { status: 410 }))
+      .mockResolvedValueOnce(Response.json({ error: 'Forbidden' }, { status: 403 }))
     await view.tick()
     expect(view.container.querySelector('button, aside')).toBeNull()
     await view.tick()
@@ -135,9 +436,42 @@ it('A1: hides an adopted main Session even when its preset remains Dispatcher', 
   } finally { view.dispose() }
 })
 
+it('A2: pin, group and detail survive a new session without replacing the composer or changing its scroll', async () => {
+  let label = '首次'
+  const view = header(async () => Response.json({ open: 2, total: 2, person: 0, tickets: [
+    { id: 'one', title: '执行任务', stage: 'working', updatedAt: '2026-01-01', progress: { todos: [{ content: label, status: 'pending' }] } },
+    { id: 'two', title: '等待任务', stage: 'idle', updatedAt: '2026-01-01' },
+  ] }))
+  try {
+    await view.select('standard', 'standard')
+    const draft = view.container.querySelector('textarea')!
+    draft.scrollTop = 21
+    await view.click('工单 2')
+    await view.click('固定')
+    await view.click('执行任务')
+    expect(view.container.textContent).not.toContain('等待任务')
+    await view.click('排队或等待中')
+    await view.click('执行中')
+    await view.select('worker', 'worker')
+    label = '更新'
+    await view.tick()
+    expect(view.container.querySelector('aside')?.dataset.pinned).toBe('true')
+    expect(view.container.textContent).toContain('等待任务')
+    expect(view.container.textContent).not.toContain('执行任务')
+    await view.click('执行中')
+    expect(view.container.querySelector('ol')?.textContent).toContain('更新')
+    expect(view.container.querySelector('textarea')).toBe(draft)
+    expect(draft.scrollTop).toBe(21)
+    await view.click('取消固定')
+    await view.select('next')
+    expect(view.container.querySelector('aside')).toBeNull()
+  } finally { view.dispose() }
+})
+
 it('A3: clears the panel on session change and ignores late details; errors are not empty results', async () => {
   const late = Promise.withResolvers<Response>()
-  const view = header(async url => url.includes('/a/') ? late.promise : Response.json({ open: 0, person: 0, total: 0, tickets: [] }))
+  const view = header(async () => Response.json({ open: 0, person: 0, total: 0, tickets: [] }))
+  view.fetch.mockImplementationOnce(() => late.promise).mockImplementationOnce(() => late.promise)
   try {
     await view.select('a')
     await view.click('工单 …')
@@ -146,19 +480,19 @@ it('A3: clears the panel on session change and ignores late details; errors are 
     expect(view.container.querySelector('aside')).toBeNull()
     await view.click('工单 0')
     await act(async () => late.resolve(Response.json({ open: 1, person: 0, total: 1, tickets: [{ id: 'old', title: '旧工单', stage: 'idle' }] })))
-    expect(view.container.textContent).toContain('本会话暂无工单')
+    expect(view.container.textContent).toContain('暂无工单')
     expect(view.container.textContent).not.toContain('旧工单')
     view.fetch.mockResolvedValueOnce(Response.json({}, { status: 503 }))
     await view.tick()
     expect(view.container.querySelector('button')?.textContent).toBe('工单 !')
     expect(view.container.querySelector('aside')?.textContent).toContain('工单读取失败')
     await view.tick()
-    expect(view.container.textContent).toContain('本会话暂无工单')
+    expect(view.container.textContent).toContain('暂无工单')
   } finally { view.dispose() }
 })
 
 it('polls only open tickets in the floating and pinned panel until history is expanded', async () => {
-  const active = { id: 'active', title: '待处理工单', stage: 'person', action: 'answer', updatedAt: '2026-01-01' }
+  const active = { ...centerTicket([{ id: 'a', kind: 'reply', question: '如何处理？' }]), title: '待处理工单', stage: 'person', action: 'answer' }
   const history = Array.from({ length: 128 }, (_, i) => ({ id: String(i), title: `历史工单 ${i}`, stage: 'ended', updatedAt: '2026-01-01' }))
   const view = header(async url => Response.json({ open: 1, person: 1, total: 129,
     ...!url.endsWith('detail=0') && { tickets: url.endsWith('detail=1') ? [active, ...history] : [active] } }))
@@ -191,8 +525,8 @@ it('keeps history-only sessions expandable while loading and drops a late respon
     : Response.json({ open: 0, person: 0, total, ...url.endsWith('detail=open') && { tickets: [] } }))
   try {
     await view.select('alpha')
-    await view.click('工单 ✓')
-    expect(view.container.textContent).not.toContain('本会话暂无工单')
+    await view.click('工单 0')
+    expect(view.container.textContent).not.toContain('暂无工单')
     await view.click('已结束 1')
     expect(view.container.querySelector('aside [role=status]')?.textContent).toContain('加载中')
     total = 2
@@ -227,7 +561,7 @@ it('retries failed history and returns to open-only polling when the last ended 
     ...url.endsWith('detail=open') && { tickets: [] } }))
   try {
     await view.select('alpha')
-    await view.click('工单 ✓')
+    await view.click('工单 0')
     view.fetch.mockResolvedValueOnce(Response.json({}, { status: 503 }))
     await view.click('已结束 1')
     expect(view.container.textContent).toContain('工单读取失败')
@@ -248,6 +582,7 @@ it('A6: rechecks archiving before opening a Worker between progress updates', as
   try {
     await view.select('a')
     await view.click('工单 1')
+    await view.click('搜索')
     view.workspaces.getSnapshot().archivedSessionIds = ['worker-one']
     await view.click('打开执行会话')
     expect(view.opened).not.toHaveBeenCalled()

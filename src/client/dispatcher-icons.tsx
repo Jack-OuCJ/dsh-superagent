@@ -9,7 +9,7 @@ export function PinIcon({ pinned }: { pinned: boolean }) {
 
 export function ActivityIcon() {
   return <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none"
-    stroke="var(--dt-accent)" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+    stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
     <path d="M1.5 8H5L7 2.5L10 13.5L12 8H14.5" />
   </svg>
 }
@@ -30,11 +30,12 @@ export function StepIcon({ status }: { status: 'completed' | 'in_progress' | 'pe
 
 // StateDot's two circles, with a determinate arc rather than a rotating spinner.
 export function ProgressRing({ done, total }: { done: number; total: number }) {
-  return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" strokeWidth="3.3" aria-hidden="true">
+  return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" strokeWidth="3.3" aria-hidden="true">
     <g transform="rotate(-90 12 12)">
       <circle cx="12" cy="12" r="9.5" stroke="var(--dt-track)" />
       {done > 0 && <circle cx="12" cy="12" r="9.5" pathLength="100" stroke="var(--dt-accent)" strokeLinecap="round"
         strokeDasharray={`${done * 100 / total} 100`} />}
     </g>
+    {done === total && <path d="M7.5 12l3 3 6-6" stroke="var(--dt-accent)" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />}
   </svg>
 }

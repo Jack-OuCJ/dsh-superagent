@@ -31,7 +31,7 @@ export function ticketCard(ticket: Ticket) {
     ...(pull ? { pr_number: pull.number, ...pull.repository ? { pr_repository: pull.repository } : {} } : {}), ...(ended ? { ended } : {}),
     ...plan ? { acceptance_status: plan.status, partial: plan.partial } : {},
     ...ticket.review ? { review_pr_number: ticket.review.number, pr_repository: ticket.review.repository } : {},
-    ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
+    ...(attention ? { attention: { question: attention.question, ...ticket.items && { item_id: attention.id }, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     preview: preview(latestReport(ticket)?.summary ?? ''), read: `ticket/${ticket.id}` }
 }
 /** Strips `policyVersion`, an internal hash that callers never query by. */
@@ -65,6 +65,8 @@ export function ticketDetails(ticket: Ticket, threads: TicketThread[], batch: re
   const { preview: _preview, ...card } = ticketCard(ticket)
   const pending = ticket.pendingPull
   return { ...card,
+    ...ticket.items?.length && { items: ticket.items.map(({ id, question, result, resolvedAt, withdrawn }) => ({ id, question,
+      ...resolvedAt && { resolvedAt }, ...withdrawn && { withdrawn }, ...result && { result } })) },
     ...pending && { pending_pull: { repository: pending.repository, branch: pending.branch, sha: pending.sha,
       ...pending.delivery && { delivery: pending.delivery } } },
     ...ticket.checkpoint && { checkpoint: ticket.checkpoint },

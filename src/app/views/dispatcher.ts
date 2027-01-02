@@ -63,15 +63,37 @@ interface ProgressHost {
 /** One read-only view per HTTP registration. Cache only verified, revision-bound cold Worker lists. */
 export class DispatcherProgress {
   private readonly cold = new Map<string, ColdProgress>()
+  private readonly dispatchers = new Map<string, { backend: symbol; revision: string }>()
   constructor(private readonly host: ProgressHost) {}
+
+  /** False means ineligible or deleted. Undefined means we could not verify the Session. */
+  async isDispatcher(id: string, signal: AbortSignal): Promise<boolean | undefined> {
+    try {
+      // An all-Session header poll must not replay every historical dispatch log. Never use a
+      // cached preset for a live Session or after a backend, header or revision change.
+      const cached = this.dispatchers.get(id), persistence = this.host.persistence(), session = id as SessionId
+      if (cached && cached.backend === persistence.identity && this.host.cold(session)) {
+        const current = await persistence.stat(session, { signal })
+        if (current?.revision === cached.revision && current.header.id === id && current.header.cwd
+          && !current.header.parentSession && this.host.cold(session)) return true
+      }
+      using dispatcher = await this.host.query().observeSession(id, { projectionMode: 'none', signal })
+      if (dispatcher.data.getState('agentPreset')?.meta.error) return undefined
+      if (!matches(dispatcher, id, DISPATCHER_PRESET)) return false
+      if (dispatcher.revision !== undefined && this.host.cold(session)) {
+        this.dispatchers.set(id, { backend: persistence.identity, revision: dispatcher.revision })
+        if (this.dispatchers.size > 512) this.dispatchers.delete(this.dispatchers.keys().next().value!)
+      }
+      return true
+    } catch (error) {
+      signal.throwIfAborted()
+      return (error as { code?: string } | undefined)?.code === 'session/not-found' ? false : undefined
+    }
+  }
 
   async read(source: Pick<SourceContext, 'state' | 'triggers' | 'threads'>, id: string, detail: DispatcherDetail,
     signal: AbortSignal): Promise<ApiResponse<'GET dispatchers/:id/progress'> | undefined> {
-    const sessions = this.host.query()
-    try {
-      using dispatcher = await sessions.observeSession(id, { projectionMode: 'none', signal })
-      if (!matches(dispatcher, id, DISPATCHER_PRESET)) return
-    } catch { return }
+    if (!await this.isDispatcher(id, signal)) return
     // Subscriptions route replies; removing one must not erase the dispatch's history.
     const owned = new Set(ownThreads(source, id).map(thread => `${LOCAL}:${thread}`))
     const counts = { open: 0, person: 0, total: 0 }
@@ -91,12 +113,12 @@ export class DispatcherProgress {
     // A prepared observation may pin a large log. Release it before opening the next Worker.
     for (const { ticket, stage } of records) {
       if (signal.aborted) return
-      tickets.push(await this.row(ticket, stage, sessions, signal))
+      tickets.push(await this.row(ticket, stage, signal))
     }
     return { ...counts, tickets }
   }
 
-  private async row(ticket: Ticket, stage: TicketStage, sessions: SessionQuery, signal: AbortSignal): Promise<DispatcherTicket> {
+  async row(ticket: Ticket, stage: TicketStage, signal: AbortSignal): Promise<DispatcherTicket> {
     const { id, title, updatedAt, ended } = ticket
     const sessionId = ticketSessionId(ticket)
     const reason = stage.stage !== 'person' ? undefined : stage.action === 'answer' ? ticket.attention?.question
@@ -112,7 +134,7 @@ export class DispatcherProgress {
         if (current?.revision === cached.revision && current.header.id === workerId && current.header.cwd === ticket.execution?.directory
           && this.host.cold(workerId)) return { ...result, sessionId, progress: cached.progress }
       }
-      using worker = await sessions.observeSession(sessionId, { projectionMode: 'none', signal })
+      using worker = await this.host.query().observeSession(sessionId, { projectionMode: 'none', signal })
       if (!matches(worker, sessionId, WORKER_PRESET) || worker.header.cwd !== ticket.execution?.directory) {
         return { ...result, progress: 'unavailable' }
       }

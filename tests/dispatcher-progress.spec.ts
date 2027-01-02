@@ -2,12 +2,19 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { key, type ReportState, type Ticket } from '../src/core/index.ts'
 import { DISPATCHER_PRESET } from '../src/dispatcher.ts'
+import { Commands } from '../src/infra/commands.ts'
+import { claimPull } from '../src/sources/github-pull.ts'
 import { apply as installLocal, DISPATCHER_THREADS, LOCAL, LOCAL_KIND, localReply, localTrigger, OWNER } from '../src/sources/local.ts'
+import { snapshot } from './fixtures/center-github.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 const at = '2026-12-21T00:00:00.000Z'
+// Never open a real system authentication prompt in a test. The simulated device denies by default.
+const presence = vi.hoisted(() => vi.fn(async (): Promise<void> => { throw new Error('Owner verification denied') }))
+vi.mock('../src/app/owner-presence.ts', () => ({ verifyOwner: presence }))
 let h: Host
 beforeEach(async () => {
+  presence.mockClear()
   h = await startRuntime()
   installLocal({ orchestrator: h.runtime, effect: (effect: () => void) => effect() } as never)
   await vi.waitFor(() => expect(h.runtime.sources.policyPart(LOCAL)?.allowed).toEqual([{ id: OWNER }]))
@@ -73,15 +80,202 @@ function panel(onRead?: () => void) {
       return () => {}
     } } }
   registerHttp(ctx as never, h.runtime as unknown as HttpHost)
-  async function get(id: string, detail = '1', kind = 'owner', signal = new AbortController().signal) {
+  async function request(path: string, kind = 'owner', signal = new AbortController().signal, body?: unknown, browser = true) {
     let status = 0, text = ''
-    const url = `/orchestrator/api/dispatchers/${encodeURIComponent(id)}/progress?detail=${detail}`
-    await handler({ method: 'GET', url, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' } },
+    const url = `/orchestrator/api/${path}`
+    const headers = { host: '127.0.0.1:3082', 'x-orchestrator-request': '1',
+      ...browser && { origin: 'http://127.0.0.1:3082', 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' } }
+    await handler({ method: body === undefined ? 'GET' : 'POST', url, headers,
+      async *[Symbol.asyncIterator]() { yield JSON.stringify(body) } },
       { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } }, { principal: { kind }, signal })
     return { status, body: JSON.parse(text) }
   }
-  return { get, observeSession, selected, logs, worker, dispose, sessionPersistence, archived: ctx.workspaceRegistry.archivedSessionIds }
+  function get(id: string, detail = '1', kind = 'owner', signal = new AbortController().signal) {
+    return request(`dispatchers/${encodeURIComponent(id)}/progress?detail=${detail}`, kind, signal)
+  }
+  return { get, request, observeSession, selected, logs, worker, dispose, sessionPersistence, archived: ctx.workspaceRegistry.archivedSessionIds }
 }
+
+it('lists owner dispatches once across Sessions without leaking context, switched presets or unrelated origins', async () => {
+  const { request, selected, observeSession, worker } = panel()
+  thread('alpha', 'one', ['a', 'b', 'context']); thread('beta', 'two', ['b'])
+  ticket('a', 'one', { attention: { id: 'q', question: 'Which branch?' } })
+  ticket('b', 'two', { updatedAt: '2026-12-22T00:00:00.000Z' }); ticket('context', 'one')
+  const { store } = h.runtime
+  store.threads.save({ ...store.threads.get('local:one')!, context: ['context'] })
+  for (const id of ['switched', 'child', h.runtime.masterId, 'worker-fake']) {
+    thread(id, id, [id]); ticket(id, id)
+  }
+  selected.set('switched', 'standard')
+  worker('a', [write([{ content: 'Verify', status: 'completed' }])])
+  expect((await request('center?detail=open', 'share-viewer')).status).toBe(403)
+  expect(observeSession).not.toHaveBeenCalled()
+  expect(await request('center?detail=0')).toEqual({ status: 200, body: { open: 2, total: 2, person: 1 } })
+  expect(observeSession.mock.calls.map(([id]) => id)).not.toContain('worker-a')
+  expect(await request('center?detail=open')).toMatchObject({ status: 200, body: { open: 2, total: 2, person: 1, tickets: [
+    { id: 'b', dispatcherId: 'beta', items: [], progress: 'unavailable' },
+    { id: 'a', dispatcherId: 'alpha', items: [{ question: 'Which branch?' }], progress: { previous: false } },
+  ] } })
+})
+
+it('rechecks center access after a Worker observation and rejects scripts, non-owners and cross-dispatch writes', async () => {
+  thread('alpha', 'one', ['a', 'other'])
+  const { store } = h.runtime
+  store.threads.save({ ...store.threads.get('local:one')!, context: ['other'] })
+  ticket('a', 'one'); ticket('other', 'one')
+  const { request, worker } = panel(() => {
+    const settings = store.settings()
+    settings.policy.sources[LOCAL]!.allowed = []
+    store.saveSettings(settings)
+  })
+  const fake = { confirm: true, token: 'from-chat' }
+  expect((await request('center/a/merge', 'owner', undefined, fake, false)).status).toBe(403)
+  expect((await request('center/a/merge', 'share-viewer', undefined, fake)).status).toBe(403)
+  expect((await request('center/other/merge', 'owner', undefined, fake)).status).toBe(404)
+  expect((await request('center/a/merge', 'owner', undefined, { ...fake, confirm: false })).status).toBe(400)
+  worker('a', [write([{ content: 'Secret', status: 'pending' }])])
+  const result = await request('center?detail=1')
+  expect(result.status).toBe(403)
+  expect(result.body).not.toHaveProperty('tickets')
+})
+
+it('includes a Ticket started by a local reply, but drops stale access when its Thread becomes context-only', async () => {
+  thread('alpha', 'one', ['a'])
+  const { store } = h.runtime
+  const trigger = localReply('New request', 'one', 'alpha', at, 'reply')
+  store.triggers.save(trigger)
+  ticket('a', 'one', { origin: { triggerId: trigger.id, triggerIds: [trigger.id] } })
+  const { request, worker } = panel(() => {
+    store.threads.save({ ...store.threads.get('local:one')!, context: ['a'] })
+  })
+  expect((await request('center?detail=0')).body.open).toBe(1)
+  worker('a', [write([{ content: 'Private', status: 'completed' }])])
+  expect((await request('center?detail=open')).body.tickets).toEqual([])
+  expect((await request('center?detail=0')).body.total).toBe(0)
+})
+
+it('reuses only unchanged cold Dispatcher observations across header polls, never a stale preset', async () => {
+  thread('alpha', 'one', ['a']); ticket('a', 'one')
+  const { request, logs, observeSession, selected } = panel()
+  const cold = { source: 'prepared' as const, cwd: '/home', events: [], revision: 'v1' }
+  logs.set('alpha', cold)
+  for (let i = 0; i < 2; i++) expect((await request('center?detail=0')).body.open).toBe(1)
+  expect(observeSession).toHaveBeenCalledTimes(1)
+  selected.set('alpha', 'standard'); cold.revision = 'v2'
+  expect((await request('center?detail=1')).body.total).toBe(0)
+})
+
+it('STD-06 / REQ-06: distinguishes a partial read from loss of all Dispatcher observations', async () => {
+  thread('alpha', 'one', ['a']); ticket('a', 'one')
+  thread('missing', 'two', ['b']); ticket('b', 'two', { title: 'Private' })
+  const { request, logs, sessionPersistence } = panel()
+  logs.set('alpha', { source: 'prepared', revision: 'v1', events: [], cwd: '/home' })
+  const partial = await request('center?detail=open')
+  expect(partial).toMatchObject({ status: 200, body: { partial: true, open: 1, total: 1, tickets: [{ id: 'a' }] } })
+  expect(JSON.stringify(partial)).not.toContain('Private')
+  vi.spyOn(sessionPersistence, 'stat').mockRejectedValueOnce(new Error('private storage path'))
+  const unavailable = await request('center?detail=0')
+  expect(unavailable.status).toBe(503)
+  expect(unavailable.body).not.toHaveProperty('open')
+  expect(JSON.stringify(unavailable)).not.toContain('private storage path')
+})
+
+/** The transport is isolated. Use the actual HTTP handlers, Ticket store, Dispatcher inbox and PR lifecycle. */
+function withPull() {
+  const data = snapshot(), pr = data.repository.pullRequest
+  const target = { repository: data.repository.nameWithOwner, number: pr.number }
+  const { runtime } = h, github = runtime.context({ kind: 'github', health: ['github'] })
+  thread('beta', 'two', ['b'])
+  ticket('b', 'two', { execution: { name: 'dev', assignment: 'b', directory: '/work/b', branch: pr.headRefName },
+    channels: [runtime.store.triggers.get(key(LOCAL, 'two'))!.channel!],
+    assignments: [{ id: 'b', createdAt: at, state: 'ended', report: { state: 'ready', at, summary: 'Delivered' } }] })
+  expect(claimPull(github, 'b', { ...target, state: 'open', html_url: pr.url, user: pr.author,
+    head: { sha: pr.headRefOid, ref: pr.headRefName, repo: { full_name: target.repository } } })).toBeUndefined()
+  const writes: string[][] = []
+  vi.mocked(Commands.prototype.gh).mockImplementation(async <T>(args: string[]) => {
+    if (args[1] === 'graphql') return structuredClone({ data }) as T
+    if (args[1] !== 'repos/acme/widgets/pulls/42/merge') throw new Error(`Unexpected test request: ${args[1]}`)
+    writes.push(args)
+    const oid = 'b'.repeat(40)
+    Object.assign(pr, { state: 'MERGED', mergedAt: at, closedAt: at, mergeCommit: { oid } })
+    return { merged: true, sha: oid } as T
+  })
+  return { writes, target, pr }
+}
+
+it('B1–B2 / C2: 3 → 2 → 1 → 0, inbox receipts for answers only, one version-bound direct merge', async () => {
+  await h.controller.create({ sessionId: 'alpha', agentPreset: DISPATCHER_PRESET })
+  await h.controller.create({ sessionId: 'beta', agentPreset: DISPATCHER_PRESET })
+  thread('alpha', 'one', ['a'])
+  ticket('a', 'one', { items: [{ id: 'switch', kind: 'approval', question: '允许切换吗？' },
+    { id: 'days', kind: 'reply', question: '备份保留多久？' }] })
+  const { writes, target, pr } = withPull()
+  const { request } = panel()
+  const count = async () => (await request('center?detail=open')).body.person
+  const post = (path: string, body: unknown) => request(`center/${path}`, 'owner', undefined, body)
+  expect(await count()).toBe(3)
+  const choice = { itemId: 'switch', decision: 'approve', text: '仅限今晚' }
+  expect(await post('a/answer', choice)).toEqual({ status: 200, body: { delivered: true } })
+  expect((await post('a/answer', choice)).status).toBe(409)
+  expect(await count()).toBe(2)
+  expect((await post('a/answer', { itemId: 'days', text: '保留 14 天' })).status).toBe(200)
+  expect(await count()).toBe(1)
+  const preview = await post('b/preview', target)
+  expect(preview).toMatchObject({ status: 200, body: { pull: { ...target, sha: pr.headRefOid, base: 'main' } } })
+  expect(writes).toHaveLength(0)
+  const confirmation = { token: preview.body.token, confirm: true }
+  presence.mockResolvedValueOnce(undefined)
+  expect(await post('b/merge', confirmation)).toMatchObject({ status: 200, body: { state: 'merged' } })
+  expect((await post('b/merge', confirmation)).status).not.toBe(200)
+  expect(writes).toEqual([expect.arrayContaining(['PUT', `sha=${pr.headRefOid}`])])
+  await h.runtime.idle()
+  expect(await count()).toBe(0)
+  expect(h.runtime.store.tickets.get('b')?.ended?.outcome).toBe('merged')
+  const inbox = h.deliveries.mock.calls.map(([row]) => row).filter(row => ['alpha', 'beta'].includes(row.sessionId))
+  expect(inbox).toMatchObject([{ sessionId: 'alpha', text: expect.stringMatching(/允许切换吗？.*批准\n仅限今晚/s) },
+    { sessionId: 'alpha', text: expect.stringMatching(/备份保留多久？.*保留 14 天/s) }])
+})
+
+it('STD-05 / REQ-01: even an authenticated browser with a real preview cannot merge without owner verification', async () => {
+  const { writes, target, pr } = withPull()
+  const { request } = panel()
+  const preview = await request('center/b/preview', 'owner', undefined, target)
+  expect(preview.status).toBe(200)
+  const body = { token: preview.body.token, confirm: true }
+  const denied = await request('center/b/merge', 'owner', undefined, body)
+  expect(writes).toHaveLength(0)
+  expect(denied.status).not.toBe(200)
+  expect(presence).toHaveBeenCalledWith(expect.objectContaining({ ...target, sha: pr.headRefOid, head: pr.headRefName, base: pr.baseRefName }), expect.any(AbortSignal))
+  expect((await request('center/b/merge', 'owner', undefined, body)).status).not.toBe(200)
+  expect(presence).toHaveBeenCalledTimes(1)
+  expect(writes).toHaveLength(0)
+})
+
+it('C4 dispatches an optional review separately and grants no merge confirmation', async () => {
+  const { writes, target, pr } = withPull()
+  const { request } = panel()
+  const result = await request('center/b/review', 'owner', undefined, target)
+  expect(result.status).toBe(200)
+  const trigger = h.runtime.store.triggers.get(result.body.triggerId)
+  expect(trigger?.text).toContain(pr.url)
+  expect(trigger?.channel?.address.session).toBe('beta')
+  expect(trigger?.channel?.thread).not.toBe('local:two')
+  expect((await request('center/b/merge', 'owner', undefined, { token: trigger?.id, confirm: true })).status).not.toBe(200)
+  expect(writes).toHaveLength(0)
+})
+
+it('C4 refuses a previously confirmed target when GitHub is disabled before the write', async () => {
+  const { writes, target } = withPull()
+  const { request } = panel()
+  const preview = await request('center/b/preview', 'owner', undefined, target)
+  expect(preview.status).toBe(200)
+  const { store } = h.runtime, settings = store.settings()
+  settings.sources.github!.enabled = false
+  store.saveSettings(settings)
+  const result = await request('center/b/merge', 'owner', undefined, { token: preview.body.token, confirm: true })
+  expect(writes).toHaveLength(0)
+  expect(result.status).not.toBe(200)
+})
 
 it('projects only ownership keys for ended tickets when history is not requested', () => {
   thread('alpha', 'one', [])

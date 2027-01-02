@@ -385,6 +385,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
 | `src/app/views/tickets.ts` | The Ticket lists by stage, a Ticket's page, the Mandate basis facts and the Executor's load |
 | `src/app/views/dispatcher.ts` | Dispatcher-scoped Ticket counts, stages and read-only Worker checklists across turns |
+| `src/app/ticket-center.ts` | The owner's cross-Session projection, dispatch ownership checks, action targets and separate review dispatches |
+| `src/core/items.ts` | Per-Ticket decisions, legacy Attention and pending reasons, item identity and terminal history |
+| `src/app/center-items.ts` | Item answers and delivery receipts at the original Dispatcher |
+| `src/app/center-pulls.ts`, `src/sources/github-center.ts` | Bound PR snapshots, single-use owner confirmation, GitHub gates, head-pinned squash and readback |
+| `src/app/owner-presence.ts` | Fresh device-owner verification outside the Web renderer before a direct merge |
 | `src/app/views/threads.ts` | The Thread lists, a Thread's timeline, the search and the Decision list |
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
@@ -420,10 +425,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/sources/local.ts` | The local dispatch kind and plugin entry, exported as `./local-dispatch`: the body `POST /orchestrator/api/triggers` takes, the owner's direct Trigger on a new Thread, the Trigger of a Dispatcher's reply on one of its Threads, and the Channel into the Dispatcher Session or the main Session |
-| `src/dispatcher.ts` | The Super Agent Dispatcher plugin, exported as `./dispatcher` and mounted by the `dsh-superagent-dispatcher` agent preset: the dispatch, reply and list tools, which take the calling Session from the call, and the Dispatcher's instructions |
+| `src/dispatcher.ts` | The Super Agent Dispatcher plugin, exported as `./dispatcher` and mounted by the `dsh-superagent-dispatcher` agent preset: dispatch, reply, item and list tools bound to the calling Session, and the Dispatcher's instructions |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/delegation-panel.tsx` | Connects the native Worker Session panel to the delegation catalog and keeps direct child history |
-| `src/client/dispatcher-panel.tsx`, `dispatcher-panel.css` | Dispatcher header control, polling, floating and pinned layouts, and Worker navigation |
+| `src/client/dispatcher-panel.tsx`, `dispatcher-panel.css`, `center-state.ts` | Ticket center header control in all conversations, polling, layout and per-item state, Dispatcher and Worker navigation |
+| `src/client/center-item.tsx`, `center-pull.tsx` | Inline answers and options, PR links, review requests and owner confirmation |
 | `src/client/dispatcher-rows.tsx`, `dispatcher-rows.css`, `dispatcher-reason.tsx`, `dispatcher-icons.tsx` | Ticket groups, independently expandable Markdown reasons and Worker steps, and on-demand history |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
@@ -465,7 +471,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/local-rate-limit.spec.ts` | Local dispatch and Worker reports during GitHub rate limits at startup and while polling, with account and repository checks enforced |
 | `tests/local.spec.ts` | The local Source in a running Runtime: dispatches through the management API, their admission, the saved default Policy part, the refused ignore, and messages into the main Session once |
 | `tests/dispatcher.spec.ts` | Super Agent Dispatcher Sessions in a running Runtime: a dispatch's question, answer and result in its own Session, two Dispatchers kept apart, replies located by thread or ticket and never guessed, the reply address across a restart and once a Session is gone, and the unchanged dispatch endpoint |
-| `tests/dispatcher-progress.spec.ts`, `dispatcher-rows.spec.tsx`, `dispatcher-reason.spec.tsx` | Read-only Dispatcher history and access, cold and live Worker progress, safe reason previews and grouped checklist interactions |
+| `tests/dispatcher-progress.spec.ts`, `dispatcher-rows.spec.tsx`, `dispatcher-reason.spec.tsx` | Ticket center access, Dispatcher inbox and direct merge integration, cold and live Worker progress, reason previews and grouped checklist interactions |
+| `tests/center-pulls.spec.ts`, `tests/fixtures/center-github.ts` | Isolated GitHub reads and writes, repository identity, owner confirmation, audit and retry boundaries |
+| `tests/owner-presence.spec.ts` | Native presence verifier with an isolated process adapter, cancellation, unsupported hosts and simultaneous checks |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/github-multi-runtime.spec.ts`, `tests/github-multi-routing.spec.ts`, `tests/github-multi-pull.spec.ts`, `tests/github-watch-repos.spec.ts` | Isolated GitHub repositories: polling, admission, Worker environment, repository context, replies, PR ownership and CI |
